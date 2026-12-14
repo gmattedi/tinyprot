@@ -1,0 +1,38 @@
+# Python-generated files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+build/
+dist/
+wheels/
+*.egg-info/
+
+# Virtual environments & caches
+.venv/
+venv/
+uv.lock
+.pytest_cache/
+.ruff_cache/
+
+# Data & experiment artifacts
+*.parquet
+*.npz
+data/raw/
+checkpoints/
+!pretrained_weights/checkpoints/
+!pretrained_weights/checkpoints/**
+outputs/
+runs/
+wandb/
+
+# Editor & OS files
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Agent instruction files
+AGENTS.md
+CLAUDE.md
+GEMINI.md

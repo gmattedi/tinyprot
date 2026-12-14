@@ -1,0 +1,71 @@
+[build-system]
+requires = ["uv_build>=0.9.0,<0.12.0"]
+build-backend = "uv_build"
+
+[project]
+name = "tinyprot"
+version = "0.1.0"
+description = "Demo discrete diffusion model for 1D sequence generation in JAX."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "flax>=0.12.12",
+    "immutabledict>=4.3.1",
+    "ipykernel>=7.4.0",
+    "jax>=0.12.1",
+    "jaxtyping>=0.3.11",
+    "optax>=0.2.9",
+    "pydantic>=2.14.4",
+    "rich>=15.0.0",
+    "tensorboardx>=2.6.5",
+    "typeguard==2.13.3",
+    "tyro>=0.9.1",
+]
+
+[dependency-groups]
+dev = [
+    "nbstripout>=0.9.2",
+    "pre-commit>=4.7.0",
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+    "ty>=1.4.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    "COM812",  # Conflicts with ruff format.
+    "CPY001",  # No copyright header required.
+    "D105",    # No docstring required on magic methods.
+    "D107",    # No docstring required on __init__.
+    "EM101",   # Allow string literals in exception constructors.
+    "EM102",   # Allow f-strings in exception constructors.
+    "F722",    # Allow jaxtyping shape annotations.
+    "ISC001",  # Conflicts with ruff format.
+    "PLR0913", # Allow >5 arguments in model/pipeline functions.
+    "S101",    # Allow assert for type narrowing and tests.
+    "TRY003",  # Allow descriptive inline messages in built-in exceptions.
+    "UP037",   # Preserve quotes on jaxtyping shape annotations.
+]
+
+[tool.ruff.lint.per-file-ignores]
+"data/*.py" = ["INP001", "S310"]
+"**/*_test.py" = ["ANN201", "D", "PLR2004", "SLF001"]
+"**/*.ipynb" = ["T201"]
+
+[tool.ruff.lint.flake8-pytest-style]
+parametrize-values-type = "tuple"
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.isort]
+force-sort-within-sections = true
+
+[tool.ty.rules]
+all = "error"
