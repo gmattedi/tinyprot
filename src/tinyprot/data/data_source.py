@@ -1,0 +1,257 @@
+"""Parquet dataset loader, dataset metadata, and cluster-balanced bucket iterator."""
+
+from collections.abc import Iterator, Sequence
+import itertools
+import pathlib
+from typing import Final, Self, override
+
+import numpy as np
+import pandas as pd
+import pydantic
+
+from tinyprot.data import batch, properties, vocab
+
+FOLD_FAMILY_NULL_ID: Final[int] = 0
+FOLD_FAMILY_OTHER_ID: Final[int] = 1
+FOLD_FAMILY_OFFSET: Final[int] = 2
+
+REQUIRED_PARQUET_COLUMNS: Final[tuple[str, ...]] = (
+    "accession",
+    "sequence",
+    "superkingdom_id",
+    "fold_family_id",
+    "cluster_id",
+    "cluster_size",
+    "all_pfam_ids",
+)
+
+
+class DatasetMetadata(pydantic.BaseModel):
+    """Dataset-level normalization statistics, Pfam vocabulary, and split counts."""
+
+    model_config = pydantic.ConfigDict(frozen=True, extra="forbid")
+
+    property_stats: properties.PropertyStats
+    fold_families: tuple[str, ...]
+    num_train: int = pydantic.Field(ge=0)
+    num_val: int = pydantic.Field(ge=0)
+    num_test: int = pydantic.Field(ge=0)
+
+    _pfam_to_id: dict[str, int] = pydantic.PrivateAttr(default_factory=dict)
+
+    @pydantic.model_validator(mode="after")
+    def _validate_fold_families(self) -> Self:
+        seen: set[str] = set()
+        for pfam_id in self.fold_families:
+            cleaned = pfam_id.strip()
+            if not cleaned or cleaned != pfam_id:
+                raise ValueError(
+                    f"fold_families entries must be non-empty stripped strings, got {pfam_id!r}."
+                )
+            if pfam_id in seen:
+                raise ValueError(f"Duplicate Pfam ID in fold_families: {pfam_id!r}.")
+            seen.add(pfam_id)
+        return self
+
+    @override
+    def model_post_init(self, context: object, /) -> None:
+        """Builds the internal Pfam-to-ID lookup table after validation."""
+        del context  # Unused.
+        self._pfam_to_id = {
+            pfam_id: FOLD_FAMILY_OFFSET + idx for idx, pfam_id in enumerate(self.fold_families)
+        }
+
+    def family_id_for_pfam(self, pfam_id: str | None) -> int:
+        """Maps a Pfam ID to ``0`` (NULL), ``1`` (OTHER), or ``2..K+1``."""
+        if pfam_id is None:
+            return FOLD_FAMILY_NULL_ID
+        cleaned = pfam_id.strip()
+        if not cleaned:
+            return FOLD_FAMILY_NULL_ID
+        return self._pfam_to_id.get(cleaned, FOLD_FAMILY_OTHER_ID)
+
+    def save_json(self, path: pathlib.Path) -> None:
+        """Serializes metadata to a formatted UTF-8 JSON file."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(self.model_dump_json(indent=2) + "\n", encoding="utf-8")
+
+    @classmethod
+    def load_json(cls, path: pathlib.Path) -> Self:
+        """Loads and validates metadata from a JSON file."""
+        return cls.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+def _parse_pfam_list(raw: object) -> tuple[str, ...]:
+    """Normalizes a Parquet ``all_pfam_ids`` cell into a tuple of stripped strings."""
+    if raw is None:
+        return ()
+    if isinstance(raw, float) and np.isnan(raw):
+        return ()
+    if isinstance(raw, str):
+        return tuple(part.strip() for part in raw.split(";") if part.strip())
+    if isinstance(raw, (list, tuple, np.ndarray)):
+        items = raw.tolist() if isinstance(raw, np.ndarray) else raw
+        return tuple(str(item).strip() for item in items if item is not None and str(item).strip())
+    raise TypeError(f"Unsupported all_pfam_ids cell type: {type(raw).__name__}.")
+
+
+class ProteinDataset:
+    """In-memory view of a Parquet protein split with normalized properties."""
+
+    def __init__(self, path: pathlib.Path, metadata: DatasetMetadata) -> None:
+        frame = pd.read_parquet(path)
+        missing = [col for col in REQUIRED_PARQUET_COLUMNS if col not in frame.columns]
+        if missing:
+            raise ValueError(f"Parquet file {path} is missing required columns: {missing}.")
+
+        self.accessions: tuple[str, ...] = tuple(str(x) for x in frame["accession"].tolist())
+        self.sequences: tuple[str, ...] = tuple(str(x) for x in frame["sequence"].tolist())
+        self.cluster_ids: tuple[str, ...] = tuple(str(x) for x in frame["cluster_id"].tolist())
+        self.all_pfam_ids: tuple[tuple[str, ...], ...] = tuple(
+            _parse_pfam_list(cell) for cell in frame["all_pfam_ids"].tolist()
+        )
+
+        self.cluster_sizes: np.ndarray = frame["cluster_size"].to_numpy(dtype=np.int32)
+        if self.cluster_sizes.size > 0 and int(self.cluster_sizes.min()) < 1:
+            raise ValueError("All cluster_size values must be >= 1.")
+
+        superkingdom_ids = frame["superkingdom_id"].to_numpy(dtype=np.int32)
+        fold_family_ids = frame["fold_family_id"].to_numpy(dtype=np.int32)
+        self.cond_cat: np.ndarray = np.stack([superkingdom_ids, fold_family_ids], axis=-1)
+        self.token_lengths: np.ndarray = np.array(
+            [len(seq) + 2 for seq in self.sequences],
+            dtype=np.int32,
+        )
+
+        has_precomputed = all(col in frame.columns for col in properties.CONT_PROPERTY_NAMES)
+        if has_precomputed:
+            raw_props = frame[list(properties.CONT_PROPERTY_NAMES)].to_numpy(dtype=np.float32)
+        elif self.sequences:
+            raw_props = np.stack(
+                [properties.compute_properties(seq) for seq in self.sequences],
+                axis=0,
+            )
+        else:
+            raw_props = np.empty((0, properties.NUM_CONT_PROPERTIES), dtype=np.float32)
+
+        self.raw_properties: np.ndarray = raw_props
+        self.cond_cont_mask: np.ndarray = np.isfinite(raw_props)
+        safe_props = np.where(self.cond_cont_mask, raw_props, np.float32(0.0))
+        self.cond_cont: np.ndarray = metadata.property_stats.normalize(
+            safe_props,
+            mask=self.cond_cont_mask,
+        )
+
+    def __len__(self) -> int:
+        return len(self.sequences)
+
+    def __getitem__(self, index: int) -> batch.ProteinExample:
+        tokens = vocab.encode_sequence(self.sequences[index])
+        return batch.ProteinExample(
+            tokens=tokens,
+            cond_cont=self.cond_cont[index],
+            cond_cont_mask=self.cond_cont_mask[index],
+            cond_cat=self.cond_cat[index],
+        )
+
+
+class BucketBatchIterator:
+    """Static-bucket batch iterator supporting cluster-balanced training and eval.
+
+    In training mode (``shuffle=True``), examples are drawn indefinitely with
+    inverse-cluster-size weights ``w_i ~ |C_i| ** (-gamma)`` and accumulated
+    into per-bucket buffers, emitting a full batch of ``batch_size`` whenever a
+    bucket fills up.
+
+    In evaluation mode (``shuffle=False``), sequences are grouped by bucket and
+    iterated deterministically so every sequence in the dataset is visited
+    exactly once.
+    """
+
+    def __init__(
+        self,
+        dataset: ProteinDataset,
+        batch_size: int,
+        buckets: Sequence[int],
+        *,
+        shuffle: bool,
+        cluster_balance_gamma: float = 0.75,
+        seed: int = 0,
+    ) -> None:
+        if len(dataset) == 0:
+            raise ValueError("Cannot iterate over an empty ProteinDataset.")
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be positive, got {batch_size}.")
+        if cluster_balance_gamma < 0.0:
+            raise ValueError(
+                f"cluster_balance_gamma must be non-negative, got {cluster_balance_gamma}."
+            )
+        if (
+            not buckets
+            or any(bucket <= 0 for bucket in buckets)
+            or not all(left < right for left, right in itertools.pairwise(buckets))
+        ):
+            raise ValueError(
+                f"buckets must be strictly ascending positive ints, got {tuple(buckets)}."
+            )
+
+        max_token_len = int(dataset.token_lengths.max())
+        if max_token_len > buckets[-1]:
+            raise ValueError(
+                f"Dataset contains sequence with token length {max_token_len} "
+                f"exceeding largest bucket {buckets[-1]}."
+            )
+
+        self._dataset = dataset
+        self._batch_size = batch_size
+        self._buckets = tuple(buckets)
+        self._shuffle = shuffle
+        self._seed = seed
+
+        bucket_arr = np.asarray(self._buckets, dtype=np.int32)
+        self._example_bucket_idx: np.ndarray = np.searchsorted(
+            bucket_arr,
+            dataset.token_lengths,
+            side="left",
+        )
+
+        weights = np.power(dataset.cluster_sizes.astype(np.float64), -cluster_balance_gamma)
+        self._sample_probs: np.ndarray = weights / weights.sum()
+
+    def __iter__(self) -> Iterator[batch.ProteinBatch]:
+        if self._shuffle:
+            yield from self._iter_train()
+        else:
+            yield from self._iter_eval()
+
+    def _iter_train(self) -> Iterator[batch.ProteinBatch]:
+        rng = np.random.default_rng(self._seed)
+        buffers: list[list[batch.ProteinExample]] = [[] for _ in self._buckets]
+        chunk_size = max(self._batch_size * 4, 256)
+        num_examples = len(self._dataset)
+
+        while True:
+            sampled_indices = rng.choice(
+                num_examples,
+                size=chunk_size,
+                replace=True,
+                p=self._sample_probs,
+            )
+            for idx in sampled_indices.tolist():
+                bucket_idx = int(self._example_bucket_idx[idx])
+                buf = buffers[bucket_idx]
+                buf.append(self._dataset[idx])
+                if len(buf) == self._batch_size:
+                    yield batch.collate_examples(buf, pad_len=self._buckets[bucket_idx])
+                    buf.clear()
+
+    def _iter_eval(self) -> Iterator[batch.ProteinBatch]:
+        grouped: list[list[int]] = [[] for _ in self._buckets]
+        for idx, bucket_idx in enumerate(self._example_bucket_idx.tolist()):
+            grouped[int(bucket_idx)].append(idx)
+
+        for bucket_len, indices in zip(self._buckets, grouped, strict=True):
+            for start in range(0, len(indices), self._batch_size):
+                chunk = indices[start : start + self._batch_size]
+                examples = [self._dataset[idx] for idx in chunk]
+                yield batch.collate_examples(examples, pad_len=bucket_len)

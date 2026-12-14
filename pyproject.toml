@@ -15,12 +15,20 @@ dependencies = [
     "jax>=0.12.1",
     "jaxtyping>=0.3.11",
     "optax>=0.2.9",
+    "pandas>=3.1.2",
+    "pyarrow>=26.0.1",
     "pydantic>=2.14.4",
     "rich>=15.0.0",
+    "scipy>=1.18.1",
     "tensorboardx>=2.6.5",
     "typeguard==2.13.3",
     "tyro>=0.9.1",
 ]
+
+[project.optional-dependencies]
+cuda12 = ["jax[cuda12]"]
+data = ["httpx>=0.27.0"]
+eval = ["pyhmmer>=0.11.0", "pyopal>=0.5.0"]
 
 [dependency-groups]
 dev = [
