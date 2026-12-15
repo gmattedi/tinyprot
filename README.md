@@ -113,6 +113,10 @@ uv run tinyprot-sample \
 
 Run `--help` on any command (`uv run tinyprot-train --help`, `uv run tinyprot-eval --help`, `uv run tinyprot-sample --help`) for all configuration flags.
 
+## Cloud Training (Vertex AI)
+
+For GPU training and evaluation on Google Cloud Vertex AI (lean `python:3.12-slim` + `jax[cuda12]` Docker image, single-region `us-central1` co-location, Spot auto-resume, and hard timeout/cost guardrails), see [`deploy/README.md`](deploy/README.md).
+
 ## Documentation
 
 Build or serve the MkDocs Material + `mkdocstrings` documentation site locally:
