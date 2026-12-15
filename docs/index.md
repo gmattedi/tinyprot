@@ -1,0 +1,70 @@
+# tinyprot
+
+`tinyprot` is a compact, hackable JAX/Flax **discrete diffusion model for 1D protein sequence generation**.
+
+It combines continuous-time absorbing-state **MDLM (SUBS)** training, a domain-agnostic **1D Diffusion Transformer** (`DiT1DTrunk`) with AdaLN-Single and RoPE, **Confidence-Guided ReMDM** sampling with log-probability classifier-free guidance (CFG), and a unified prompt DSL for de novo design, inpainting, outpainting, and motif scaffolding.
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    T["Noised Tokens (B, L)<br/>24-token vocab"] --> F
+    C["Time t + 6 Cont Props & Masks<br/>+ Superkingdom & Pfam"] --> F
+    F["ProteinFeaturizer<br/>(token embed + time/cont MLPs + cat embeds)"] -->|"x (B, L, D), c (B, D)"| K
+    K["DiT1DTrunk<br/>(AdaLN-Single, QK-RMSNorm, RoPE, SwiGLU)"] -->|"h (B, L, D)"| H
+    F -->|"c (B, D)"| H
+    H["ProteinDiffusionHead<br/>(AdaLN-Zero + RMSNorm + float32 Linear)"] --> L["20-AA SUBS Logits<br/>(B, L, 20)"]
+```
+
+## Quickstart
+
+### 1. Install Dependencies
+
+```bash
+uv sync --extra eval --extra data
+uv run pre-commit install
+```
+
+On NVIDIA CUDA 12 GPUs, include `--extra cuda12`.
+
+### 2. Prepare Swiss-Prot Splits
+
+```bash
+uv run python data/prepare_swissprot.py --output-dir data --threads 8
+```
+
+### 3. Train, Evaluate, and Sample
+
+```bash
+# Train with periodic Tier 2 EMA validation
+uv run tinyprot-train \
+  --output-dir runs/base \
+  --data.train-path data/train.parquet \
+  --data.val-path data/val.parquet \
+  --data.test-path data/test.parquet \
+  --data.metadata-path data/metadata.json
+
+# Full Tier 3 test evaluation (attribution, spans, pyhmmer, pyopal)
+uv run tinyprot-eval \
+  --checkpoint-dir runs/base \
+  --split TEST \
+  --checkpoint-name BEST
+
+# Conditioned generation & inpainting
+uv run tinyprot-sample \
+  --checkpoint-dir runs/base \
+  --prompt "MKTLLV[30]GKLPA" \
+  --superkingdom Bacteria \
+  --gravy -0.4 \
+  --sampling.cfg-scale 1.5 \
+  --output-fasta outputs/inpaint.fasta
+```
+
+## Where to Go Next
+
+- **Guide:**
+  - [Architecture & Diffusion Formulation](architecture.md) — continuous-time MDLM (SUBS), Confidence-Guided ReMDM, log-prob CFG, 80/20 masking, and `Featurizer -> Trunk -> Head`.
+  - [Data & Conditioning](data.md) — homology-free Swiss-Prot pipeline, 30%-id MMseqs2 clustering, `pyhmmer` leakage audit, conditioning signals, static buckets, and prompt DSL.
+  - [CLI & Evaluation](cli.md) — `tinyprot-train`, `tinyprot-eval`, `tinyprot-sample` workflows and the 3-tier evaluation suite.
+- **API Reference:**
+  - [Config & Jaxtyping](api/config.md) · [Data](api/data.md) · [Model](api/model.md) · [Diffusion](api/diffusion.md) · [Training](api/training.md) · [Runner](api/runner.md)
