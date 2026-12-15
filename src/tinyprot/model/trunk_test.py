@@ -2,6 +2,7 @@
 
 from typing import Literal
 
+from flax import typing as flax_typing
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -126,6 +127,57 @@ def test_trunk_pad_invariance_with_active_blocks():
         assert np.allclose(ref, np.asarray(out16_corrupt[row, :valid_len]), atol=1e-5)
         assert np.allclose(ref, np.asarray(out32[row, :valid_len]), rtol=1e-4, atol=1e-4)
         assert np.all(np.asarray(out32[row, valid_len:]) == 0.0)
+
+
+@pytest.mark.parametrize("use_bf16", (False, True))
+def test_trunk_remat_matches_non_remat_params_forward_and_grads(*, use_bf16: bool):
+    cfg_plain = _tiny_trunk_config(use_bf16=use_bf16).model_copy(update={"remat": False})
+    cfg_remat = cfg_plain.model_copy(update={"remat": True})
+    mod_plain = trunk.DiT1DTrunk(config=cfg_plain)
+    mod_remat = trunk.DiT1DTrunk(config=cfg_remat)
+
+    x = jax.random.normal(jax.random.PRNGKey(30), (2, 16, cfg_plain.hidden_dim), dtype=jnp.float32)
+    c = jax.random.normal(jax.random.PRNGKey(31), (2, cfg_plain.hidden_dim), dtype=jnp.float32)
+    lengths = jnp.array([6, 12], dtype=jnp.int32)
+
+    vars_plain = mod_plain.init(jax.random.PRNGKey(32), x, c, lengths)
+    vars_remat = mod_remat.init(jax.random.PRNGKey(32), x, c, lengths)
+    assert jax.tree_util.tree_structure(vars_plain) == jax.tree_util.tree_structure(vars_remat)
+    for leaf_p, leaf_r in zip(
+        jax.tree_util.tree_leaves(vars_plain), jax.tree_util.tree_leaves(vars_remat), strict=True
+    ):
+        assert leaf_p.shape == leaf_r.shape
+        assert leaf_p.dtype == leaf_r.dtype
+        assert np.array_equal(np.asarray(leaf_p), np.asarray(leaf_r))
+
+    active_vars = {
+        "params": _test_utils.perturb_zero_leaves(vars_plain["params"], jax.random.PRNGKey(33))
+    }
+
+    def loss_and_out(
+        module: trunk.DiT1DTrunk, variables: flax_typing.VariableDict
+    ) -> tuple[jax.Array, jax.Array]:
+        out = module.apply(variables, x, c, lengths)
+        assert isinstance(out, jax.Array)
+        return jnp.mean(out**2), out
+
+    (loss_p, out_p), grads_p = jax.jit(
+        jax.value_and_grad(lambda v: loss_and_out(mod_plain, v), has_aux=True)
+    )(active_vars)
+    (loss_r, out_r), grads_r = jax.jit(
+        jax.value_and_grad(lambda v: loss_and_out(mod_remat, v), has_aux=True)
+    )(active_vars)
+
+    atol = 1e-3 if use_bf16 else 1e-5
+    rtol = 1e-3 if use_bf16 else 1e-5
+    assert np.allclose(np.asarray(loss_p), np.asarray(loss_r), rtol=rtol, atol=atol)
+    assert np.allclose(np.asarray(out_p), np.asarray(out_r), rtol=rtol, atol=atol)
+    assert jax.tree_util.tree_structure(grads_p) == jax.tree_util.tree_structure(grads_r)
+    for g_p, g_r in zip(
+        jax.tree_util.tree_leaves(grads_p), jax.tree_util.tree_leaves(grads_r), strict=True
+    ):
+        assert bool(jnp.all(jnp.isfinite(g_r)))
+        assert np.allclose(np.asarray(g_p), np.asarray(g_r), rtol=rtol, atol=atol)
 
 
 @pytest.mark.parametrize(

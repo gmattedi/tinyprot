@@ -216,8 +216,9 @@ class DiT1DTrunk(nn.Module):
         shared_mod = shared_mod.reshape(batch_size, 6, self.config.hidden_dim)
 
         h = jnp.where(seq_mask[..., None], x.astype(jnp.float32), jnp.float32(0.0))
+        block_cls = nn.remat(DiTBlock) if self.config.remat else DiTBlock
         for layer_idx in range(self.config.num_layers):
-            h = DiTBlock(
+            h = block_cls(
                 hidden_dim=self.config.hidden_dim,
                 num_heads=self.config.num_heads,
                 mlp_dim=self.config.mlp_dim,

@@ -30,6 +30,7 @@ from tinyprot.training import checkpoint
 
 _LOGGER: Final = logging.getLogger(__name__)
 _MIN_ELAPSED_SEC: Final = 1e-6
+_MIN_WEIGHT_DECAY_NDIM: Final[int] = 2
 
 
 @jax.tree_util.register_dataclass
@@ -73,11 +74,20 @@ def learning_rate_schedule(config: config_lib.TrainConfig) -> optax.Schedule:
     )
 
 
+def _weight_decay_mask(params: optax.Params) -> optax.Params:
+    """Applies weight decay only to 2D+ parameter tensors, skipping norms and biases."""
+    return jax.tree_util.tree_map(lambda leaf: leaf.ndim >= _MIN_WEIGHT_DECAY_NDIM, params)
+
+
 def build_optimizer(config: config_lib.TrainConfig) -> optax.GradientTransformation:
     """Constructs the global-norm-clipped AdamW optimizer."""
     return optax.chain(
         optax.clip_by_global_norm(config.max_grad_norm),
-        optax.adamw(learning_rate=learning_rate_schedule(config), weight_decay=config.weight_decay),
+        optax.adamw(
+            learning_rate=learning_rate_schedule(config),
+            weight_decay=config.weight_decay,
+            mask=_weight_decay_mask,
+        ),
     )
 
 

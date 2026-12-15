@@ -90,6 +90,23 @@ def test_optimizer_clips_extreme_gradients():
     assert float(jnp.asarray(optax.tree.norm(updates), dtype=jnp.float32)) < 1.0
 
 
+def test_optimizer_weight_decay_masks_low_dim_params():
+    cfg = test_utils.micro_train_config(warmup_steps=0, decay_steps=10)
+    opt = train.build_optimizer(cfg)
+    params = {
+        "scalar": jnp.array(2.0, dtype=jnp.float32),
+        "norm_scale": jnp.array([1.0, -2.0], dtype=jnp.float32),
+        "kernel": jnp.ones((2, 3), dtype=jnp.float32),
+    }
+    zero_grads = jax.tree_util.tree_map(jnp.zeros_like, params)
+    updates, _ = opt.update(zero_grads, opt.init(params), params)
+    assert isinstance(updates, dict)
+    assert np.all(np.asarray(updates["scalar"]) == 0.0)
+    assert np.all(np.asarray(updates["norm_scale"]) == 0.0)
+    expected_decay = -cfg.learning_rate * cfg.weight_decay
+    assert np.allclose(np.asarray(updates["kernel"]), expected_decay, rtol=1e-5, atol=1e-9)
+
+
 def test_train_step_jit_across_multiple_buckets_warmup_and_ema():
     train_cfg = test_utils.micro_train_config(warmup_steps=3, decay_steps=10, ema_decay=0.8)
     denoiser = denoiser_lib.ProteinDenoiser(config=train_cfg.model)
