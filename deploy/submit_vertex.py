@@ -100,7 +100,7 @@ class SubmitConfig:
         region: Single GCP region co-located with GCS & AR (default: ``us-central1``).
         bucket: GCS bucket name without ``gs://`` (default: ``<project>-tinyprot``).
         ar_repo: Artifact Registry repository name (default: ``tinyprot``).
-        image_name: Container image name inside ``ar_repo``.
+        image_name: Container image name inside ``ar_repo`` (default: ``train``).
         image_tag: Container image tag (default: ``latest``).
         gpu: GPU preset (``t4``, ``l4``, ``a100``, or ``h100``).
         strategy: Provisioning strategy (``SPOT`` or ``ON_DEMAND``).
@@ -119,7 +119,7 @@ class SubmitConfig:
     region: str = _gcp_common.DEFAULT_REGION
     bucket: str | None = None
     ar_repo: str = _gcp_common.DEFAULT_AR_REPO
-    image_name: str = "tinyprot"
+    image_name: str = "train"
     image_tag: str = "latest"
     gpu: Literal["t4", "l4", "a100", "h100"] = "a100"
     strategy: Literal["SPOT", "ON_DEMAND"] = "SPOT"
@@ -295,7 +295,10 @@ def build_job_plan(
         f"{region}-docker.pkg.dev/{project}/{config.ar_repo}/{config.image_name}:{config.image_tag}"
     )
 
-    env_list: list[dict[str, str]] = [{"name": "TINYPROT_GCS_DATA_DIR", "value": gcs_data_dir}]
+    env_list: list[dict[str, str]] = [
+        {"name": "TINYPROT_GCS_DATA_DIR", "value": gcs_data_dir},
+        {"name": "TINYPROT_REQUIRE_GPU", "value": "1"},
+    ]
     if config.mode != "eval":
         env_list.append({"name": "TINYPROT_AUTO_RESUME_ROOT", "value": gcs_run_root})
 
