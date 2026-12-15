@@ -36,12 +36,50 @@ def _perturb_zero_leaves(
 
 
 def test_resolve_attention_impl(monkeypatch: pytest.MonkeyPatch):
-    assert trunk._resolve_attention_impl("xla") == "xla"
-    assert trunk._resolve_attention_impl("cudnn") == "cudnn"
-    assert trunk._resolve_attention_impl("auto") == "xla"
+    assert trunk._resolve_attention_impl("xla", use_bf16=True) == "xla"
+    assert trunk._resolve_attention_impl("xla", use_bf16=False) == "xla"
+    assert trunk._resolve_attention_impl("cudnn", use_bf16=True) == "cudnn"
+    assert trunk._resolve_attention_impl("auto", use_bf16=True) == "xla"
+    assert trunk._resolve_attention_impl("auto", use_bf16=False) == "xla"
 
     monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
-    assert trunk._resolve_attention_impl("auto") == "cudnn"
+    assert trunk._resolve_attention_impl("auto", use_bf16=True) == "cudnn"
+    assert trunk._resolve_attention_impl("auto", use_bf16=False) == "xla"
+
+
+def test_rope_preserves_norm_and_relative_inner_product():
+    seq_len = 24
+    num_heads = 4
+    head_dim = 32
+    cos, sin = trunk._precompute_rope(seq_len=seq_len, head_dim=head_dim, rope_base=10_000.0)
+
+    q_vec = jax.random.normal(
+        jax.random.PRNGKey(20), (1, 1, num_heads, head_dim), dtype=jnp.float32
+    )
+    k_vec = jax.random.normal(
+        jax.random.PRNGKey(21), (1, 1, num_heads, head_dim), dtype=jnp.float32
+    )
+    q_tiled = jnp.broadcast_to(q_vec, (1, seq_len, num_heads, head_dim))
+    k_tiled = jnp.broadcast_to(k_vec, (1, seq_len, num_heads, head_dim))
+
+    q_rot = trunk._apply_rope(q_tiled, cos, sin)
+    k_rot = trunk._apply_rope(k_tiled, cos, sin)
+
+    # Exact L2 norm preservation at every position and head.
+    orig_norms = jnp.linalg.norm(q_tiled, axis=-1)
+    rot_norms = jnp.linalg.norm(q_rot, axis=-1)
+    assert np.allclose(np.asarray(rot_norms), np.asarray(orig_norms), rtol=1e-5, atol=1e-5)
+
+    # Relative-position inner product invariance: <R(m)q, R(n)k> == <R(m+d)q, R(n+d)k>.
+    for m, n, shift in ((2, 7, 5), (0, 3, 11), (10, 4, 8)):
+        dot_base = jnp.sum(q_rot[0, m] * k_rot[0, n], axis=-1)
+        dot_shifted = jnp.sum(q_rot[0, m + shift] * k_rot[0, n + shift], axis=-1)
+        assert np.allclose(np.asarray(dot_base), np.asarray(dot_shifted), rtol=1e-5, atol=1e-5)
+
+    # Different relative offsets must yield distinct inner products.
+    dot_same = jnp.sum(q_rot[0, 0] * k_rot[0, 0], axis=-1)
+    dot_diff = jnp.sum(q_rot[0, 0] * k_rot[0, 5], axis=-1)
+    assert float(jnp.max(jnp.abs(dot_same - dot_diff))) > 1e-2
 
 
 @pytest.mark.parametrize("use_bf16", (False, True))
@@ -95,6 +133,11 @@ def test_trunk_pad_invariance_with_active_blocks():
     assert isinstance(out16_corrupt, jax.Array)
     assert np.allclose(np.asarray(out16[0, :5]), np.asarray(out16_corrupt[0, :5]), atol=1e-5)
     assert np.allclose(np.asarray(out16[1, :9]), np.asarray(out16_corrupt[1, :9]), atol=1e-5)
+
+    # Non-int32 integer lengths (e.g. int16) must cast cleanly to int32 for attention.
+    out_i16 = module.apply(active_vars, x16, c, lengths.astype(jnp.int16))
+    assert isinstance(out_i16, jax.Array)
+    assert np.allclose(np.asarray(out16), np.asarray(out_i16), atol=1e-6)
 
     # Padding the same sequences to a longer bucket (32) must match valid outputs closely.
     x32 = jnp.concatenate([x16, jnp.full((2, 16, cfg.hidden_dim), 99.0, dtype=jnp.float32)], axis=1)

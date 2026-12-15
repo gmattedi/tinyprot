@@ -238,6 +238,84 @@ def test_denoiser_cfg_null_vs_zero_separation_and_training_flag():
     assert np.allclose(np.asarray(logits_eval_with_rng), np.asarray(logits_zero_obs), atol=1e-6)
     assert np.allclose(np.asarray(logits_train_dropped), np.asarray(logits_null), atol=1e-6)
 
+    # Guard against silent CFG dropout omission when training=True and cfg_rng=None.
+    with pytest.raises(ValueError, match="cfg_rng must be provided"):
+        model.apply(
+            active_vars,
+            tokens=protein_batch.tokens,
+            seq_mask=protein_batch.seq_mask,
+            lengths=protein_batch.lengths,
+            t=t,
+            cond_cont=zero_cont,
+            cond_cont_mask=mask_true,
+            cond_cat=null_cat,
+            training=True,
+            cfg_rng=None,
+        )
+
+    # When both dropout probabilities are 0, training=True with cfg_rng=None is allowed.
+    no_drop_cfg = base_cfg.model_copy(
+        update={
+            "featurizer": base_cfg.featurizer.model_copy(
+                update={"p_uncond": 0.0, "p_prop_drop": 0.0}
+            )
+        }
+    )
+    no_drop_model = denoiser.ProteinDenoiser(config=no_drop_cfg)
+    logits_no_drop = no_drop_model.apply(
+        active_vars,
+        tokens=protein_batch.tokens,
+        seq_mask=protein_batch.seq_mask,
+        lengths=protein_batch.lengths,
+        t=t,
+        cond_cont=zero_cont,
+        cond_cont_mask=mask_true,
+        cond_cat=null_cat,
+        training=True,
+        cfg_rng=None,
+    )
+    assert isinstance(logits_no_drop, jax.Array)
+    assert np.allclose(np.asarray(logits_no_drop), np.asarray(logits_zero_obs), atol=1e-6)
+
+
+def test_denoiser_bf16_active_blocks_and_gradients():
+    cfg = _tiny_config(use_bf16=True)
+    model = denoiser.ProteinDenoiser(config=cfg)
+    protein_batch = _make_batch(pad_len=16)
+    t = jnp.array([0.25, 0.75], dtype=jnp.float32)
+
+    variables = model.init(
+        jax.random.PRNGKey(20),
+        tokens=protein_batch.tokens,
+        seq_mask=protein_batch.seq_mask,
+        lengths=protein_batch.lengths,
+        t=t,
+        cond_cont=protein_batch.cond_cont,
+        cond_cont_mask=protein_batch.cond_cont_mask,
+        cond_cat=protein_batch.cond_cat,
+    )
+    active_params = _perturb_zero_leaves(variables["params"], jax.random.PRNGKey(21))
+
+    logits = denoiser.forward_batch(model, {"params": active_params}, protein_batch, t)
+    assert logits.shape == (2, 16, vocab.NUM_AA)
+    assert logits.dtype == jnp.float32
+    assert bool(jnp.all(jnp.isfinite(logits)))
+
+    def loss_fn(p: Mapping[str, object]) -> jax.Array:
+        out_logits = denoiser.forward_batch(model, {"params": p}, protein_batch, t)
+        log_probs = jax.nn.log_softmax(out_logits, axis=-1)
+        safe_targets = jnp.where(protein_batch.residue_mask, protein_batch.tokens, 0)
+        nll = -jnp.take_along_axis(log_probs, safe_targets[..., None], axis=-1)[..., 0]
+        denom = jnp.maximum(jnp.sum(protein_batch.residue_mask), 1)
+        return jnp.sum(jnp.where(protein_batch.residue_mask, nll, 0.0)) / denom
+
+    loss, grads = jax.jit(jax.value_and_grad(loss_fn))(active_params)
+    assert bool(jnp.isfinite(loss))
+    for path, leaf in jax.tree_util.tree_flatten_with_path(grads)[0]:
+        assert leaf.dtype == jnp.float32, f"Expected float32 grad at {path}, got {leaf.dtype}"
+        assert bool(jnp.all(jnp.isfinite(leaf))), f"Non-finite gradient at {path}"
+        assert float(jnp.max(jnp.abs(leaf))) > 0.0, f"Zero gradient at {path}"
+
 
 def test_denoiser_identity_init_and_jit_value_and_grad():
     cfg = _tiny_config(use_bf16=False)

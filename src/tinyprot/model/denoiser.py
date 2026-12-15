@@ -39,15 +39,24 @@ class ProteinDenoiser(nn.Module):
         cfg_rng: jax.Array | None = None,
     ) -> jt.Float[jt.Array, "batch seq 20"]:
         """Runs optional CFG dropout, featurization, trunk, and diffusion head."""
-        if training and cfg_rng is not None:
-            cond_cont, cond_cont_mask, cond_cat = featurizer.apply_cfg_dropout(
-                cond_cont,
-                cond_cont_mask,
-                cond_cat,
-                rng=cfg_rng,
-                p_uncond=self.config.featurizer.p_uncond,
-                p_prop_drop=self.config.featurizer.p_prop_drop,
-            )
+        if training:
+            if cfg_rng is None:
+                if (
+                    self.config.featurizer.p_uncond > 0.0
+                    or self.config.featurizer.p_prop_drop > 0.0
+                ):
+                    raise ValueError(
+                        "cfg_rng must be provided when training=True and CFG dropout is enabled."
+                    )
+            else:
+                cond_cont, cond_cont_mask, cond_cat = featurizer.apply_cfg_dropout(
+                    cond_cont,
+                    cond_cont_mask,
+                    cond_cat,
+                    rng=cfg_rng,
+                    p_uncond=self.config.featurizer.p_uncond,
+                    p_prop_drop=self.config.featurizer.p_prop_drop,
+                )
 
         trunk_inputs = featurizer.ProteinFeaturizer(
             config=self.config.featurizer,

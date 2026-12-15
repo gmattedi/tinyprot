@@ -12,10 +12,12 @@ from tinyprot import jaxtypes as jt
 
 def _resolve_attention_impl(
     attention_impl: Literal["auto", "cudnn", "xla"],
+    *,
+    use_bf16: bool,
 ) -> Literal["cudnn", "xla"]:
-    """Resolves ``"auto"`` to ``"cudnn"`` on GPU backends and ``"xla"`` otherwise."""
+    """Resolves ``"auto"`` to ``"cudnn"`` on GPU with bf16, and ``"xla"`` otherwise."""
     if attention_impl == "auto":
-        return "cudnn" if jax.default_backend() == "gpu" else "xla"
+        return "cudnn" if (jax.default_backend() == "gpu" and use_bf16) else "xla"
     return attention_impl
 
 
@@ -82,9 +84,10 @@ class DiTBlock(nn.Module):
     ) -> jt.Float[jt.Array, "batch seq hidden_dim"]:
         """Applies attention and SwiGLU FFN sub-blocks with masked residuals."""
         compute_dtype = jnp.bfloat16 if self.use_bf16 else jnp.float32
-        attn_impl = _resolve_attention_impl(self.attention_impl)
+        attn_impl = _resolve_attention_impl(self.attention_impl, use_bf16=self.use_bf16)
         head_dim = self.hidden_dim // self.num_heads
         batch_size, seq_len, _ = x.shape
+        lengths_i32 = lengths.astype(jnp.int32)
 
         adaln_table = self.param(
             "adaln_table",
@@ -121,8 +124,8 @@ class DiTBlock(nn.Module):
             q,
             k,
             v,
-            query_seq_lengths=lengths,
-            key_value_seq_lengths=lengths,
+            query_seq_lengths=lengths_i32,
+            key_value_seq_lengths=lengths_i32,
             implementation=attn_impl,
         )
         attn = attn.reshape(batch_size, seq_len, self.hidden_dim)
@@ -133,10 +136,9 @@ class DiTBlock(nn.Module):
             param_dtype=jnp.float32,
             name="out_proj",
         )(attn)
-        attn_out = jnp.where(seq_mask[..., None], attn_out.astype(jnp.float32), jnp.float32(0.0))
         x = jnp.where(
             seq_mask[..., None],
-            x + gate_msa[:, None, :] * attn_out,
+            x + gate_msa[:, None, :] * attn_out.astype(jnp.float32),
             jnp.float32(0.0),
         )
 
@@ -158,10 +160,9 @@ class DiTBlock(nn.Module):
             param_dtype=jnp.float32,
             name="ffn_down",
         )(ffn_hidden)
-        ffn_out = jnp.where(seq_mask[..., None], ffn_out.astype(jnp.float32), jnp.float32(0.0))
         return jnp.where(
             seq_mask[..., None],
-            x + gate_mlp[:, None, :] * ffn_out,
+            x + gate_mlp[:, None, :] * ffn_out.astype(jnp.float32),
             jnp.float32(0.0),
         )
 
