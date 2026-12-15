@@ -82,26 +82,26 @@ class DatasetMetadata(pydantic.BaseModel):
         return cls.model_validate_json(path.read_text(encoding="utf-8"))
 
 
+def _is_missing_scalar(value: object) -> bool:
+    """Returns whether ``value`` is None, ``pd.NA``, or a scalar NaN."""
+    if value is None or value is pd.NA:
+        return True
+    return isinstance(value, (float, np.floating)) and bool(np.isnan(value))
+
+
 def _parse_pfam_list(raw: object) -> tuple[str, ...]:
     """Normalizes a Parquet ``all_pfam_ids`` cell into a tuple of stripped strings."""
-    if raw is None or raw is pd.NA:
-        return ()
-    if isinstance(raw, (float, np.floating)) and np.isnan(raw):
+    if _is_missing_scalar(raw):
         return ()
     if isinstance(raw, str):
         return tuple(part.strip() for part in raw.split(";") if part.strip())
     if isinstance(raw, (list, tuple, np.ndarray)):
         items = raw.tolist() if isinstance(raw, np.ndarray) else raw
-        parsed: list[str] = []
-        for item in items:
-            if item is None or item is pd.NA:
-                continue
-            if isinstance(item, (float, np.floating)) and np.isnan(item):
-                continue
-            cleaned = str(item).strip()
-            if cleaned:
-                parsed.append(cleaned)
-        return tuple(parsed)
+        return tuple(
+            cleaned
+            for item in items
+            if not _is_missing_scalar(item) and (cleaned := str(item).strip())
+        )
     raise TypeError(f"Unsupported all_pfam_ids cell type: {type(raw).__name__}.")
 
 

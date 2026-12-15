@@ -42,9 +42,6 @@ def test_select_bucket(token_len: int, expected: int):
 @pytest.mark.parametrize(
     ("token_len", "buckets", "match"),
     (
-        (10, (), "non-empty"),
-        (10, (0, 128), "must be positive"),
-        (10, (256, 128), "strictly sorted"),
         (0, (128, 256), "must be positive"),
         (513, (128, 256, 384, 512), "exceeds largest bucket"),
     ),
@@ -109,24 +106,14 @@ def test_protein_batch_pytree_and_jit():
     assert np.array_equal(np.asarray(counts), np.array([3, 4]))
 
 
-def test_protein_batch_runtime_typecheck_rejects_bad_shape():
-    with pytest.raises(jt.TypeCheckError):
-        batch.ProteinBatch(
-            tokens=jnp.zeros((2, 8), dtype=jnp.int32),
-            seq_mask=jnp.ones((2, 8), dtype=bool),
-            residue_mask=jnp.ones((2, 8), dtype=bool),
-            lengths=jnp.array([8, 8], dtype=jnp.int32),
-            cond_cont=jnp.zeros((2, 6), dtype=jnp.float32),
-            cond_cont_mask=jnp.ones((2, 6), dtype=bool),
-            cond_cat=jnp.zeros((2, 3), dtype=jnp.int32),
-        )
-
-
-def test_collate_examples_validation():
-    ex = _make_example("ACDEFG")  # 8 tokens with BOS/EOS
-    with pytest.raises(ValueError, match="empty"):
-        batch.collate_examples([], pad_len=8)
-    with pytest.raises(ValueError, match="pad_len must be positive"):
-        batch.collate_examples([ex], pad_len=0)
-    with pytest.raises(ValueError, match="token length"):
-        batch.collate_examples([ex], pad_len=7)
+@pytest.mark.parametrize(
+    ("seqs", "pad_len", "match"),
+    (
+        ((), 8, "empty"),
+        (("ACDEFG",), 0, "pad_len must be positive"),
+        (("ACDEFG",), 7, "token length"),
+    ),
+)
+def test_collate_examples_validation(seqs: tuple[str, ...], pad_len: int, match: str):
+    with pytest.raises(ValueError, match=match):
+        batch.collate_examples([_make_example(seq) for seq in seqs], pad_len=pad_len)

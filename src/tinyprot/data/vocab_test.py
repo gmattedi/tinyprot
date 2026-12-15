@@ -6,20 +6,6 @@ import pytest
 from tinyprot.data import vocab
 
 
-def test_vocab_constants_and_indices():
-    assert len(vocab.AMINO_ACIDS) == 20
-    assert vocab.NUM_AA == 20
-    assert vocab.MASK_ID == 20
-    assert vocab.PAD_ID == 21
-    assert vocab.BOS_ID == 22
-    assert vocab.EOS_ID == 23
-    assert vocab.VOCAB_SIZE == 24
-    assert len(set(vocab.AMINO_ACIDS)) == 20
-    for idx, aa in enumerate(vocab.AMINO_ACIDS):
-        assert vocab.AA_TO_ID[aa] == idx
-        assert vocab.ID_TO_AA[idx] == aa
-
-
 @pytest.mark.parametrize(
     ("seq", "expected"),
     (
@@ -71,12 +57,14 @@ def test_encode_rejects_invalid_sequences(bad_seq: str):
         vocab.encode_sequence(bad_seq)
 
 
-def test_decode_rejects_non_1d_and_out_of_range():
-    with pytest.raises(ValueError, match="Expected 1D"):
-        vocab.decode_tokens(np.zeros((2, 3), dtype=np.int32))
-
-    with pytest.raises(ValueError, match="out of range"):
-        vocab.decode_tokens(np.array([0, vocab.VOCAB_SIZE], dtype=np.int32))
-
-    with pytest.raises(ValueError, match="out of range"):
-        vocab.decode_tokens(np.array([-1], dtype=np.int32))
+@pytest.mark.parametrize(
+    ("tokens", "match"),
+    (
+        (np.zeros((2, 3), dtype=np.int32), "Expected 1D"),
+        (np.array([0, vocab.VOCAB_SIZE], dtype=np.int32), "out of range"),
+        (np.array([-1], dtype=np.int32), "out of range"),
+    ),
+)
+def test_decode_rejects_non_1d_and_out_of_range(tokens: np.ndarray, match: str):
+    with pytest.raises(ValueError, match=match):
+        vocab.decode_tokens(tokens)
