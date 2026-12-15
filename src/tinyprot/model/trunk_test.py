@@ -1,5 +1,7 @@
 """Unit tests for the domain-agnostic DiT1DTrunk."""
 
+from typing import Literal
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -15,24 +17,33 @@ def _tiny_trunk_config(*, use_bf16: bool = False) -> config_lib.TrunkConfig:
     return base.model_copy(update={"use_bf16": use_bf16, "attention_impl": "auto"})
 
 
-def test_resolve_attention_impl(monkeypatch: pytest.MonkeyPatch):
-    assert trunk._resolve_attention_impl("xla", use_bf16=True) == "xla"
-    assert trunk._resolve_attention_impl("xla", use_bf16=False) == "xla"
-    assert trunk._resolve_attention_impl("cudnn", use_bf16=True) == "cudnn"
-    assert trunk._resolve_attention_impl("auto", use_bf16=True) == "xla"
-    assert trunk._resolve_attention_impl("auto", use_bf16=False) == "xla"
-
-    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
-    assert trunk._resolve_attention_impl("auto", use_bf16=True) == "cudnn"
-    assert trunk._resolve_attention_impl("auto", use_bf16=False) == "xla"
+@pytest.mark.parametrize(
+    ("backend", "impl", "use_bf16", "expected"),
+    (
+        ("cpu", "xla", True, "xla"),
+        ("cpu", "xla", False, "xla"),
+        ("cpu", "cudnn", True, "cudnn"),
+        ("cpu", "auto", True, "xla"),
+        ("cpu", "auto", False, "xla"),
+        ("gpu", "auto", True, "cudnn"),
+        ("gpu", "auto", False, "xla"),
+    ),
+)
+def test_resolve_attention_impl(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    impl: Literal["auto", "cudnn", "xla"],
+    *,
+    use_bf16: bool,
+    expected: str,
+):
+    monkeypatch.setattr(jax, "default_backend", lambda: backend)
+    assert trunk._resolve_attention_impl(impl, use_bf16=use_bf16) == expected
 
 
 def test_rope_preserves_norm_and_relative_inner_product():
-    seq_len = 24
-    num_heads = 4
-    head_dim = 32
+    seq_len, num_heads, head_dim = 24, 4, 32
     cos, sin = trunk._precompute_rope(seq_len=seq_len, head_dim=head_dim, rope_base=10_000.0)
-
     q_vec = jax.random.normal(
         jax.random.PRNGKey(20), (1, 1, num_heads, head_dim), dtype=jnp.float32
     )
@@ -41,22 +52,20 @@ def test_rope_preserves_norm_and_relative_inner_product():
     )
     q_tiled = jnp.broadcast_to(q_vec, (1, seq_len, num_heads, head_dim))
     k_tiled = jnp.broadcast_to(k_vec, (1, seq_len, num_heads, head_dim))
-
     q_rot = trunk._apply_rope(q_tiled, cos, sin)
     k_rot = trunk._apply_rope(k_tiled, cos, sin)
 
-    # Exact L2 norm preservation at every position and head.
-    orig_norms = jnp.linalg.norm(q_tiled, axis=-1)
-    rot_norms = jnp.linalg.norm(q_rot, axis=-1)
-    assert np.allclose(np.asarray(rot_norms), np.asarray(orig_norms), rtol=1e-5, atol=1e-5)
-
-    # Relative-position inner product invariance: <R(m)q, R(n)k> == <R(m+d)q, R(n+d)k>.
+    assert np.allclose(
+        np.asarray(jnp.linalg.norm(q_rot, axis=-1)),
+        np.asarray(jnp.linalg.norm(q_tiled, axis=-1)),
+        rtol=1e-5,
+        atol=1e-5,
+    )
     for m, n, shift in ((2, 7, 5), (0, 3, 11), (10, 4, 8)):
         dot_base = jnp.sum(q_rot[0, m] * k_rot[0, n], axis=-1)
         dot_shifted = jnp.sum(q_rot[0, m + shift] * k_rot[0, n + shift], axis=-1)
         assert np.allclose(np.asarray(dot_base), np.asarray(dot_shifted), rtol=1e-5, atol=1e-5)
 
-    # Different relative offsets must yield distinct inner products.
     dot_same = jnp.sum(q_rot[0, 0] * k_rot[0, 0], axis=-1)
     dot_diff = jnp.sum(q_rot[0, 0] * k_rot[0, 5], axis=-1)
     assert float(jnp.max(jnp.abs(dot_same - dot_diff))) > 1e-2
@@ -66,16 +75,12 @@ def test_rope_preserves_norm_and_relative_inner_product():
 def test_trunk_identity_init_and_dtypes(*, use_bf16: bool):
     cfg = _tiny_trunk_config(use_bf16=use_bf16)
     module = trunk.DiT1DTrunk(config=cfg)
-
-    key = jax.random.PRNGKey(0)
     x = jax.random.normal(jax.random.PRNGKey(1), (2, 16, cfg.hidden_dim), dtype=jnp.float32)
     c = jax.random.normal(jax.random.PRNGKey(2), (2, cfg.hidden_dim), dtype=jnp.float32)
     lengths = jnp.array([6, 11], dtype=jnp.int32)
 
-    variables = module.init(key, x, c, lengths)
-    # Every parameter must remain float32 even when compute uses bfloat16.
-    for leaf in jax.tree_util.tree_leaves(variables["params"]):
-        assert leaf.dtype == jnp.float32
+    variables = module.init(jax.random.PRNGKey(0), x, c, lengths)
+    assert all(leaf.dtype == jnp.float32 for leaf in jax.tree_util.tree_leaves(variables["params"]))
 
     out = module.apply(variables, x, c, lengths)
     assert isinstance(out, jax.Array)
@@ -83,18 +88,16 @@ def test_trunk_identity_init_and_dtypes(*, use_bf16: bool):
     assert out.dtype == jnp.float32
     assert bool(jnp.all(jnp.isfinite(out)))
 
-    # Zero-initialized AdaLN gates must make the trunk exact identity on valid positions.
-    assert np.allclose(np.asarray(out[0, :6]), np.asarray(x[0, :6]), atol=1e-6)
-    assert np.allclose(np.asarray(out[1, :11]), np.asarray(x[1, :11]), atol=1e-6)
-    # PAD positions must be strictly zeroed.
-    assert np.all(np.asarray(out[0, 6:]) == 0.0)
-    assert np.all(np.asarray(out[1, 11:]) == 0.0)
+    for row, valid_len in ((0, 6), (1, 11)):
+        assert np.allclose(
+            np.asarray(out[row, :valid_len]), np.asarray(x[row, :valid_len]), atol=1e-6
+        )
+        assert np.all(np.asarray(out[row, valid_len:]) == 0.0)
 
 
 def test_trunk_pad_invariance_with_active_blocks():
     cfg = _tiny_trunk_config(use_bf16=False)
     module = trunk.DiT1DTrunk(config=cfg)
-
     x16 = jax.random.normal(jax.random.PRNGKey(10), (2, 16, cfg.hidden_dim), dtype=jnp.float32)
     c = jax.random.normal(jax.random.PRNGKey(11), (2, cfg.hidden_dim), dtype=jnp.float32)
     lengths = jnp.array([5, 9], dtype=jnp.int32)
@@ -106,58 +109,47 @@ def test_trunk_pad_invariance_with_active_blocks():
 
     out16 = module.apply(active_vars, x16, c, lengths)
     assert isinstance(out16, jax.Array)
-    # Confirm blocks actually transformed valid positions (not stuck at identity).
     assert float(jnp.max(jnp.abs(out16[0, :5] - x16[0, :5]))) > 1e-3
 
-    # Corrupting PAD positions in x16 must leave valid outputs unchanged.
     x16_corrupt = x16.at[0, 5:].set(500.0).at[1, 9:].set(-500.0)
     out16_corrupt = module.apply(active_vars, x16_corrupt, c, lengths)
-    assert isinstance(out16_corrupt, jax.Array)
-    assert np.allclose(np.asarray(out16[0, :5]), np.asarray(out16_corrupt[0, :5]), atol=1e-5)
-    assert np.allclose(np.asarray(out16[1, :9]), np.asarray(out16_corrupt[1, :9]), atol=1e-5)
-
-    # Non-int32 integer lengths (e.g. int16) must cast cleanly to int32 for attention.
     out_i16 = module.apply(active_vars, x16, c, lengths.astype(jnp.int16))
-    assert isinstance(out_i16, jax.Array)
-    assert np.allclose(np.asarray(out16), np.asarray(out_i16), atol=1e-6)
-
-    # Padding the same sequences to a longer bucket (32) must match valid outputs closely.
     x32 = jnp.concatenate([x16, jnp.full((2, 16, cfg.hidden_dim), 99.0, dtype=jnp.float32)], axis=1)
     out32 = module.apply(active_vars, x32, c, lengths)
+    assert isinstance(out16_corrupt, jax.Array)
+    assert isinstance(out_i16, jax.Array)
     assert isinstance(out32, jax.Array)
-    assert np.allclose(np.asarray(out16[0, :5]), np.asarray(out32[0, :5]), rtol=1e-4, atol=1e-4)
-    assert np.allclose(np.asarray(out16[1, :9]), np.asarray(out32[1, :9]), rtol=1e-4, atol=1e-4)
-    assert np.all(np.asarray(out32[0, 5:]) == 0.0)
-    assert np.all(np.asarray(out32[1, 9:]) == 0.0)
+    assert np.allclose(np.asarray(out16), np.asarray(out_i16), atol=1e-6)
+
+    for row, valid_len in ((0, 5), (1, 9)):
+        ref = np.asarray(out16[row, :valid_len])
+        assert np.allclose(ref, np.asarray(out16_corrupt[row, :valid_len]), atol=1e-5)
+        assert np.allclose(ref, np.asarray(out32[row, :valid_len]), rtol=1e-4, atol=1e-4)
+        assert np.all(np.asarray(out32[row, valid_len:]) == 0.0)
 
 
-def test_trunk_validation_errors():
+@pytest.mark.parametrize(
+    ("seq_len_delta", "x_dim_delta", "c_dim_delta", "exc_type", "match"),
+    (
+        (0, 16, 0, jt.TypeCheckError, None),
+        (0, 16, 16, ValueError, "hidden_dim"),
+        (1, 0, 0, ValueError, "max_seq_len"),
+    ),
+)
+def test_trunk_validation_errors(
+    seq_len_delta: int,
+    x_dim_delta: int,
+    c_dim_delta: int,
+    exc_type: type[Exception],
+    match: str | None,
+):
     cfg = _tiny_trunk_config(use_bf16=False)
     module = trunk.DiT1DTrunk(config=cfg)
-    c = jnp.zeros((1, cfg.hidden_dim), dtype=jnp.float32)
-    lengths = jnp.array([4], dtype=jnp.int32)
-
-    with pytest.raises(jt.TypeCheckError):
+    seq_len = cfg.max_seq_len + seq_len_delta if seq_len_delta else 8
+    with pytest.raises(exc_type, match=match):
         module.init(
             jax.random.PRNGKey(0),
-            jnp.zeros((1, 8, cfg.hidden_dim + 16), dtype=jnp.float32),
-            c,
-            lengths,
-        )
-
-    wrong_dim = cfg.hidden_dim + 16
-    with pytest.raises(ValueError, match="hidden_dim"):
-        module.init(
-            jax.random.PRNGKey(0),
-            jnp.zeros((1, 8, wrong_dim), dtype=jnp.float32),
-            jnp.zeros((1, wrong_dim), dtype=jnp.float32),
-            lengths,
-        )
-
-    with pytest.raises(ValueError, match="max_seq_len"):
-        module.init(
-            jax.random.PRNGKey(0),
-            jnp.zeros((1, cfg.max_seq_len + 1, cfg.hidden_dim), dtype=jnp.float32),
-            c,
-            lengths,
+            jnp.zeros((1, seq_len, cfg.hidden_dim + x_dim_delta), dtype=jnp.float32),
+            jnp.zeros((1, cfg.hidden_dim + c_dim_delta), dtype=jnp.float32),
+            jnp.array([4], dtype=jnp.int32),
         )

@@ -78,9 +78,15 @@ def _span_mask(
     return (positions >= start_col) & (positions < end[:, None]) & residue_mask
 
 
-def _validate_eval_frac(frac: float) -> None:
+def _eval_span_setup(
+    lengths: jt.Int[jt.Array, "batch"],  # noqa: F821
+    frac: float,
+) -> tuple[jt.Int[jt.Array, "batch"], jt.Int[jt.Array, "batch"]]:  # noqa: F821
+    """Validates ``frac`` and returns ``(num_residues, span_len)``."""
     if not 0.0 < frac <= 1.0:
         raise ValueError(f"frac must lie in (0, 1], got {frac}.")
+    num_residues = _residue_counts(lengths)
+    return num_residues, _span_lengths_from_frac(num_residues, frac)
 
 
 @jt.typed
@@ -238,9 +244,7 @@ def make_inpaint_span_mask(
     Returns:
         Boolean active mask of shape ``(batch, seq)``.
     """
-    _validate_eval_frac(frac)
-    num_residues = _residue_counts(lengths)
-    span_len = _span_lengths_from_frac(num_residues, frac)
+    num_residues, span_len = _eval_span_setup(lengths, frac)
     has_flanks, inpaint_len = _inpaint_span_length(num_residues, span_len)
     start = jnp.where(
         has_flanks,
@@ -266,9 +270,7 @@ def make_outpaint_prefix_mask(
     Returns:
         Boolean active mask of shape ``(batch, seq)``.
     """
-    _validate_eval_frac(frac)
-    num_residues = _residue_counts(lengths)
-    span_len = _span_lengths_from_frac(num_residues, frac)
+    _, span_len = _eval_span_setup(lengths, frac)
     return _span_mask(residue_mask, jnp.int32(1), jnp.int32(1) + span_len)
 
 
@@ -288,8 +290,6 @@ def make_outpaint_suffix_mask(
     Returns:
         Boolean active mask of shape ``(batch, seq)``.
     """
-    _validate_eval_frac(frac)
-    num_residues = _residue_counts(lengths)
-    span_len = _span_lengths_from_frac(num_residues, frac)
+    num_residues, span_len = _eval_span_setup(lengths, frac)
     c_end = jnp.int32(1) + num_residues
     return _span_mask(residue_mask, c_end - span_len, c_end)

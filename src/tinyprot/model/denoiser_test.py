@@ -14,13 +14,22 @@ from tinyprot.data import batch, vocab
 from tinyprot.model import _test_utils, denoiser
 
 
-def _tiny_config(*, use_bf16: bool = False) -> config_lib.ModelConfig:
+def _tiny_config(
+    *,
+    use_bf16: bool = False,
+    p_uncond: float | None = None,
+    p_prop_drop: float | None = None,
+) -> config_lib.ModelConfig:
     base = config_lib.tiny_model_config()
-    return base.model_copy(
-        update={
-            "trunk": base.trunk.model_copy(update={"use_bf16": use_bf16, "attention_impl": "auto"})
-        }
-    )
+    updates: dict[str, Any] = {
+        "trunk": base.trunk.model_copy(update={"use_bf16": use_bf16, "attention_impl": "auto"})
+    }
+    feat_updates = {
+        k: v for k, v in (("p_uncond", p_uncond), ("p_prop_drop", p_prop_drop)) if v is not None
+    }
+    if feat_updates:
+        updates["featurizer"] = base.featurizer.model_copy(update=feat_updates)
+    return base.model_copy(update=updates)
 
 
 def _make_batch(pad_len: int) -> batch.ProteinBatch:
@@ -44,18 +53,11 @@ def _make_batch(pad_len: int) -> batch.ProteinBatch:
 def _init_denoiser(
     model: denoiser.ProteinDenoiser,
     key: jax.Array,
-    protein_batch: batch.ProteinBatch,
+    pb: batch.ProteinBatch,
     t: jax.Array,
 ) -> Mapping[str, Any]:
     return model.init(
-        key,
-        tokens=protein_batch.tokens,
-        seq_mask=protein_batch.seq_mask,
-        lengths=protein_batch.lengths,
-        t=t,
-        cond_cont=protein_batch.cond_cont,
-        cond_cont_mask=protein_batch.cond_cont_mask,
-        cond_cat=protein_batch.cond_cat,
+        key, pb.tokens, pb.seq_mask, pb.lengths, t, pb.cond_cont, pb.cond_cont_mask, pb.cond_cat
     )
 
 
@@ -73,39 +75,35 @@ def _residue_nll_loss(
     return jnp.sum(jnp.where(protein_batch.residue_mask, nll, 0.0)) / denom
 
 
+def _assert_finite_nonzero_f32_grads(grads: Mapping[str, Any]) -> None:
+    for path, leaf in jax.tree_util.tree_flatten_with_path(grads)[0]:
+        assert leaf.dtype == jnp.float32, f"Expected float32 grad at {path}, got {leaf.dtype}"
+        assert bool(jnp.all(jnp.isfinite(leaf))), f"Non-finite gradient at {path}"
+        assert float(jnp.max(jnp.abs(leaf))) > 0.0, f"Zero gradient at {path}"
+
+
 @pytest.mark.parametrize("use_bf16", (False, True))
 def test_denoiser_shapes_dtypes_and_forward_batch(*, use_bf16: bool):
-    cfg = _tiny_config(use_bf16=use_bf16)
-    model = denoiser.ProteinDenoiser(config=cfg)
+    model = denoiser.ProteinDenoiser(config=_tiny_config(use_bf16=use_bf16))
     protein_batch = _make_batch(pad_len=16)
     t = jnp.array([0.25, 0.75], dtype=jnp.float32)
 
     variables = _init_denoiser(model, jax.random.PRNGKey(0), protein_batch, t)
-    for leaf in jax.tree_util.tree_leaves(variables["params"]):
-        assert leaf.dtype == jnp.float32
+    assert all(leaf.dtype == jnp.float32 for leaf in jax.tree_util.tree_leaves(variables["params"]))
 
     logits = denoiser.forward_batch(model, variables, protein_batch, t)
     assert logits.shape == (2, 16, vocab.NUM_AA)
     assert logits.dtype == jnp.float32
     assert bool(jnp.all(jnp.isfinite(logits)))
 
-    # Passing masked tokens overrides protein_batch.tokens.
     noised_tokens = protein_batch.tokens.at[:, 2].set(vocab.MASK_ID)
-    logits_noised = denoiser.forward_batch(
-        model,
-        variables,
-        protein_batch,
-        t,
-        tokens=noised_tokens,
-    )
+    logits_noised = denoiser.forward_batch(model, variables, protein_batch, t, tokens=noised_tokens)
     assert float(jnp.max(jnp.abs(logits[:, 2] - logits_noised[:, 2]))) > 1e-3
 
 
 def test_denoiser_pad_invariance_mutated_tokens_and_bucket_length():
-    cfg = _tiny_config(use_bf16=False)
-    model = denoiser.ProteinDenoiser(config=cfg)
-    batch16 = _make_batch(pad_len=16)
-    batch32 = _make_batch(pad_len=32)
+    model = denoiser.ProteinDenoiser(config=_tiny_config(use_bf16=False))
+    batch16, batch32 = _make_batch(pad_len=16), _make_batch(pad_len=32)
     t = jnp.array([0.3, 0.7], dtype=jnp.float32)
 
     variables = _init_denoiser(model, jax.random.PRNGKey(1), batch16, t)
@@ -114,165 +112,88 @@ def test_denoiser_pad_invariance_mutated_tokens_and_bucket_length():
     }
 
     logits16 = denoiser.forward_batch(model, active_vars, batch16, t)
-
-    # 1. Mutating token IDs at PAD positions leaves valid-position logits bit-close.
-    mutated_tokens = batch16.tokens.at[0, 8:].set(jnp.arange(8, dtype=jnp.int32))
-    mutated_tokens = mutated_tokens.at[1, 13:].set(jnp.array([15, 16, 17], dtype=jnp.int32))
-    logits16_mutated = denoiser.forward_batch(
-        model,
-        active_vars,
-        batch16,
-        t,
-        tokens=mutated_tokens,
+    mutated = (
+        batch16.tokens.at[0, 8:]
+        .set(jnp.arange(8, dtype=jnp.int32))
+        .at[1, 13:]
+        .set(jnp.array([15, 16, 17], dtype=jnp.int32))
     )
-    assert np.allclose(
-        np.asarray(logits16[0, :8]),
-        np.asarray(logits16_mutated[0, :8]),
-        rtol=1e-4,
-        atol=1e-4,
-    )
-    assert np.allclose(
-        np.asarray(logits16[1, :13]),
-        np.asarray(logits16_mutated[1, :13]),
-        rtol=1e-4,
-        atol=1e-4,
-    )
-
-    # 2. Padding the exact same sequences to bucket 32 leaves valid-position logits bit-close.
+    logits16_mut = denoiser.forward_batch(model, active_vars, batch16, t, tokens=mutated)
     logits32 = denoiser.forward_batch(model, active_vars, batch32, t)
-    assert np.allclose(
-        np.asarray(logits16[0, :8]),
-        np.asarray(logits32[0, :8]),
-        rtol=1e-4,
-        atol=1e-4,
-    )
-    assert np.allclose(
-        np.asarray(logits16[1, :13]),
-        np.asarray(logits32[1, :13]),
-        rtol=1e-4,
-        atol=1e-4,
-    )
+
+    for row, valid_len in ((0, 8), (1, 13)):
+        ref = np.asarray(logits16[row, :valid_len])
+        assert np.allclose(ref, np.asarray(logits16_mut[row, :valid_len]), rtol=1e-4, atol=1e-4)
+        assert np.allclose(ref, np.asarray(logits32[row, :valid_len]), rtol=1e-4, atol=1e-4)
 
 
 def test_denoiser_cfg_null_vs_zero_separation_and_training_flag():
-    base_cfg = _tiny_config(use_bf16=False)
-    cfg = base_cfg.model_copy(
-        update={
-            "featurizer": base_cfg.featurizer.model_copy(
-                update={"p_uncond": 1.0, "p_prop_drop": 0.0}
-            )
-        }
-    )
-    model = denoiser.ProteinDenoiser(config=cfg)
+    model = denoiser.ProteinDenoiser(config=_tiny_config(p_uncond=1.0, p_prop_drop=0.0))
     protein_batch = _make_batch(pad_len=16)
     t = jnp.array([0.5, 0.5], dtype=jnp.float32)
 
-    zero_obs_batch = dataclasses.replace(
+    zero_obs = dataclasses.replace(
         protein_batch,
         cond_cont=jnp.zeros_like(protein_batch.cond_cont),
         cond_cont_mask=jnp.ones_like(protein_batch.cond_cont_mask),
         cond_cat=jnp.zeros_like(protein_batch.cond_cat),
     )
     null_batch = dataclasses.replace(
-        zero_obs_batch,
-        cond_cont_mask=jnp.zeros_like(protein_batch.cond_cont_mask),
+        zero_obs, cond_cont_mask=jnp.zeros_like(protein_batch.cond_cont_mask)
     )
 
-    variables = _init_denoiser(model, jax.random.PRNGKey(3), zero_obs_batch, t)
+    variables = _init_denoiser(model, jax.random.PRNGKey(3), zero_obs, t)
     active_vars = {
         "params": _test_utils.perturb_zero_leaves(variables["params"], jax.random.PRNGKey(4))
     }
 
-    logits_zero_obs = denoiser.forward_batch(model, active_vars, zero_obs_batch, t)
+    logits_zero = denoiser.forward_batch(model, active_vars, zero_obs, t)
     logits_null = denoiser.forward_batch(model, active_vars, null_batch, t)
-    assert float(jnp.max(jnp.abs(logits_zero_obs - logits_null))) > 1e-3
+    assert float(jnp.max(jnp.abs(logits_zero - logits_null))) > 1e-3
 
     # training=False ignores cfg_rng; training=True with p_uncond=1.0 drops to null conditioning.
-    logits_eval_with_rng = denoiser.forward_batch(
-        model,
-        active_vars,
-        zero_obs_batch,
-        t,
-        training=False,
-        cfg_rng=jax.random.PRNGKey(99),
+    key = jax.random.PRNGKey(99)
+    logits_eval = denoiser.forward_batch(
+        model, active_vars, zero_obs, t, training=False, cfg_rng=key
     )
-    logits_train_dropped = denoiser.forward_batch(
-        model,
-        active_vars,
-        zero_obs_batch,
-        t,
-        training=True,
-        cfg_rng=jax.random.PRNGKey(99),
+    logits_drop = denoiser.forward_batch(
+        model, active_vars, zero_obs, t, training=True, cfg_rng=key
     )
-    assert np.allclose(np.asarray(logits_eval_with_rng), np.asarray(logits_zero_obs), atol=1e-6)
-    assert np.allclose(np.asarray(logits_train_dropped), np.asarray(logits_null), atol=1e-6)
+    assert np.allclose(np.asarray(logits_eval), np.asarray(logits_zero), atol=1e-6)
+    assert np.allclose(np.asarray(logits_drop), np.asarray(logits_null), atol=1e-6)
 
-    # Guard against silent CFG dropout omission when training=True and cfg_rng=None.
     with pytest.raises(ValueError, match="cfg_rng must be provided"):
-        denoiser.forward_batch(
-            model,
-            active_vars,
-            zero_obs_batch,
-            t,
-            training=True,
-            cfg_rng=None,
-        )
+        denoiser.forward_batch(model, active_vars, zero_obs, t, training=True, cfg_rng=None)
 
-    # When both dropout probabilities are 0, training=True with cfg_rng=None is allowed.
-    no_drop_cfg = base_cfg.model_copy(
-        update={
-            "featurizer": base_cfg.featurizer.model_copy(
-                update={"p_uncond": 0.0, "p_prop_drop": 0.0}
-            )
-        }
-    )
-    no_drop_model = denoiser.ProteinDenoiser(config=no_drop_cfg)
+    no_drop_model = denoiser.ProteinDenoiser(config=_tiny_config(p_uncond=0.0, p_prop_drop=0.0))
     logits_no_drop = denoiser.forward_batch(
-        no_drop_model,
-        active_vars,
-        zero_obs_batch,
-        t,
-        training=True,
-        cfg_rng=None,
+        no_drop_model, active_vars, zero_obs, t, training=True, cfg_rng=None
     )
-    assert np.allclose(np.asarray(logits_no_drop), np.asarray(logits_zero_obs), atol=1e-6)
+    assert np.allclose(np.asarray(logits_no_drop), np.asarray(logits_zero), atol=1e-6)
 
 
 def test_denoiser_bf16_active_blocks_and_gradients():
-    cfg = _tiny_config(use_bf16=True)
-    model = denoiser.ProteinDenoiser(config=cfg)
+    model = denoiser.ProteinDenoiser(config=_tiny_config(use_bf16=True))
     protein_batch = _make_batch(pad_len=16)
     t = jnp.array([0.25, 0.75], dtype=jnp.float32)
 
     variables = _init_denoiser(model, jax.random.PRNGKey(20), protein_batch, t)
     active_params = _test_utils.perturb_zero_leaves(variables["params"], jax.random.PRNGKey(21))
 
-    logits = denoiser.forward_batch(model, {"params": active_params}, protein_batch, t)
-    assert logits.shape == (2, 16, vocab.NUM_AA)
-    assert logits.dtype == jnp.float32
-    assert bool(jnp.all(jnp.isfinite(logits)))
-
     loss, grads = jax.jit(
         jax.value_and_grad(lambda p: _residue_nll_loss(model, p, protein_batch, t))
     )(active_params)
     assert bool(jnp.isfinite(loss))
-    for path, leaf in jax.tree_util.tree_flatten_with_path(grads)[0]:
-        assert leaf.dtype == jnp.float32, f"Expected float32 grad at {path}, got {leaf.dtype}"
-        assert bool(jnp.all(jnp.isfinite(leaf))), f"Non-finite gradient at {path}"
-        assert float(jnp.max(jnp.abs(leaf))) > 0.0, f"Zero gradient at {path}"
+    _assert_finite_nonzero_f32_grads(grads)
 
 
 def test_denoiser_identity_init_and_jit_value_and_grad():
-    cfg = _tiny_config(use_bf16=False)
-    model = denoiser.ProteinDenoiser(config=cfg)
+    model = denoiser.ProteinDenoiser(config=_tiny_config(use_bf16=False))
     protein_batch = _make_batch(pad_len=16)
     t = jnp.array([0.2, 0.6], dtype=jnp.float32)
 
-    variables = _init_denoiser(model, jax.random.PRNGKey(5), protein_batch, t)
-    params = variables["params"]
+    params = _init_denoiser(model, jax.random.PRNGKey(5), protein_batch, t)["params"]
     assert isinstance(params, Mapping)
-
-    # Confirm AdaLN-Single tables and projections are zero-initialized.
     assert np.all(np.asarray(params["trunk"]["adaln_proj"]["kernel"]) == 0.0)
     assert np.all(np.asarray(params["trunk"]["block_0"]["adaln_table"]) == 0.0)
     assert np.all(np.asarray(params["head"]["adaln_proj"]["kernel"]) == 0.0)
@@ -280,21 +201,13 @@ def test_denoiser_identity_init_and_jit_value_and_grad():
     value_and_grad_fn = jax.jit(
         jax.value_and_grad(lambda p: _residue_nll_loss(model, p, protein_batch, t))
     )
-
-    # Step 0 (identity init): outputs and gradients are finite and well-conditioned.
     loss0, grads0 = value_and_grad_fn(params)
-    assert bool(jnp.isfinite(loss0))
     assert 0.5 < float(loss0) < 10.0
-    for leaf in jax.tree_util.tree_leaves(grads0):
-        assert bool(jnp.all(jnp.isfinite(leaf)))
+    assert all(bool(jnp.all(jnp.isfinite(leaf))) for leaf in jax.tree_util.tree_leaves(grads0))
 
-    # Take one small gradient step off the zero-gate saddle point, then verify every
-    # parameter leaf in the entire model receives finite, non-zero gradients.
+    # One step off the zero-gate saddle point activates gradients across every parameter leaf.
     step1_params = jax.tree_util.tree_map(lambda p, g: p - 0.1 * g, params, grads0)
     loss1, grads1 = value_and_grad_fn(step1_params)
     assert bool(jnp.isfinite(loss1))
     assert float(loss1) < float(loss0)
-
-    for path, leaf in jax.tree_util.tree_flatten_with_path(grads1)[0]:
-        assert bool(jnp.all(jnp.isfinite(leaf))), f"Non-finite gradient at {path}"
-        assert float(jnp.max(jnp.abs(leaf))) > 0.0, f"Zero gradient at {path}"
+    _assert_finite_nonzero_f32_grads(grads1)

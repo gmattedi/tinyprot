@@ -2,6 +2,7 @@
 
 import collections
 from collections.abc import Sequence
+import itertools
 import math
 from typing import Final
 
@@ -13,7 +14,6 @@ from tinyprot.data import properties, vocab
 FIDELITY_PROPERTY_NAMES: Final[tuple[str, ...]] = properties.CONT_PROPERTY_NAMES[1:]
 _NUM_FIDELITY_PROPERTIES: Final[int] = len(FIDELITY_PROPERTY_NAMES)
 _ASCII_LUT_SIZE: Final[int] = 128
-_MIN_DIPEPTIDE_LEN: Final[int] = 2
 _MIN_HOMOPOLYMER_RUN: Final[int] = 2
 _MIN_CORRELATION_SAMPLES: Final[int] = 2
 _MATRIX_NDIM: Final[int] = 2
@@ -35,81 +35,58 @@ def _encode_ascii_aa(seq: str) -> np.ndarray:
     """Encodes a sequence into canonical AA IDs ``0..19`` (``-1`` for non-canonical)."""
     if not seq:
         return np.empty(0, dtype=np.int16)
-    raw = np.frombuffer(seq.encode("ascii", errors="replace"), dtype=np.uint8)
-    return _AA_ASCII_LUT[raw]
+    return _AA_ASCII_LUT[np.frombuffer(seq.encode("ascii", errors="replace"), dtype=np.uint8)]
+
+
+def _normalize_counts(counts: np.ndarray) -> np.ndarray:
+    """Normalizes integer frequency counts to ``float64`` probabilities (or zeros)."""
+    total = int(counts.sum())
+    return (
+        counts.astype(np.float64) / float(total)
+        if total > 0
+        else np.zeros(counts.shape, dtype=np.float64)
+    )
 
 
 def aa_frequencies_1mer(seqs: Sequence[str]) -> np.ndarray:
-    """Computes normalized canonical 20-AA frequencies across ``seqs``.
-
-    Args:
-        seqs: Collection of protein sequences.
-
-    Returns:
-        1D ``float64`` array of shape ``(20,)`` summing to ``1.0`` (or all zeros
-        if no canonical residues are present).
-    """
+    """Computes normalized canonical 20-AA frequencies ``(20,)`` across ``seqs``."""
     counts = np.zeros(vocab.NUM_AA, dtype=np.int64)
     for seq in seqs:
         ids = _encode_ascii_aa(seq)
         valid = ids[ids >= 0]
         if valid.size:
             counts += np.bincount(valid, minlength=vocab.NUM_AA)
-    total = int(counts.sum())
-    if total == 0:
-        return np.zeros(vocab.NUM_AA, dtype=np.float64)
-    return counts.astype(np.float64) / float(total)
+    return _normalize_counts(counts)
 
 
 def aa_frequencies_2mer(seqs: Sequence[str]) -> np.ndarray:
-    """Computes normalized canonical 400-dipeptide frequencies across ``seqs``.
-
-    Adjacent pairs never cross sequence boundaries.
-
-    Args:
-        seqs: Collection of protein sequences.
-
-    Returns:
-        1D ``float64`` array of shape ``(400,)`` summing to ``1.0`` (or all zeros
-        if no canonical dipeptides are present).
-    """
+    """Computes normalized 400-dipeptide frequencies ``(400,)`` within sequence boundaries."""
     num_pairs = vocab.NUM_AA * vocab.NUM_AA
     counts = np.zeros(num_pairs, dtype=np.int64)
     for seq in seqs:
-        if len(seq) < _MIN_DIPEPTIDE_LEN:
-            continue
         ids = _encode_ascii_aa(seq)
-        left = ids[:-1]
-        right = ids[1:]
+        left, right = ids[:-1], ids[1:]
         valid = (left >= 0) & (right >= 0)
         if np.any(valid):
-            pair_ids = left[valid].astype(np.int64) * vocab.NUM_AA + right[valid].astype(np.int64)
+            pair_ids = left[valid].astype(np.int64) * vocab.NUM_AA + right[valid]
             counts += np.bincount(pair_ids, minlength=num_pairs)
-    total = int(counts.sum())
-    if total == 0:
-        return np.zeros(num_pairs, dtype=np.float64)
-    return counts.astype(np.float64) / float(total)
+    return _normalize_counts(counts)
 
 
 def jensen_shannon_divergence(p: np.ndarray, q: np.ndarray) -> float:
     """Computes base-2 Jensen-Shannon divergence in bits (bounded in ``[0, 1]``).
-
-    Inputs are normalized to sum to ``1.0`` when non-empty. Zero bins are handled
-    cleanly using the convention ``0 * log2(0 / m) = 0``.
 
     Args:
         p: First non-negative 1D discrete distribution.
         q: Second non-negative 1D discrete distribution of the same shape.
 
     Returns:
-        Base-2 Jensen-Shannon divergence ``0.5 * KL_2(p || m) + 0.5 * KL_2(q || m)``.
+        Base-2 JSD ``0.5 * KL_2(p || m) + 0.5 * KL_2(q || m)``.
 
     Raises:
-        ValueError: If shapes differ or either distribution contains negative or
-            non-finite values.
+        ValueError: If shapes differ or values are negative or non-finite.
     """
-    p_arr = np.asarray(p, dtype=np.float64)
-    q_arr = np.asarray(q, dtype=np.float64)
+    p_arr, q_arr = np.asarray(p, dtype=np.float64), np.asarray(q, dtype=np.float64)
     if p_arr.shape != q_arr.shape:
         raise ValueError(f"Distribution shapes must match, got {p_arr.shape} vs {q_arr.shape}.")
     if not (np.all(np.isfinite(p_arr)) and np.all(np.isfinite(q_arr))):
@@ -117,19 +94,15 @@ def jensen_shannon_divergence(p: np.ndarray, q: np.ndarray) -> float:
     if np.any(p_arr < 0.0) or np.any(q_arr < 0.0):
         raise ValueError("Distributions must be non-negative.")
 
-    p_sum = float(p_arr.sum())
-    q_sum = float(q_arr.sum())
+    p_sum, q_sum = float(p_arr.sum()), float(q_arr.sum())
     if p_sum == 0.0 and q_sum == 0.0:
         return 0.0
     if p_sum == 0.0 or q_sum == 0.0:
         return 1.0
 
-    p_norm = p_arr / p_sum
-    q_norm = q_arr / q_sum
+    p_norm, q_norm = p_arr / p_sum, q_arr / q_sum
     midpoint = 0.5 * (p_norm + q_norm)
-
-    p_pos = p_norm > 0.0
-    q_pos = q_norm > 0.0
+    p_pos, q_pos = p_norm > 0.0, q_norm > 0.0
     kl_p = float(np.sum(p_norm[p_pos] * np.log2(p_norm[p_pos] / midpoint[p_pos])))
     kl_q = float(np.sum(q_norm[q_pos] * np.log2(q_norm[q_pos] / midpoint[q_pos])))
     return max(0.0, 0.5 * (kl_p + kl_q))
@@ -138,20 +111,11 @@ def jensen_shannon_divergence(p: np.ndarray, q: np.ndarray) -> float:
 def initiator_met_rate(seqs: Sequence[str]) -> float:
     """Computes the fraction of non-empty sequences starting with methionine ``'M'``."""
     non_empty = [seq for seq in seqs if seq]
-    if not non_empty:
-        return 0.0
-    return sum(1 for seq in non_empty if seq[0] == "M") / float(len(non_empty))
+    return sum(seq[0] == "M" for seq in non_empty) / float(len(non_empty)) if non_empty else 0.0
 
 
 def homopolymer_rate(seqs: Sequence[str], min_run: int = 4) -> float:
     """Computes the fraction of residues inside identical-AA runs of length ``>= min_run``.
-
-    Args:
-        seqs: Collection of protein sequences.
-        min_run: Minimum contiguous run length counted as a homopolymer (``>= 2``).
-
-    Returns:
-        Fraction of total residues belonging to homopolymer runs.
 
     Raises:
         ValueError: If ``min_run < 2``.
@@ -162,37 +126,20 @@ def homopolymer_rate(seqs: Sequence[str], min_run: int = 4) -> float:
     total_residues = 0
     homopolymer_residues = 0
     for seq in seqs:
-        n = len(seq)
-        if n == 0:
-            continue
-        total_residues += n
-        run_len = 1
-        prev = seq[0]
-        for ch in seq[1:]:
-            if ch == prev:
-                run_len += 1
-            else:
-                if run_len >= min_run:
-                    homopolymer_residues += run_len
-                prev = ch
-                run_len = 1
-        if run_len >= min_run:
-            homopolymer_residues += run_len
-
-    if total_residues == 0:
-        return 0.0
-    return homopolymer_residues / float(total_residues)
+        total_residues += len(seq)
+        for _, group in itertools.groupby(seq):
+            run_len = sum(1 for _ in group)
+            if run_len >= min_run:
+                homopolymer_residues += run_len
+    return homopolymer_residues / float(total_residues) if total_residues > 0 else 0.0
 
 
 def _window_entropy_bits(seq: str) -> float:
     """Computes base-2 Shannon entropy of characters in a non-empty string."""
-    n = len(seq)
-    counts = collections.Counter(seq)
-    entropy = 0.0
-    for count in counts.values():
-        prob = count / float(n)
-        entropy -= prob * math.log2(prob)
-    return entropy
+    n = float(len(seq))
+    return 0.0 - sum(
+        (count / n) * math.log2(count / n) for count in collections.Counter(seq).values()
+    )
 
 
 def _count_low_complexity_windows(
@@ -209,30 +156,23 @@ def _count_low_complexity_windows(
     if n < window:
         return int(_window_entropy_bits(seq) < entropy_threshold), 1
 
-    inv_window = 1.0 / float(window)
+    inv_w = 1.0 / float(window)
     counts = collections.Counter(seq[:window])
-    sum_c_log_c = sum(c_log2_c[count] for count in counts.values())
-    low_windows = int(log2_w - (sum_c_log_c * inv_window) < entropy_threshold)
-    total_windows = 1
 
-    for idx in range(window, n):
-        leaving = seq[idx - window]
-        entering = seq[idx]
-        if leaving != entering:
-            new_leave = counts[leaving] - 1
-            if new_leave == 0:
-                del counts[leaving]
-            else:
-                counts[leaving] = new_leave
-            counts[entering] = counts.get(entering, 0) + 1
-
+    def _is_low() -> bool:
         # Recompute directly from active counts to avoid cumulative float drift.
-        sum_c_log_c = sum(c_log2_c[count] for count in counts.values())
-        total_windows += 1
-        if log2_w - (sum_c_log_c * inv_window) < entropy_threshold:
-            low_windows += 1
+        return log2_w - sum(c_log2_c[c] for c in counts.values()) * inv_w < entropy_threshold
 
-    return low_windows, total_windows
+    low_windows = int(_is_low())
+    for idx in range(window, n):
+        leaving, entering = seq[idx - window], seq[idx]
+        if leaving != entering:
+            counts[leaving] -= 1
+            if counts[leaving] == 0:
+                del counts[leaving]
+            counts[entering] += 1
+        low_windows += int(_is_low())
+    return low_windows, n - window + 1
 
 
 def low_complexity_rate(
@@ -240,18 +180,9 @@ def low_complexity_rate(
     window: int = 12,
     entropy_threshold: float = 2.0,
 ) -> float:
-    """Computes the fraction of sliding windows with Shannon entropy below threshold.
+    """Computes the fraction of sliding windows with Shannon entropy below ``entropy_threshold``.
 
-    Non-empty sequences shorter than ``window`` are evaluated as a single window
-    covering the full sequence.
-
-    Args:
-        seqs: Collection of protein sequences.
-        window: Sliding window size in residues (``>= 1``).
-        entropy_threshold: Base-2 Shannon entropy cutoff in bits.
-
-    Returns:
-        Fraction of evaluated windows with entropy strictly below ``entropy_threshold``.
+    Non-empty sequences shorter than ``window`` are evaluated as a single window.
 
     Raises:
         ValueError: If ``window < 1``.
@@ -270,24 +201,24 @@ def low_complexity_rate(
         )
         low_windows += seq_low
         total_windows += seq_total
-
-    if total_windows == 0:
-        return 0.0
-    return low_windows / float(total_windows)
+    return low_windows / float(total_windows) if total_windows > 0 else 0.0
 
 
 def _compute_property_matrix(seqs: Sequence[str]) -> np.ndarray:
     """Computes an ``(N, 6)`` matrix of raw continuous physicochemical properties."""
     if not seqs:
         return np.empty((0, properties.NUM_CONT_PROPERTIES), dtype=np.float64)
-    rows = [properties.compute_properties(seq).astype(np.float64) for seq in seqs]
-    return np.stack(rows, axis=0)
+    return np.stack([properties.compute_properties(seq).astype(np.float64) for seq in seqs], axis=0)
 
 
-def _extract_fidelity_columns(arr: np.ndarray, name: str) -> np.ndarray:
-    """Extracts the 5 sequence-computable property columns from ``(N, 6)`` or ``(N, 5)``."""
+def _extract_fidelity_columns(arr: np.ndarray, name: str, expected_rows: int) -> np.ndarray:
+    """Validates shape and extracts the 5 fidelity columns from ``(N, 6)`` or ``(N, 5)``."""
     if arr.ndim != _MATRIX_NDIM:
         raise ValueError(f"{name} must be 2D, got shape {arr.shape}.")
+    if arr.shape[0] != expected_rows:
+        raise ValueError(
+            f"{name} row count ({arr.shape[0]}) must match len(generated_seqs) ({expected_rows})."
+        )
     if arr.shape[1] == properties.NUM_CONT_PROPERTIES:
         return arr[:, 1:]
     if arr.shape[1] == _NUM_FIDELITY_PROPERTIES:
@@ -304,14 +235,13 @@ def _regression_metrics_1d(y_true: np.ndarray, y_pred: np.ndarray) -> tuple[floa
     if n == 0:
         return float("nan"), float("nan"), float("nan")
     mae = float(np.mean(np.abs(y_pred - y_true)))
-    ss_res = float(np.sum((y_pred - y_true) ** 2))
-    ss_tot = float(np.sum((y_true - np.mean(y_true)) ** 2))
+    true_centered = y_true - np.mean(y_true)
+    ss_tot = float(np.sum(true_centered**2))
     if n < _MIN_CORRELATION_SAMPLES or ss_tot <= _VARIANCE_EPS:
         return float("nan"), float("nan"), mae
-    r2 = 1.0 - (ss_res / ss_tot)
+    r2 = 1.0 - float(np.sum((y_pred - y_true) ** 2)) / ss_tot
     pred_centered = y_pred - np.mean(y_pred)
-    true_centered = y_true - np.mean(y_true)
-    denom = float(np.sqrt(np.sum(pred_centered**2) * np.sum(true_centered**2)))
+    denom = float(np.sqrt(np.sum(pred_centered**2) * ss_tot))
     pearson = (
         float(np.sum(pred_centered * true_centered) / denom)
         if denom > _VARIANCE_EPS
@@ -326,60 +256,44 @@ def property_fidelity_metrics(
     *,
     mask: np.ndarray | None = None,
 ) -> dict[str, float]:
-    """Evaluates conditioning fidelity across the 5 sequence-computable properties.
-
-    Evaluates ``net_charge_per_res``, ``gravy``, ``isoelectric_point``,
-    ``aromaticity``, and ``frac_charged`` (skipping ``log_length``, which is fixed
-    by sampling length). ``target_props`` must be in raw physical units (not z-scored).
+    """Evaluates conditioning fidelity across ``FIDELITY_PROPERTY_NAMES`` in raw physical units.
 
     Args:
-        target_props: Target property array of shape ``(N, 6)`` (matching
-            ``CONT_PROPERTY_NAMES``) or ``(N, 5)`` (matching ``FIDELITY_PROPERTY_NAMES``).
+        target_props: Target property array of shape ``(N, 6)`` or ``(N, 5)``.
         generated_seqs: ``N`` generated canonical protein sequences.
-        mask: Optional boolean mask of shape ``(N, 6)`` or ``(N, 5)`` marking
-            conditioned properties to include in evaluation.
+        mask: Optional boolean mask of shape ``(N, 6)`` or ``(N, 5)``.
 
     Returns:
-        Dictionary with ``r2_<prop>``, ``pearson_<prop>``, ``mae_<prop>``, and
-        ``r2_mean`` (mean over finite per-property ``r2`` values).
+        Dictionary with ``r2_<prop>``, ``pearson_<prop>``, ``mae_<prop>``, and ``r2_mean``.
 
     Raises:
         ValueError: If array shapes are incompatible with ``len(generated_seqs)``.
     """
+    n_seqs = len(generated_seqs)
     target_arr = _extract_fidelity_columns(
-        np.asarray(target_props, dtype=np.float64), "target_props"
+        np.asarray(target_props, dtype=np.float64), "target_props", n_seqs
     )
-    if target_arr.shape[0] != len(generated_seqs):
-        raise ValueError(
-            f"target_props row count ({target_arr.shape[0]}) must match "
-            f"len(generated_seqs) ({len(generated_seqs)})."
-        )
-
-    if mask is not None:
-        mask_arr = _extract_fidelity_columns(np.asarray(mask, dtype=bool), "mask")
-        if mask_arr.shape[0] != len(generated_seqs):
-            raise ValueError(
-                f"mask row count ({mask_arr.shape[0]}) must match "
-                f"len(generated_seqs) ({len(generated_seqs)})."
-            )
-    else:
-        mask_arr = np.ones_like(target_arr, dtype=bool)
-
+    mask_arr = (
+        _extract_fidelity_columns(np.asarray(mask, dtype=bool), "mask", n_seqs)
+        if mask is not None
+        else np.ones_like(target_arr, dtype=bool)
+    )
     pred_arr = _compute_property_matrix(generated_seqs)[:, 1:]
 
     results: dict[str, float] = {}
-    r2_values: list[float] = []
     for col_idx, prop_name in enumerate(FIDELITY_PROPERTY_NAMES):
         valid = mask_arr[:, col_idx]
         r2, pearson, mae = _regression_metrics_1d(
             target_arr[valid, col_idx], pred_arr[valid, col_idx]
         )
-        results[f"r2_{prop_name}"] = r2
-        results[f"pearson_{prop_name}"] = pearson
-        results[f"mae_{prop_name}"] = mae
-        if math.isfinite(r2):
-            r2_values.append(r2)
-
+        results.update(
+            {f"r2_{prop_name}": r2, f"pearson_{prop_name}": pearson, f"mae_{prop_name}": mae}
+        )
+    r2_values = [
+        results[f"r2_{name}"]
+        for name in FIDELITY_PROPERTY_NAMES
+        if math.isfinite(results[f"r2_{name}"])
+    ]
     results["r2_mean"] = float(np.mean(r2_values)) if r2_values else float("nan")
     return results
 
@@ -388,18 +302,7 @@ def property_wasserstein_metrics(
     generated_seqs: Sequence[str],
     reference_seqs: Sequence[str],
 ) -> dict[str, float]:
-    """Computes 1D Wasserstein distances ``w1_<prop>`` against reference sequences.
-
-    Evaluates the 5 sequence-computable physicochemical properties in
-    ``FIDELITY_PROPERTY_NAMES``.
-
-    Args:
-        generated_seqs: Generated canonical protein sequences.
-        reference_seqs: Reference canonical protein sequences (e.g., validation split).
-
-    Returns:
-        Dictionary mapping ``w1_<prop>`` to its 1D Wasserstein distance.
-    """
+    """Computes 1D Wasserstein distances ``w1_<prop>`` across ``FIDELITY_PROPERTY_NAMES``."""
     if not generated_seqs or not reference_seqs:
         return {f"w1_{name}": float("nan") for name in FIDELITY_PROPERTY_NAMES}
 
@@ -412,19 +315,10 @@ def property_wasserstein_metrics(
 
 
 def kmer_jaccard_diversity(seqs: Sequence[str], k: int = 3) -> dict[str, float]:
-    """Computes sequence uniqueness and pairwise k-mer Jaccard distance diversity.
+    """Computes sequence uniqueness and pairwise k-mer Jaccard distance (mean and p05).
 
-    Uses Jaccard *distance* ``1 - |A & B| / |A | B|`` so higher values indicate
-    greater diversity and the 5th percentile (``p05``) surfaces mode collapse or
-    near-duplicate pairs.
-
-    Args:
-        seqs: Collection of protein sequences.
-        k: k-mer length (``>= 1``, defaults to ``3``).
-
-    Returns:
-        Dictionary containing ``unique_frac``, ``pw_{k}mer_jaccard_mean``, and
-        ``pw_{k}mer_jaccard_p05``.
+    Uses Jaccard distance ``1 - |A & B| / |A | B|`` so higher values indicate
+    greater diversity and ``p05`` surfaces mode collapse or near-duplicate pairs.
 
     Raises:
         ValueError: If ``k < 1``.
@@ -432,14 +326,10 @@ def kmer_jaccard_diversity(seqs: Sequence[str], k: int = 3) -> dict[str, float]:
     if k < 1:
         raise ValueError(f"k must be >= 1, got {k}.")
 
-    mean_key = f"pw_{k}mer_jaccard_mean"
-    p05_key = f"pw_{k}mer_jaccard_p05"
+    mean_key, p05_key = f"pw_{k}mer_jaccard_mean", f"pw_{k}mer_jaccard_p05"
     n = len(seqs)
-    if n == 0:
-        return {"unique_frac": 0.0, mean_key: 0.0, p05_key: 0.0}
-
-    unique_frac = len(set(seqs)) / float(n)
-    if n == 1:
+    unique_frac = len(set(seqs)) / float(n) if n > 0 else 0.0
+    if n <= 1:
         return {"unique_frac": unique_frac, mean_key: 0.0, p05_key: 0.0}
 
     kmer_to_col: dict[str, int] = {}
@@ -453,29 +343,20 @@ def kmer_jaccard_diversity(seqs: Sequence[str], k: int = 3) -> dict[str, float]:
         else:
             kmers = set()
         for kmer in kmers:
-            col = kmer_to_col.get(kmer)
-            if col is None:
-                col = len(kmer_to_col)
-                kmer_to_col[kmer] = col
             rows.append(row_idx)
-            cols.append(col)
+            cols.append(kmer_to_col.setdefault(kmer, len(kmer_to_col)))
 
-    num_cols = max(len(kmer_to_col), 1)
     data = np.ones(len(rows), dtype=np.int32)
-    mat = sparse.csr_matrix((data, (rows, cols)), shape=(n, num_cols), dtype=np.int32)
+    mat = sparse.csr_matrix(
+        (data, (rows, cols)), shape=(n, max(len(kmer_to_col), 1)), dtype=np.int32
+    )
     inter = (mat @ mat.T).toarray()
     sizes = np.asarray(mat.sum(axis=1), dtype=np.int32).ravel()
     union = sizes[:, None] + sizes[None, :] - inter
 
     iu, ju = np.triu_indices(n, k=1)
-    inter_pairs = inter[iu, ju]
     union_pairs = union[iu, ju]
-    similarity = np.where(
-        union_pairs > 0,
-        inter_pairs / np.maximum(union_pairs, 1),
-        1.0,
-    )
-    distances = 1.0 - similarity
+    distances = 1.0 - np.where(union_pairs > 0, inter[iu, ju] / np.maximum(union_pairs, 1), 1.0)
     return {
         "unique_frac": unique_frac,
         mean_key: float(np.mean(distances)),
@@ -484,21 +365,10 @@ def kmer_jaccard_diversity(seqs: Sequence[str], k: int = 3) -> dict[str, float]:
 
 
 def positional_entropy(seqs: Sequence[str], active_indices: Sequence[int]) -> float:
-    """Computes mean base-2 Shannon entropy per active position across samples.
-
-    Measures completion diversity across repeated samples generated for the same
-    inpainting or outpainting prompt.
-
-    Args:
-        seqs: Repeated completion sequences of compatible lengths.
-        active_indices: 0-based residue indices belonging to the generated region.
-
-    Returns:
-        Mean per-position base-2 Shannon entropy in bits (``0.0`` if either input
-        is empty).
+    """Computes mean base-2 Shannon entropy per active position across ``seqs``.
 
     Raises:
-        ValueError: If any active index is out of bounds for any sequence in ``seqs``.
+        ValueError: If any active index is out of bounds for the shortest sequence.
     """
     if not seqs or not active_indices:
         return 0.0
@@ -510,8 +380,7 @@ def positional_entropy(seqs: Sequence[str], active_indices: Sequence[int]) -> fl
             raise ValueError(
                 f"Active index {idx} out of range for shortest sequence length {min_len}."
             )
-        column = "".join(seq[idx] for seq in seqs)
-        entropies.append(_window_entropy_bits(column))
+        entropies.append(_window_entropy_bits("".join(seq[idx] for seq in seqs)))
     return float(np.mean(entropies))
 
 
@@ -520,24 +389,13 @@ def junction_2mer_jsd(
     reference_seqs: Sequence[str],
     splice_positions: Sequence[int] | Sequence[Sequence[int]],
 ) -> float:
-    """Computes 2-mer JSD for dipeptides straddling inpaint/outpaint splice seams.
+    """Computes 2-mer JSD for dipeptides ``seq[p - 1 : p + 1]`` straddling splice seams.
 
-    Each splice boundary index ``p`` marks the seam between residue ``p - 1`` and
-    residue ``p``, contributing the dipeptide ``seq[p - 1 : p + 1]``. Boundary
-    positions with ``p <= 0`` or ``p >= len(seq)`` (no straddling pair) are ignored.
-
-    Args:
-        completed_seqs: Completed sequences from inpainting/outpainting.
-        reference_seqs: Reference sequences providing the background 2-mer distribution.
-        splice_positions: Either a shared sequence of boundary indices applied to all
-            ``completed_seqs`` or one sequence of boundary indices per completed sequence.
-
-    Returns:
-        Base-2 Jensen-Shannon divergence between junction dipeptides and reference 2-mers.
+    Accepts shared or per-sequence ``splice_positions``; boundary positions ``p <= 0``
+    or ``p >= len(seq)`` are ignored.
 
     Raises:
-        ValueError: If per-sequence ``splice_positions`` does not match
-            ``len(completed_seqs)``.
+        ValueError: If per-sequence ``splice_positions`` length mismatches ``completed_seqs``.
     """
     if not completed_seqs:
         return 0.0
@@ -558,13 +416,11 @@ def junction_2mer_jsd(
     for seq, positions in zip(completed_seqs, per_seq_positions, strict=True):
         seq_len = len(seq)
         junction_dipeptides.extend(seq[pos - 1 : pos + 1] for pos in positions if 0 < pos < seq_len)
-
     if not junction_dipeptides:
         return 0.0
-
-    junction_freq = aa_frequencies_2mer(junction_dipeptides)
-    ref_freq = aa_frequencies_2mer(reference_seqs)
-    return jensen_shannon_divergence(junction_freq, ref_freq)
+    return jensen_shannon_divergence(
+        aa_frequencies_2mer(junction_dipeptides), aa_frequencies_2mer(reference_seqs)
+    )
 
 
 def summarize_generation_metrics(
@@ -573,35 +429,20 @@ def summarize_generation_metrics(
     target_props: np.ndarray | None = None,
     target_mask: np.ndarray | None = None,
 ) -> dict[str, float]:
-    """Computes a flat summary dict of Tier 2 generation health and fidelity metrics.
-
-    Args:
-        generated_seqs: Generated canonical protein sequences.
-        reference_seqs: Reference canonical protein sequences (e.g., validation split).
-        target_props: Optional target physical properties of shape ``(N, 6)`` or
-            ``(N, 5)`` for conditioning fidelity evaluation.
-        target_mask: Optional boolean mask matching ``target_props``.
-
-    Returns:
-        Flat ``dict[str, float]`` combining composition JSDs, biophysical health,
-        Wasserstein property distances, k-mer diversity, and (if provided)
-        conditioning fidelity.
-    """
-    metrics: dict[str, float] = {
+    """Computes a flat summary dict of Tier 2 generation health, diversity, and fidelity metrics."""
+    summary: dict[str, float] = {
         "aa_jsd_1mer": jensen_shannon_divergence(
-            aa_frequencies_1mer(generated_seqs),
-            aa_frequencies_1mer(reference_seqs),
+            aa_frequencies_1mer(generated_seqs), aa_frequencies_1mer(reference_seqs)
         ),
         "aa_jsd_2mer": jensen_shannon_divergence(
-            aa_frequencies_2mer(generated_seqs),
-            aa_frequencies_2mer(reference_seqs),
+            aa_frequencies_2mer(generated_seqs), aa_frequencies_2mer(reference_seqs)
         ),
         "init_M_rate": initiator_met_rate(generated_seqs),
         "homopolymer_rate": homopolymer_rate(generated_seqs),
         "low_complexity_rate": low_complexity_rate(generated_seqs),
+        **property_wasserstein_metrics(generated_seqs, reference_seqs),
+        **kmer_jaccard_diversity(generated_seqs, k=3),
     }
-    metrics.update(property_wasserstein_metrics(generated_seqs, reference_seqs))
-    metrics.update(kmer_jaccard_diversity(generated_seqs, k=3))
     if target_props is not None:
-        metrics.update(property_fidelity_metrics(target_props, generated_seqs, mask=target_mask))
-    return metrics
+        summary.update(property_fidelity_metrics(target_props, generated_seqs, mask=target_mask))
+    return summary

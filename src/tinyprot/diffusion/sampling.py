@@ -78,29 +78,23 @@ def guided_log_probs(  # noqa: PLR0917
     cfg_scale: float = 1.0,
     temperature: float = 1.0,
 ) -> jt.Float[jt.Array, "batch seq 20"]:
-    """Computes temperature-scaled log-probabilities with log-space CFG.
+    """Computes temperature-scaled 20-AA log-probabilities with log-space CFG.
 
-    Uses the standard classifier-free guidance scale convention:
-      - ``cfg_scale == 0.0``: single unconditional forward pass.
-      - ``cfg_scale == 1.0``: single conditional forward pass.
-      - Otherwise: two forward passes combined in normalized log-probability space:
-        ``log_p_uncond + cfg_scale * (log_p_cond - log_p_uncond)``.
+    Uses 1 pass for ``cfg_scale`` in ``{0.0, 1.0}`` and 2 passes otherwise:
+    ``log_p_uncond + cfg_scale * (log_p_cond - log_p_uncond)``.
 
     Args:
-        params: Flax parameter PyTree for ``denoiser`` (the ``"params"`` collection).
+        params: Flax ``"params"`` PyTree for ``denoiser``.
         denoiser: Configured ``ProteinDenoiser`` module.
-        tokens: Current token IDs of shape ``(batch, seq)``.
-        seq_mask: ``True`` on valid tokens, ``False`` on ``[PAD]``.
-        lengths: Unpadded token length per example including ``[BOS]``/``[EOS]``.
-        t: Per-example continuous diffusion noise level in ``[0, 1]``.
+        tokens: Token IDs ``(batch, seq)``.
+        seq_mask: Valid-token mask ``(batch, seq)`` (``False`` on ``[PAD]``).
+        lengths: Unpadded token lengths including ``[BOS]``/``[EOS]``.
+        t: Per-example diffusion noise level in ``[0, 1]``.
         cond_cont: Z-scored continuous property targets.
-        cond_cont_mask: ``True`` for observed continuous properties.
+        cond_cont_mask: Observation mask for ``cond_cont``.
         cond_cat: Categorical targets ``[superkingdom_id, fold_family_id]``.
-        cfg_scale: Non-negative classifier-free guidance weight.
+        cfg_scale: Non-negative CFG guidance weight.
         temperature: Strictly positive softmax sampling temperature.
-
-    Returns:
-        Normalized ``float32`` log-probabilities over the 20 canonical amino acids.
 
     Raises:
         ValueError: If ``temperature <= 0`` or ``cfg_scale < 0`` (or non-finite).
@@ -112,73 +106,29 @@ def guided_log_probs(  # noqa: PLR0917
 
     inv_temp = jnp.float32(1.0 / temperature)
 
-    def forward_uncond() -> jt.Float[jt.Array, "batch seq 20"]:
-        return _forward_logits(
-            params,
-            denoiser,
-            tokens,
-            seq_mask,
-            lengths,
-            t,
-            jnp.zeros_like(cond_cont),
-            jnp.zeros_like(cond_cont_mask),
-            jnp.zeros_like(cond_cat),
+    def _run(
+        cc: jt.Float[jt.Array, "batch num_cont"],
+        ccm: jt.Bool[jt.Array, "batch num_cont"],
+        ccat: jt.Int[jt.Array, "batch 2"],
+    ) -> jt.Float[jt.Array, "batch seq 20"]:
+        return _forward_logits(params, denoiser, tokens, seq_mask, lengths, t, cc, ccm, ccat)
+
+    def _run_uncond() -> jt.Float[jt.Array, "batch seq 20"]:
+        return _run(
+            jnp.zeros_like(cond_cont), jnp.zeros_like(cond_cont_mask), jnp.zeros_like(cond_cat)
         )
 
     if cfg_scale == 0.0:
-        return jax.nn.log_softmax(forward_uncond() * inv_temp, axis=-1)
+        return jax.nn.log_softmax(_run_uncond() * inv_temp, axis=-1)
 
-    logits_cond = _forward_logits(
-        params,
-        denoiser,
-        tokens,
-        seq_mask,
-        lengths,
-        t,
-        cond_cont,
-        cond_cont_mask,
-        cond_cat,
-    )
+    logits_cond = _run(cond_cont, cond_cont_mask, cond_cat)
     if cfg_scale == 1.0:
         return jax.nn.log_softmax(logits_cond * inv_temp, axis=-1)
 
     log_p_cond = jax.nn.log_softmax(logits_cond, axis=-1)
-    log_p_uncond = jax.nn.log_softmax(forward_uncond(), axis=-1)
+    log_p_uncond = jax.nn.log_softmax(_run_uncond(), axis=-1)
     guided = log_p_uncond + jnp.float32(cfg_scale) * (log_p_cond - log_p_uncond)
     return jax.nn.log_softmax(guided * inv_temp, axis=-1)
-
-
-def _ancestral_step(  # noqa: PLR0917
-    step_rng: jt.Array,
-    tokens: jt.Int[jt.Array, "batch seq"],
-    log_probs: jt.Float[jt.Array, "batch seq 20"],
-    free_mask: jt.Bool[jt.Array, "batch seq"],
-    t: jt.Float[jt.Array, ""],
-    s: jt.Float[jt.Array, ""],
-    noise_config: config_lib.NoiseConfig,
-) -> jt.Int[jt.Array, "batch seq"]:
-    """Executes one ancestral absorbing-state MDLM reverse step ``t -> s``."""
-    cat_rng, unmask_rng = jax.random.split(step_rng)
-    candidates = jax.random.categorical(cat_rng, log_probs, axis=-1).astype(jnp.int32)
-
-    alpha_t = schedule.alpha(t, noise_config)
-    alpha_s = schedule.alpha(s, noise_config)
-    mask_p_t = schedule.mask_prob(t, noise_config)
-
-    is_final = s <= jnp.float32(0.0)
-    p_unmask = jnp.where(
-        is_final,
-        jnp.float32(1.0),
-        jnp.clip(
-            (alpha_s - alpha_t) / jnp.maximum(mask_p_t, jnp.float32(_PROB_DENOM_EPS)),
-            jnp.float32(0.0),
-            jnp.float32(1.0),
-        ),
-    )
-
-    u = jax.random.uniform(unmask_rng, shape=tokens.shape, dtype=jnp.float32)
-    should_unmask = (tokens == jnp.int32(vocab.MASK_ID)) & free_mask & (is_final | (u < p_unmask))
-    return jnp.where(should_unmask, candidates, tokens)
 
 
 def _remdm_step(  # noqa: PLR0917
@@ -189,62 +139,53 @@ def _remdm_step(  # noqa: PLR0917
     t: jt.Float[jt.Array, ""],
     s: jt.Float[jt.Array, ""],
     noise_config: config_lib.NoiseConfig,
-    remask_rate: float,
+    remask_rate: float = 0.0,
 ) -> jt.Int[jt.Array, "batch seq"]:
-    """Executes one confidence-guided ReMDM reverse step ``t -> s``."""
+    """Executes one ancestral MDLM (``remask_rate == 0``) or ReMDM reverse step ``t -> s``."""
+    zero, one, eps = jnp.float32(0.0), jnp.float32(1.0), jnp.float32(_PROB_DENOM_EPS)
     cat_rng, unmask_rng, jitter_rng = jax.random.split(step_rng, 3)
     candidates = jax.random.categorical(cat_rng, log_probs, axis=-1).astype(jnp.int32)
 
     alpha_t = schedule.alpha(t, noise_config)
     alpha_s = schedule.alpha(s, noise_config)
-    mask_p_t = schedule.mask_prob(t, noise_config)
-    mask_p_s = schedule.mask_prob(s, noise_config)
+    mask_p_t = jnp.maximum(schedule.mask_prob(t, noise_config), eps)
+    is_final = s <= zero
 
-    # Cap remasking rate by (1 - alpha_s) / alpha_t so the marginal unmasked
-    # fraction tracks alpha(s) and remasking smoothly anneals to 0 at s == 0.
-    is_final = s <= jnp.float32(0.0)
-    sigma_t = jnp.where(
-        is_final,
-        jnp.float32(0.0),
-        jnp.minimum(
-            jnp.float32(remask_rate),
-            mask_p_s / jnp.maximum(alpha_t, jnp.float32(_PROB_DENOM_EPS)),
-        ),
-    )
+    if remask_rate == 0.0:
+        sigma_t = zero
+    else:
+        # Cap remasking by (1 - alpha_s) / alpha_t so marginal unmasked fraction tracks
+        # alpha(s) and remasking smoothly anneals to 0 at s == 0.
+        mask_p_s = schedule.mask_prob(s, noise_config)
+        sigma_t = jnp.where(
+            is_final,
+            zero,
+            jnp.minimum(jnp.float32(remask_rate), mask_p_s / jnp.maximum(alpha_t, eps)),
+        )
+
     p_unmask = jnp.where(
-        is_final,
-        jnp.float32(1.0),
-        jnp.clip(
-            (alpha_s - alpha_t + sigma_t * alpha_t)
-            / jnp.maximum(mask_p_t, jnp.float32(_PROB_DENOM_EPS)),
-            jnp.float32(0.0),
-            jnp.float32(1.0),
-        ),
+        is_final, one, jnp.clip((alpha_s - alpha_t + sigma_t * alpha_t) / mask_p_t, zero, one)
     )
-
-    u = jax.random.uniform(unmask_rng, shape=tokens.shape, dtype=jnp.float32)
     is_masked = tokens == jnp.int32(vocab.MASK_ID)
-    should_unmask = is_masked & free_mask & (is_final | (u < p_unmask))
-    next_tokens = jnp.where(should_unmask, candidates, tokens)
+    u = jax.random.uniform(unmask_rng, shape=tokens.shape, dtype=jnp.float32)
+    next_tokens = jnp.where(is_masked & free_mask & (is_final | (u < p_unmask)), candidates, tokens)
 
     if remask_rate == 0.0:
         return next_tokens
 
     unmasked_free = (~is_masked) & free_mask
     safe_tokens = jnp.clip(tokens, jnp.int32(0), jnp.int32(vocab.NUM_AA - 1))
-    probs = jnp.exp(log_probs)
-    token_conf = jnp.take_along_axis(probs, safe_tokens[..., None], axis=-1)[..., 0]
+    token_conf = jnp.take_along_axis(jnp.exp(log_probs), safe_tokens[..., None], axis=-1)[..., 0]
     jitter = jnp.float32(_REMASK_TIE_JITTER) * jax.random.uniform(
         jitter_rng, shape=tokens.shape, dtype=jnp.float32
     )
     scores = jnp.where(unmasked_free, token_conf + jitter, jnp.float32(jnp.inf))
 
-    order = jnp.argsort(scores, axis=-1)
-    ranks = jnp.argsort(order, axis=-1)
-    num_unmasked = jnp.sum(unmasked_free, axis=-1)
-    k_remask = jnp.floor(sigma_t * num_unmasked.astype(jnp.float32)).astype(jnp.int32)
+    ranks = jnp.argsort(jnp.argsort(scores, axis=-1), axis=-1)
+    k_remask = jnp.floor(sigma_t * jnp.sum(unmasked_free, axis=-1).astype(jnp.float32)).astype(
+        jnp.int32
+    )
     should_remask = unmasked_free & (ranks < k_remask[:, None]) & (~is_final)
-
     return jnp.where(should_remask, jnp.int32(vocab.MASK_ID), next_tokens)
 
 
@@ -266,30 +207,9 @@ def sample_tokens(  # noqa: PLR0917
 ) -> jt.Int[jt.Array, "batch seq"]:
     """Runs JIT-compatible reverse discrete diffusion sampling from ``initial_tokens``.
 
-    Positions where ``clamp_mask`` is ``True`` or ``residue_mask`` is ``False``
-    (fixed motif residues, ``[BOS]``, ``[EOS]``, ``[PAD]``) are never modified or
-    remasked. Every masked free residue position is guaranteed to hold a canonical
-    amino acid token ID in ``0..19`` upon completion.
-
-    Args:
-        params: Flax parameter PyTree for ``denoiser`` (the ``"params"`` collection).
-        denoiser: Configured ``ProteinDenoiser`` module.
-        rng: JAX PRNG key.
-        initial_tokens: Initial padded token array ``[BOS] + residues/MASK + [EOS] + [PAD]...``.
-        clamp_mask: ``True`` on clamped motif residues and special tokens; ``False``
-            on positions to generate.
-        seq_mask: ``True`` on ``[BOS]..[EOS]``, ``False`` on ``[PAD]``.
-        residue_mask: ``True`` on canonical residue positions, ``False`` on
-            ``[BOS]``, ``[EOS]``, and ``[PAD]``.
-        lengths: Unpadded token lengths including ``[BOS]`` and ``[EOS]``.
-        cond_cont: Z-scored continuous property targets.
-        cond_cont_mask: ``True`` for observed continuous properties.
-        cond_cat: Categorical targets ``[superkingdom_id, fold_family_id]``.
-        noise_config: Diffusion noise schedule configuration.
-        sampling_config: Sampler type, step count, temperature, CFG, and remask rate.
-
-    Returns:
-        Final sampled ``int32`` token array of shape ``(batch, seq)``.
+    Clamped and non-residue positions (motifs, ``[BOS]``, ``[EOS]``, ``[PAD]``) are
+    never modified or remasked; every masked free residue finishes in ``0..19``.
+    See ``guided_log_probs`` for conditioning and mask tensor conventions.
 
     Raises:
         ValueError: If ``sampling_config.sampler`` is unsupported.
@@ -303,13 +223,17 @@ def sample_tokens(  # noqa: PLR0917
     batch_size = initial_tokens.shape[0]
     free_mask = (~clamp_mask) & residue_mask
     ts = schedule.sampling_timesteps(sampling_config.num_steps, noise_config)
+    effective_remask = (
+        0.0
+        if sampling_config.sampler is config_lib.SamplerType.ANCESTRAL
+        else sampling_config.remask_rate
+    )
 
     def body_fn(
         step_idx: jt.Int[jt.Array, ""],
         tokens: jt.Int[jt.Array, "batch seq"],
     ) -> jt.Int[jt.Array, "batch seq"]:
-        t = ts[step_idx]
-        s = ts[step_idx + 1]
+        t, s = ts[step_idx], ts[step_idx + 1]
         t_batch = jnp.full((batch_size,), t, dtype=jnp.float32)
         log_probs = guided_log_probs(
             params,
@@ -324,32 +248,25 @@ def sample_tokens(  # noqa: PLR0917
             cfg_scale=sampling_config.cfg_scale,
             temperature=sampling_config.temperature,
         )
-        step_rng = jax.random.fold_in(rng, step_idx)
-        if sampling_config.sampler is config_lib.SamplerType.ANCESTRAL:
-            return _ancestral_step(step_rng, tokens, log_probs, free_mask, t, s, noise_config)
         return _remdm_step(
-            step_rng,
+            jax.random.fold_in(rng, step_idx),
             tokens,
             log_probs,
             free_mask,
             t,
             s,
             noise_config,
-            sampling_config.remask_rate,
+            effective_remask,
         )
 
     final_tokens = jax.lax.fori_loop(
-        0,
-        sampling_config.num_steps,
-        body_fn,
-        jnp.asarray(initial_tokens, dtype=jnp.int32),
+        0, sampling_config.num_steps, body_fn, jnp.asarray(initial_tokens, dtype=jnp.int32)
     )
     return jnp.asarray(final_tokens, dtype=jnp.int32)
 
 
 def _broadcast_cond_array(
     arr: np.ndarray | jt.Array,
-    *,
     batch_size: int,
     trailing_dim: int,
     dtype: npt.DTypeLike,
@@ -396,43 +313,39 @@ def _prepare_conditioning(
             )
             cont_mask[:, 0] = True
     else:
-        cont = _broadcast_cond_array(
-            cond_cont,
-            batch_size=batch_size,
-            trailing_dim=num_cont,
-            dtype=np.float32,
-            name="cond_cont",
+        cont = _broadcast_cond_array(cond_cont, batch_size, num_cont, np.float32, "cond_cont")
+        cont_mask = (
+            np.ones((batch_size, num_cont), dtype=bool)
+            if cond_cont_mask is None
+            else _broadcast_cond_array(cond_cont_mask, batch_size, num_cont, bool, "cond_cont_mask")
         )
-        if cond_cont_mask is None:
-            cont_mask = np.ones((batch_size, num_cont), dtype=bool)
-        else:
-            cont_mask = _broadcast_cond_array(
-                cond_cont_mask,
-                batch_size=batch_size,
-                trailing_dim=num_cont,
-                dtype=bool,
-                name="cond_cont_mask",
-            )
         cont = np.where(cont_mask, cont, np.float32(0.0))
 
-    if cond_cat is None:
-        cat = np.zeros((batch_size, 2), dtype=np.int32)
-    else:
-        cat = _broadcast_cond_array(
-            cond_cat,
-            batch_size=batch_size,
-            trailing_dim=2,
-            dtype=np.int32,
-            name="cond_cat",
-        )
+    cat = (
+        np.zeros((batch_size, 2), dtype=np.int32)
+        if cond_cat is None
+        else _broadcast_cond_array(cond_cat, batch_size, 2, np.int32, "cond_cat")
+    )
     return cont, cont_mask, cat
 
 
-def _normalize_prompts(
+def collate_prompts(
     prompts: Sequence[prompts_lib.PromptSpec],
-) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Validates prompt shapes and converts ``tokens``/``clamp_mask`` once to host arrays."""
-    normalized: list[tuple[np.ndarray, np.ndarray]] = []
+    pad_len: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pads ``prompts`` into ``(tokens, clamp_mask, seq_mask, residue_mask, lengths)``.
+
+    Non-residue positions (``[BOS]``, ``[EOS]``, ``[PAD]``) are always clamped.
+
+    Raises:
+        ValueError: If any prompt has malformed shapes or exceeds ``pad_len``.
+    """
+    batch_size = len(prompts)
+    initial_tokens = np.full((batch_size, pad_len), vocab.PAD_ID, dtype=np.int32)
+    clamp_mask = np.ones((batch_size, pad_len), dtype=bool)
+    seq_mask = np.zeros((batch_size, pad_len), dtype=bool)
+    lengths = np.empty(batch_size, dtype=np.int32)
+
     for idx, prompt in enumerate(prompts):
         tok = np.asarray(prompt.tokens, dtype=np.int32)
         cmask = np.asarray(prompt.clamp_mask, dtype=bool)
@@ -441,23 +354,9 @@ def _normalize_prompts(
                 f"Prompt {idx} must have matching 1D tokens and clamp_mask, "
                 f"got {tok.shape} and {cmask.shape}."
             )
-        normalized.append((tok, cmask))
-    return normalized
-
-
-def _collate_normalized_prompts(
-    normalized: Sequence[tuple[np.ndarray, np.ndarray]],
-    pad_len: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Pads pre-validated ``(tokens, clamp_mask)`` pairs to ``pad_len``."""
-    batch_size = len(normalized)
-    initial_tokens = np.full((batch_size, pad_len), vocab.PAD_ID, dtype=np.int32)
-    clamp_mask = np.ones((batch_size, pad_len), dtype=bool)
-    seq_mask = np.zeros((batch_size, pad_len), dtype=bool)
-    lengths = np.empty(batch_size, dtype=np.int32)
-
-    for idx, (tok, cmask) in enumerate(normalized):
         length = int(tok.shape[0])
+        if length > pad_len:
+            raise ValueError(f"Prompt {idx} token length ({length}) exceeds pad_len ({pad_len}).")
         initial_tokens[idx, :length] = tok
         clamp_mask[idx, :length] = cmask
         seq_mask[idx, :length] = True
@@ -469,28 +368,7 @@ def _collate_normalized_prompts(
         & (initial_tokens != vocab.EOS_ID)
         & (initial_tokens != vocab.PAD_ID)
     )
-    clamp_mask = clamp_mask | (~residue_mask)
-    return initial_tokens, clamp_mask, seq_mask, residue_mask, lengths
-
-
-def collate_prompts(
-    prompts: Sequence[prompts_lib.PromptSpec],
-    pad_len: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Pads ``prompts`` into ``(tokens, clamp_mask, seq_mask, residue_mask, lengths)``.
-
-    Non-residue positions (``[BOS]``, ``[EOS]``, and ``[PAD]``) are always forced
-    to ``clamp_mask = True`` so reverse diffusion never alters boundary or padding tokens.
-
-    Args:
-        prompts: Sequence of ``PromptSpec`` objects.
-        pad_len: Target static padded sequence length.
-
-    Returns:
-        Tuple of host NumPy arrays ``(initial_tokens, clamp_mask, seq_mask,
-        residue_mask, lengths)``.
-    """
-    return _collate_normalized_prompts(_normalize_prompts(prompts), pad_len)
+    return initial_tokens, clamp_mask | (~residue_mask), seq_mask, residue_mask, lengths
 
 
 def sample_prompts(
@@ -510,31 +388,9 @@ def sample_prompts(
 ) -> SampleOutput:
     """Pads ``prompts``, runs reverse diffusion sampling, and decodes AA sequences.
 
-    Args:
-        params: Flax parameter PyTree for ``denoiser`` (the ``"params"`` collection).
-        denoiser: Configured ``ProteinDenoiser`` module.
-        rng: JAX PRNG key.
-        prompts: Non-empty sequence of parsed ``PromptSpec`` objects.
-        cond_cont: Optional z-scored continuous targets of shape ``(B, C)`` or ``(C,)``.
-            Defaults to zeros.
-        cond_cont_mask: Optional boolean observation mask of shape ``(B, C)`` or ``(C,)``.
-            Defaults to all ``False`` when ``cond_cont`` is ``None`` (except index ``0``,
-            ``log_length``, which is auto-filled when ``property_stats`` is passed),
-            or all ``True`` when ``cond_cont`` is provided.
-        cond_cat: Optional categorical targets ``[superkingdom_id, fold_family_id]`` of
-            shape ``(B, 2)`` or ``(2,)``. Defaults to zeros (``[NULL]``).
-        property_stats: Optional training normalization statistics. When provided and
-            ``cond_cont``/``cond_cont_mask`` are not explicitly given, auto-fills
-            normalized ``log_length`` (index ``0``) from each prompt's ``seq_len``.
-        buckets: Optional strictly ascending static bucket lengths; selects the minimal
-            bucket fitting the longest prompt. Mutually exclusive with ``pad_len``.
-        pad_len: Optional explicit padded sequence length. Mutually exclusive with
-            ``buckets``. When both are ``None``, pads to the longest prompt length.
-        noise_config: Diffusion noise schedule configuration.
-        sampling_config: Sampler type, step count, temperature, CFG, and remask rate.
-
-    Returns:
-        ``SampleOutput`` containing final padded tokens and decoded AA strings.
+    Supports optional ``(B, D)`` or ``(D,)`` conditioning arrays, ``property_stats``
+    for automatic ``log_length`` fill when ``cond_cont`` is ``None``, and mutually
+    exclusive static padding via ``buckets`` or ``pad_len``.
 
     Raises:
         ValueError: If ``prompts`` is empty, both ``buckets`` and ``pad_len`` are set,
@@ -545,18 +401,24 @@ def sample_prompts(
     if buckets is not None and pad_len is not None:
         raise ValueError("Specify at most one of buckets or pad_len.")
 
-    normalized = _normalize_prompts(prompts)
-    max_token_len = max(int(tok.shape[0]) for tok, _ in normalized)
+    max_token_len = 0
+    for idx, prompt in enumerate(prompts):
+        tok = np.asarray(prompt.tokens)
+        if tok.ndim != 1:
+            raise ValueError(f"Prompt {idx} tokens must be 1D, got shape {tok.shape}.")
+        max_token_len = max(max_token_len, int(tok.shape[0]))
     if pad_len is not None:
         if pad_len < max_token_len:
             raise ValueError(
                 f"pad_len ({pad_len}) must be >= longest prompt token length ({max_token_len})."
             )
         resolved_pad_len = pad_len
-    elif buckets is not None:
-        resolved_pad_len = batch_lib.select_bucket(max_token_len, buckets)
     else:
-        resolved_pad_len = max_token_len
+        resolved_pad_len = (
+            batch_lib.select_bucket(max_token_len, buckets)
+            if buckets is not None
+            else max_token_len
+        )
 
     max_model_len = denoiser.config.trunk.max_seq_len
     if resolved_pad_len > max_model_len:
@@ -564,12 +426,9 @@ def sample_prompts(
             f"Resolved pad_len ({resolved_pad_len}) exceeds denoiser max_seq_len ({max_model_len})."
         )
 
-    batch_size = len(prompts)
-    initial_tokens, clamp_mask, seq_mask, residue_mask, lengths = _collate_normalized_prompts(
-        normalized,
-        resolved_pad_len,
+    initial_tokens, clamp_mask, seq_mask, residue_mask, lengths = collate_prompts(
+        prompts, resolved_pad_len
     )
-
     cont, cont_mask, cat = _prepare_conditioning(
         prompts,
         num_cont=denoiser.config.featurizer.num_cont_props,
@@ -580,20 +439,19 @@ def sample_prompts(
     )
 
     final_tokens = sample_tokens(
-        params=params,
-        denoiser=denoiser,
-        rng=rng,
-        initial_tokens=jnp.asarray(initial_tokens, dtype=jnp.int32),
-        clamp_mask=jnp.asarray(clamp_mask, dtype=bool),
-        seq_mask=jnp.asarray(seq_mask, dtype=bool),
-        residue_mask=jnp.asarray(residue_mask, dtype=bool),
-        lengths=jnp.asarray(lengths, dtype=jnp.int32),
-        cond_cont=jnp.asarray(cont, dtype=jnp.float32),
-        cond_cont_mask=jnp.asarray(cont_mask, dtype=bool),
-        cond_cat=jnp.asarray(cat, dtype=jnp.int32),
+        params,
+        denoiser,
+        rng,
+        jnp.asarray(initial_tokens),
+        jnp.asarray(clamp_mask),
+        jnp.asarray(seq_mask),
+        jnp.asarray(residue_mask),
+        jnp.asarray(lengths),
+        jnp.asarray(cont),
+        jnp.asarray(cont_mask),
+        jnp.asarray(cat),
         noise_config=noise_config,
         sampling_config=sampling_config,
     )
-    tokens_np = np.asarray(final_tokens)
-    sequences = tuple(vocab.decode_tokens(tokens_np[idx]) for idx in range(batch_size))
+    sequences = tuple(vocab.decode_tokens(row) for row in np.asarray(final_tokens))
     return SampleOutput(tokens=final_tokens, sequences=sequences)
