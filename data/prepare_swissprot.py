@@ -5,8 +5,11 @@ Builds homology-free ``train.parquet``, ``val.parquet``, ``test.parquet``, and
 """
 
 import collections
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+import contextlib
 import dataclasses
+import enum
+import itertools
 import math
 import os
 import pathlib
@@ -46,6 +49,10 @@ DEFAULT_THREADS: Final[int] = 4
 DEFAULT_HTTP_TIMEOUT: Final[float] = 60.0
 _DOWNLOAD_CHUNK_BYTES: Final[int] = 65_536
 _PHMMER_EVALUE: Final[float] = 10.0
+_MMSEQS_AUDIT_SENSITIVITY: Final[float] = 7.5
+_MMSEQS_AUDIT_EVALUE: Final[str] = "1e-3"
+_MMSEQS_AUDIT_FORMAT_OUTPUT: Final[str] = "query,target,fident,alnlen,qlen,tlen,qcov,tcov,evalue"
+_MIN_MMSEQS_HITS_COLS: Final[int] = 9
 _MIN_CLUSTER_TSV_COLS: Final[int] = 2
 
 _COLUMN_ALIASES: Final[dict[str, str]] = {
@@ -77,6 +84,14 @@ _PARQUET_SCHEMA: Final[pa.Schema] = pa.schema(
 )
 
 
+class LeakageAuditBackend(enum.StrEnum):
+    """Search backend used for post-split train-vs-eval leakage auditing."""
+
+    AUTO = "auto"
+    MMSEQS = "mmseqs"
+    PYHMMER = "pyhmmer"
+
+
 @dataclasses.dataclass(frozen=True)
 class PrepareConfig:
     """CLI configuration for preparing Swiss-Prot Parquet splits."""
@@ -96,6 +111,7 @@ class PrepareConfig:
     test_size: int = DEFAULT_TEST_SIZE
     num_fold_families: int = DEFAULT_NUM_FOLD_FAMILIES
     run_leakage_audit: bool = True
+    leakage_audit_backend: LeakageAuditBackend = LeakageAuditBackend.AUTO
     leakage_min_identity: float = DEFAULT_LEAKAGE_MIN_IDENTITY
     leakage_min_coverage: float = DEFAULT_LEAKAGE_MIN_COVERAGE
     threads: int = DEFAULT_THREADS
@@ -805,36 +821,180 @@ def _find_leaking_accessions(
     return leaking
 
 
-def audit_split_leakage(
-    splits: SplitTables,
+def _resolve_leakage_backend(backend: LeakageAuditBackend) -> LeakageAuditBackend:
+    """Resolves ``AUTO`` to ``MMSEQS`` when ``mmseqs`` is on PATH, else ``PYHMMER``."""
+    if backend is LeakageAuditBackend.AUTO:
+        return (
+            LeakageAuditBackend.MMSEQS
+            if shutil.which("mmseqs") is not None
+            else LeakageAuditBackend.PYHMMER
+        )
+    return backend
+
+
+@contextlib.contextmanager
+def _leakage_audit_dir(work_dir: pathlib.Path | None) -> Generator[pathlib.Path]:
+    """Yields a working directory for MMseqs2 leakage auditing."""
+    if work_dir is not None:
+        audit_dir = work_dir / "leakage_audit"
+        audit_dir.mkdir(parents=True, exist_ok=True)
+        yield audit_dir
+        return
+    with tempfile.TemporaryDirectory(prefix="tinyprot_leakage_audit_") as tmp_root:
+        yield pathlib.Path(tmp_root)
+
+
+def _parse_mmseqs_leakage_hits(
+    hits_tsv: pathlib.Path,
     *,
-    min_identity: float = DEFAULT_LEAKAGE_MIN_IDENTITY,
-    min_coverage: float = DEFAULT_LEAKAGE_MIN_COVERAGE,
-    threads: int = DEFAULT_THREADS,
-) -> LeakageAuditResult:
-    """Audits ``val`` and ``test`` against ``train`` with ``pyhmmer.hmmer.phmmer``.
+    min_identity: float,
+    min_coverage: float,
+) -> set[str]:
+    """Parses MMseqs2 ``easy-search`` TSV hits exceeding leakage cutoffs."""
+    leaking: set[str] = set()
+    with hits_tsv.open("r", encoding="utf-8") as handle:
+        for line_num, raw_line in enumerate(handle, start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            parts = stripped.split("\t")
+            if len(parts) < _MIN_MMSEQS_HITS_COLS:
+                raise ValueError(
+                    f"Malformed MMseqs2 search line {line_num} in {hits_tsv}: "
+                    f"expected at least {_MIN_MMSEQS_HITS_COLS} tab-separated fields, "
+                    f"got {len(parts)}."
+                )
+            query_acc = parts[0].strip()
+            fident = float(parts[2])
+            qcov = float(parts[6])
+            tcov = float(parts[7])
+            if fident >= min_identity and max(qcov, tcov) >= min_coverage:
+                leaking.add(query_acc)
+    return leaking
 
-    Drops any held-out sequence with an exact match or a local ``phmmer`` hit
-    having ``identity >= min_identity`` and
-    ``aligned_len / min(qlen, tlen) >= min_coverage``.
 
-    Args:
-        splits: Split tables to audit.
-        min_identity: Identity threshold for flagging a leak.
-        min_coverage: Shorter-sequence alignment coverage threshold.
-        threads: Number of CPU threads for ``phmmer``.
+def _run_mmseqs_leakage_search(
+    mmseqs_bin: str,
+    audit_dir: pathlib.Path,
+    *,
+    query_accs: Sequence[str],
+    query_seqs: Sequence[str],
+    train_accessions: Sequence[str],
+    train_sequences: Sequence[str],
+    min_identity: float,
+    min_coverage: float,
+    threads: int,
+) -> set[str]:
+    """Runs ``mmseqs easy-search`` on held-out queries against ``train`` and parses leaks."""
+    train_fasta = write_fasta(train_accessions, train_sequences, audit_dir / "train.fasta")
+    held_out_fasta = write_fasta(query_accs, query_seqs, audit_dir / "held_out.fasta")
+    hits_tsv = audit_dir / "hits.tsv"
+    if hits_tsv.exists():
+        hits_tsv.unlink()
+    tmp_dir = audit_dir / "tmp"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        mmseqs_bin,
+        "easy-search",
+        str(held_out_fasta),
+        str(train_fasta),
+        str(hits_tsv),
+        str(tmp_dir),
+        "-s",
+        str(_MMSEQS_AUDIT_SENSITIVITY),
+        "-e",
+        _MMSEQS_AUDIT_EVALUE,
+        "--min-seq-id",
+        str(min_identity),
+        "--threads",
+        str(max(1, threads)),
+        "--format-output",
+        _MMSEQS_AUDIT_FORMAT_OUTPUT,
+    ]
+    try:
+        # Arguments are constructed strictly from validated local paths and numeric flags.
+        subprocess.run(cmd, check=True)  # noqa: S603
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"MMseqs2 easy-search failed with exit code {exc.returncode}.") from exc
+    if not hits_tsv.exists():
+        raise RuntimeError(f"Expected MMseqs2 search output at {hits_tsv}, but none found.")
+    return _parse_mmseqs_leakage_hits(
+        hits_tsv,
+        min_identity=min_identity,
+        min_coverage=min_coverage,
+    )
 
-    Returns:
-        ``LeakageAuditResult`` with filtered splits and dropped accession tuples.
-    """
-    if splits.train.empty:
-        return LeakageAuditResult(splits=splits, dropped_val=(), dropped_test=())
 
+def _find_leaking_accessions_mmseqs(
+    splits: SplitTables,
+    train_accessions: Sequence[str],
+    train_sequences: Sequence[str],
+    train_seq_set: frozenset[str],
+    *,
+    min_identity: float,
+    min_coverage: float,
+    threads: int,
+    work_dir: pathlib.Path | None,
+) -> tuple[set[str], set[str]]:
+    """Identifies leaking ``val`` and ``test`` accessions via ``mmseqs easy-search``."""
+    mmseqs_bin = shutil.which("mmseqs")
+    if mmseqs_bin is None:
+        raise RuntimeError(
+            "MMseqs2 ('mmseqs') was not found on PATH for leakage auditing. Install MMseqs2 "
+            "or pass --leakage-audit-backend pyhmmer."
+        )
+
+    val_accs = [str(acc) for acc in splits.val["accession"].tolist()]
+    val_seqs = [str(seq) for seq in splits.val["sequence"].tolist()]
+    test_accs = [str(acc) for acc in splits.test["accession"].tolist()]
+    test_seqs = [str(seq) for seq in splits.test["sequence"].tolist()]
+
+    leaking: set[str] = set()
+    query_accs: list[str] = []
+    query_seqs: list[str] = []
+    for acc, seq in itertools.chain(
+        zip(val_accs, val_seqs, strict=True),
+        zip(test_accs, test_seqs, strict=True),
+    ):
+        if seq in train_seq_set:
+            leaking.add(acc)
+        else:
+            query_accs.append(acc)
+            query_seqs.append(seq)
+
+    if query_accs:
+        with _leakage_audit_dir(work_dir) as audit_dir:
+            leaking.update(
+                _run_mmseqs_leakage_search(
+                    mmseqs_bin,
+                    audit_dir,
+                    query_accs=query_accs,
+                    query_seqs=query_seqs,
+                    train_accessions=train_accessions,
+                    train_sequences=train_sequences,
+                    min_identity=min_identity,
+                    min_coverage=min_coverage,
+                    threads=threads,
+                )
+            )
+
+    return leaking & set(val_accs), leaking & set(test_accs)
+
+
+def _find_leaking_accessions_pyhmmer(
+    splits: SplitTables,
+    train_accessions: Sequence[str],
+    train_sequences: Sequence[str],
+    train_seq_set: frozenset[str],
+    *,
+    min_identity: float,
+    min_coverage: float,
+    threads: int,
+) -> tuple[set[str], set[str]]:
+    """Identifies leaking ``val`` and ``test`` accessions via ``pyhmmer.hmmer.phmmer``."""
     alphabet: pyhmmer.easel.Alphabet = pyhmmer.easel.Alphabet.amino()
-    train_accessions = [str(acc) for acc in splits.train["accession"].tolist()]
-    train_sequences = [str(seq) for seq in splits.train["sequence"].tolist()]
-    train_seq_set = frozenset(train_sequences)
-
     train_block: pyhmmer.easel.DigitalSequenceBlock = pyhmmer.easel.DigitalSequenceBlock(
         alphabet,
         [
@@ -842,7 +1002,6 @@ def audit_split_leakage(
             for acc, seq in zip(train_accessions, train_sequences, strict=True)
         ],
     )
-
     dropped_val = _find_leaking_accessions(
         splits.val,
         train_block,
@@ -861,6 +1020,68 @@ def audit_split_leakage(
         min_coverage=min_coverage,
         threads=threads,
     )
+    return dropped_val, dropped_test
+
+
+def audit_split_leakage(
+    splits: SplitTables,
+    *,
+    min_identity: float = DEFAULT_LEAKAGE_MIN_IDENTITY,
+    min_coverage: float = DEFAULT_LEAKAGE_MIN_COVERAGE,
+    threads: int = DEFAULT_THREADS,
+    backend: LeakageAuditBackend = LeakageAuditBackend.AUTO,
+    work_dir: pathlib.Path | None = None,
+) -> LeakageAuditResult:
+    """Audits ``val`` and ``test`` against ``train`` for sequence leakage.
+
+    Drops any held-out sequence with an exact match in ``train`` or a local hit
+    exceeding ``min_identity`` and ``min_coverage`` (using ``mmseqs easy-search``
+    with sensitivity ``7.5`` when available, or ``pyhmmer.hmmer.phmmer``).
+
+    Args:
+        splits: Split tables to audit.
+        min_identity: Identity threshold for flagging a leak.
+        min_coverage: Shorter-sequence alignment coverage threshold.
+        threads: Number of CPU threads for the search backend.
+        backend: Search backend (``AUTO`` prefers ``MMSEQS`` if on PATH, else
+            ``PYHMMER``).
+        work_dir: Optional working directory for MMseqs2 temporary search files
+            (uses ``work_dir / "leakage_audit"`` when provided, else a temp dir).
+
+    Returns:
+        ``LeakageAuditResult`` with filtered splits and dropped accession tuples.
+    """
+    if splits.train.empty:
+        return LeakageAuditResult(splits=splits, dropped_val=(), dropped_test=())
+
+    train_accessions = [str(acc) for acc in splits.train["accession"].tolist()]
+    train_sequences = [str(seq) for seq in splits.train["sequence"].tolist()]
+    train_seq_set = frozenset(train_sequences)
+
+    resolved_backend = _resolve_leakage_backend(backend)
+    if resolved_backend is LeakageAuditBackend.MMSEQS:
+        dropped_val, dropped_test = _find_leaking_accessions_mmseqs(
+            splits,
+            train_accessions,
+            train_sequences,
+            train_seq_set,
+            min_identity=min_identity,
+            min_coverage=min_coverage,
+            threads=threads,
+            work_dir=work_dir,
+        )
+    elif resolved_backend is LeakageAuditBackend.PYHMMER:
+        dropped_val, dropped_test = _find_leaking_accessions_pyhmmer(
+            splits,
+            train_accessions,
+            train_sequences,
+            train_seq_set,
+            min_identity=min_identity,
+            min_coverage=min_coverage,
+            threads=threads,
+        )
+    else:
+        raise ValueError(f"Unsupported leakage audit backend: {resolved_backend!r}.")
 
     filtered_val = (
         splits.val.loc[~splits.val["accession"].isin(dropped_val)].reset_index(drop=True)
@@ -886,21 +1107,24 @@ def audit_split_leakage(
 
 def fit_fold_families(
     train_pfam_lists: Sequence[Sequence[str]],
+    train_cluster_ids: Sequence[str],
     *,
     num_fold_families: int = DEFAULT_NUM_FOLD_FAMILIES,
 ) -> tuple[str, ...]:
-    """Fits the Top-K Pfam vocabulary strictly on ``train`` annotations.
+    """Fits the Top-K Pfam vocabulary strictly on ``train`` ranked by cluster count.
 
-    Ties in training sequence count are broken deterministically by
-    lexicographically smallest Pfam ID.
+    Ranks Pfam IDs by the number of distinct ``train`` ``cluster_id`` values in
+    which they appear (so large redundant clusters do not dominate), breaking
+    ties deterministically by lexicographically smallest Pfam ID.
     """
     if num_fold_families < 0:
         raise ValueError(f"num_fold_families must be >= 0, got {num_fold_families}.")
-    counts: collections.Counter[str] = collections.Counter()
-    for pfam_list in train_pfam_lists:
-        counts.update(set(pfam_list))
+    clusters_by_pfam: dict[str, set[str]] = collections.defaultdict(set)
+    for pfam_list, cluster_id in zip(train_pfam_lists, train_cluster_ids, strict=True):
+        for pfam_id in pfam_list:
+            clusters_by_pfam[pfam_id].add(cluster_id)
 
-    ordered = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    ordered = sorted(clusters_by_pfam.items(), key=lambda item: (-len(item[1]), item[0]))
     return tuple(pfam_id for pfam_id, _ in ordered[:num_fold_families])
 
 
@@ -908,21 +1132,26 @@ def assign_fold_family_id(
     pfam_ids: Sequence[str],
     pfam_to_id: Mapping[str, int],
 ) -> int:
-    """Maps a sequence's sorted ``all_pfam_ids`` to its primary ``fold_family_id``.
+    """Maps a sequence's ``all_pfam_ids`` to its primary ``fold_family_id``.
 
     Mapping rule:
-        1. Returns the ID (``2..K+1``) of the first Pfam in ``pfam_ids`` that
-           belongs to the Top-K training vocabulary.
+        1. Among all Pfams in ``pfam_ids`` present in ``pfam_to_id`` (ordered
+           most-common to rarest, IDs ``2..K+1``), returns the largest ID
+           (most specific / rarest Top-K family) so ubiquitous domains do not
+           shadow rarer Top-K families.
         2. Otherwise, if ``pfam_ids`` is non-empty, returns
            ``FOLD_FAMILY_OTHER_ID`` (``1``).
         3. Otherwise (no Pfam annotations), returns ``FOLD_FAMILY_NULL_ID`` (``0``).
     """
     if not pfam_ids:
         return data_source.FOLD_FAMILY_NULL_ID
+    best_id: int | None = None
     for pfam_id in pfam_ids:
         mapped = pfam_to_id.get(pfam_id)
-        if mapped is not None:
-            return mapped
+        if mapped is not None and (best_id is None or mapped > best_id):
+            best_id = mapped
+    if best_id is not None:
+        return best_id
     return data_source.FOLD_FAMILY_OTHER_ID
 
 
@@ -1000,7 +1229,12 @@ def finalize_and_write_splits(
         Saved ``DatasetMetadata`` instance.
     """
     train_pfam_lists = [list(cell) for cell in splits.train["all_pfam_ids"].tolist()]
-    fold_families = fit_fold_families(train_pfam_lists, num_fold_families=num_fold_families)
+    train_cluster_ids = [str(cid) for cid in splits.train["cluster_id"].tolist()]
+    fold_families = fit_fold_families(
+        train_pfam_lists,
+        train_cluster_ids,
+        num_fold_families=num_fold_families,
+    )
     pfam_to_id = {
         pfam_id: data_source.FOLD_FAMILY_OFFSET + idx for idx, pfam_id in enumerate(fold_families)
     }
@@ -1094,6 +1328,8 @@ def prepare_swissprot(cfg: PrepareConfig) -> data_source.DatasetMetadata:
             min_identity=cfg.leakage_min_identity,
             min_coverage=cfg.leakage_min_coverage,
             threads=cfg.threads,
+            backend=cfg.leakage_audit_backend,
+            work_dir=cfg.work_dir,
         )
         splits = audit.splits
         console.print(
@@ -1116,7 +1352,7 @@ def prepare_swissprot(cfg: PrepareConfig) -> data_source.DatasetMetadata:
 
 def main() -> None:
     """CLI entry point for ``data/prepare_swissprot.py``."""
-    cfg = tyro.cli(PrepareConfig)
+    cfg = tyro.cli(PrepareConfig, config=(tyro.conf.EnumChoicesFromValues,))
     prepare_swissprot(cfg)
 
 

@@ -377,6 +377,7 @@ def test_audit_split_leakage_catches_single_domain_in_multidomain_train():
         min_identity=0.30,
         min_coverage=0.80,
         threads=1,
+        backend=prepare_swissprot.LeakageAuditBackend.PYHMMER,
     )
 
     assert result.dropped_val == ("VAL_LEAK",)
@@ -567,7 +568,7 @@ def test_train_only_metadata_fitting_ignores_val_and_test(tmp_path: pathlib.Path
     # Check primary fold_family_id mapping in written Parquet files:
     # - val PF99999 (not in Top-2) -> OTHER (1)
     # - test E1 ([]) -> NULL (0)
-    # - test E2 (["PF99999", "PF00005"]) -> first Top-K hit PF00005 -> ID 3
+    # - test E2 (["PF99999", "PF00005"]) -> rarest Top-K hit PF00005 -> ID 3
     val_ds = data_source.ProteinDataset(tmp_path / "val.parquet", metadata)
     test_ds = data_source.ProteinDataset(tmp_path / "test.parquet", metadata)
     assert np.all(val_ds.cond_cat[:, 1] == data_source.FOLD_FAMILY_OTHER_ID)
@@ -631,6 +632,7 @@ def test_end_to_end_pipeline_round_trip_with_protein_dataset_and_bucket_iterator
         output_dir=output_dir,
         input_tsv=input_tsv,
         clusters_tsv=clusters_tsv,
+        work_dir=tmp_path / "work",
         buckets=(128, 256),
         min_seq_len=32,
         max_seq_len=250,
@@ -638,6 +640,7 @@ def test_end_to_end_pipeline_round_trip_with_protein_dataset_and_bucket_iterator
         test_size=4,
         num_fold_families=8,
         run_leakage_audit=True,
+        leakage_audit_backend=prepare_swissprot.LeakageAuditBackend.PYHMMER,
         threads=1,
         seed=42,
     )
@@ -690,3 +693,492 @@ def test_end_to_end_pipeline_round_trip_with_protein_dataset_and_bucket_iterator
     )
     test_batches = list(test_iter)
     assert sum(int(b.tokens.shape[0]) for b in test_batches) == len(test_ds)
+
+
+def test_fit_fold_families_ranks_by_distinct_train_clusters(tmp_path: pathlib.Path):
+    # PF00001 appears in 5 sequences inside 1 cluster (C_BIG -> 1 distinct cluster).
+    # PF00002 appears in 2 distinct clusters (C_A, C_B -> 2 distinct clusters).
+    # PF00003 appears in 1 distinct cluster (C_C -> ties with PF00001; PF00001 wins by ID).
+    pfam_lists = [
+        ["PF00001"],
+        ["PF00001"],
+        ["PF00001"],
+        ["PF00001"],
+        ["PF00001"],
+        ["PF00002"],
+        ["PF00002"],
+        ["PF00003"],
+    ]
+    cluster_ids = ["C_BIG", "C_BIG", "C_BIG", "C_BIG", "C_BIG", "C_A", "C_B", "C_C"]
+    ranked = prepare_swissprot.fit_fold_families(pfam_lists, cluster_ids, num_fold_families=2)
+    assert ranked == ("PF00002", "PF00001")
+
+    # End-to-end check via finalize_and_write_splits: train cluster ranking ignores sequence count.
+    rng = np.random.default_rng(314)
+    train_rows = [
+        {
+            "accession": f"T{idx}",
+            "sequence": _random_seq(rng, 48),
+            "superkingdom_id": 1,
+            "all_pfam_ids": pfams,
+            "cluster_id": cid,
+            "cluster_size": 5 if cid == "C_BIG" else 1,
+        }
+        for idx, (pfams, cid) in enumerate(zip(pfam_lists, cluster_ids, strict=True))
+    ]
+    val_rows = [
+        {
+            "accession": "V0",
+            "sequence": _random_seq(rng, 48),
+            "superkingdom_id": 1,
+            "all_pfam_ids": ["PF00002"],
+            "cluster_id": "V0",
+            "cluster_size": 1,
+        }
+    ]
+    test_rows = [
+        {
+            "accession": "E0",
+            "sequence": _random_seq(rng, 48),
+            "superkingdom_id": 1,
+            "all_pfam_ids": ["PF00001"],
+            "cluster_id": "E0",
+            "cluster_size": 1,
+        }
+    ]
+    splits = prepare_swissprot.SplitTables(
+        train=pd.DataFrame(train_rows),
+        val=pd.DataFrame(val_rows),
+        test=pd.DataFrame(test_rows),
+    )
+    meta = prepare_swissprot.finalize_and_write_splits(splits, tmp_path, num_fold_families=2)
+    assert meta.fold_families == ("PF00002", "PF00001")
+
+
+def test_assign_fold_family_id_prefers_rarest_top_k_pfam(tmp_path: pathlib.Path):
+    # Top-3 ordered most-common -> rarest:
+    # PF00010 (rank 0, ID=2), PF00050 (rank 1, ID=3), PF00005 (rank 2, ID=4).
+    pfam_to_id = {
+        "PF00010": data_source.FOLD_FAMILY_OFFSET + 0,
+        "PF00050": data_source.FOLD_FAMILY_OFFSET + 1,
+        "PF00005": data_source.FOLD_FAMILY_OFFSET + 2,
+    }
+
+    # Multi-domain with #1 most common + rarest Top-K (even when rarer is alphabetically smaller
+    # or alphabetically larger than the common domain): must pick the highest rank index (rarest).
+    assert prepare_swissprot.assign_fold_family_id(["PF00005", "PF00010"], pfam_to_id) == 4
+    assert prepare_swissprot.assign_fold_family_id(["PF00010", "PF00050"], pfam_to_id) == 3
+    assert (
+        prepare_swissprot.assign_fold_family_id(["PF00005", "PF00010", "PF00050"], pfam_to_id) == 4
+    )
+    assert (
+        prepare_swissprot.assign_fold_family_id(["PF99999"], pfam_to_id)
+        == data_source.FOLD_FAMILY_OTHER_ID
+    )
+    assert (
+        prepare_swissprot.assign_fold_family_id([], pfam_to_id) == data_source.FOLD_FAMILY_NULL_ID
+    )
+
+    # Verify Parquet assignment prevents dead slots when a rare Top-K Pfam co-occurs with #1 Pfam.
+    rng = np.random.default_rng(271)
+    train_rows = [
+        # PF00001 in 3 clusters (rank 0 -> ID 2); PF00099 only co-occurs with PF00001 in 2 clusters
+        # (rank 1 -> ID 3). Old first-alphabetical rule would assign every protein to PF00001!
+        {
+            "accession": "T1",
+            "sequence": _random_seq(rng, 48),
+            "superkingdom_id": 1,
+            "all_pfam_ids": ["PF00001", "PF00099"],
+            "cluster_id": "C1",
+            "cluster_size": 1,
+        },
+        {
+            "accession": "T2",
+            "sequence": _random_seq(rng, 48),
+            "superkingdom_id": 1,
+            "all_pfam_ids": ["PF00001", "PF00099"],
+            "cluster_id": "C2",
+            "cluster_size": 1,
+        },
+        {
+            "accession": "T3",
+            "sequence": _random_seq(rng, 48),
+            "superkingdom_id": 1,
+            "all_pfam_ids": ["PF00001"],
+            "cluster_id": "C3",
+            "cluster_size": 1,
+        },
+    ]
+    empty_split = pd.DataFrame(
+        columns=[
+            "accession",
+            "sequence",
+            "superkingdom_id",
+            "all_pfam_ids",
+            "cluster_id",
+            "cluster_size",
+        ]
+    )
+    splits = prepare_swissprot.SplitTables(
+        train=pd.DataFrame(train_rows),
+        val=empty_split,
+        test=empty_split,
+    )
+    meta = prepare_swissprot.finalize_and_write_splits(splits, tmp_path, num_fold_families=2)
+    assert meta.fold_families == ("PF00001", "PF00099")
+    train_ds = data_source.ProteinDataset(tmp_path / "train.parquet", meta)
+    # T1 and T2 receive ID 3 (PF00099, rarer Top-K); T3 receives ID 2 (PF00001).
+    assert train_ds.cond_cat[:, 1].tolist() == [3, 3, 2]
+
+
+def test_audit_split_leakage_mmseqs_backend_thresholds_and_exact_match(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    rng = np.random.default_rng(101)
+    train_seq_exact = _random_seq(rng, 60)
+    train_rows = [
+        {
+            "accession": "TR_EXACT",
+            "sequence": train_seq_exact,
+            "superkingdom_id": 1,
+            "all_pfam_ids": [],
+            "cluster_id": "TR_EXACT",
+            "cluster_size": 1,
+        },
+        {
+            "accession": "TR_OTHER",
+            "sequence": _random_seq(rng, 180),
+            "superkingdom_id": 1,
+            "all_pfam_ids": [],
+            "cluster_id": "TR_OTHER",
+            "cluster_size": 1,
+        },
+    ]
+    val_rows = [
+        {
+            "accession": "VAL_EXACT",
+            "sequence": train_seq_exact,
+            "superkingdom_id": 1,
+            "all_pfam_ids": [],
+            "cluster_id": "VAL_EXACT",
+            "cluster_size": 1,
+        },
+        {
+            "accession": "VAL_QCOV_LEAK",
+            "sequence": _random_seq(rng, 64),
+            "superkingdom_id": 1,
+            "all_pfam_ids": [],
+            "cluster_id": "VAL_QCOV_LEAK",
+            "cluster_size": 1,
+        },
+        {
+            "accession": "VAL_LOW_ID",
+            "sequence": _random_seq(rng, 64),
+            "superkingdom_id": 1,
+            "all_pfam_ids": [],
+            "cluster_id": "VAL_LOW_ID",
+            "cluster_size": 1,
+        },
+        {
+            "accession": "VAL_CLEAN",
+            "sequence": _random_seq(rng, 64),
+            "superkingdom_id": 1,
+            "all_pfam_ids": [],
+            "cluster_id": "VAL_CLEAN",
+            "cluster_size": 1,
+        },
+    ]
+    test_rows = [
+        {
+            "accession": "TEST_TCOV_LEAK",
+            "sequence": _random_seq(rng, 180),
+            "superkingdom_id": 2,
+            "all_pfam_ids": [],
+            "cluster_id": "TEST_TCOV_LEAK",
+            "cluster_size": 1,
+        },
+        {
+            "accession": "TEST_LOW_COV",
+            "sequence": _random_seq(rng, 90),
+            "superkingdom_id": 2,
+            "all_pfam_ids": [],
+            "cluster_id": "TEST_LOW_COV",
+            "cluster_size": 1,
+        },
+    ]
+    splits = prepare_swissprot.SplitTables(
+        train=pd.DataFrame(train_rows),
+        val=pd.DataFrame(val_rows),
+        test=pd.DataFrame(test_rows),
+    )
+
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/mmseqs")
+    recorded_cmds: list[list[str]] = []
+    recorded_queries: list[str] = []
+
+    def _fake_mmseqs_run(cmd: list[str], *, check: bool) -> subprocess.CompletedProcess[str]:
+        assert check is True
+        recorded_cmds.append(cmd)
+        held_out_fasta = pathlib.Path(cmd[2])
+        hits_tsv = pathlib.Path(cmd[4])
+        recorded_queries.append(held_out_fasta.read_text(encoding="utf-8"))
+        # Columns: query,target,fident,alnlen,qlen,tlen,qcov,tcov,evalue
+        hits_tsv.write_text(
+            "VAL_QCOV_LEAK\tTR_OTHER\t0.35\t54\t64\t180\t0.84\t0.30\t1e-8\n"
+            "VAL_LOW_ID\tTR_OTHER\t0.29\t60\t64\t180\t0.94\t0.33\t1e-4\n"
+            "TEST_TCOV_LEAK\tTR_EXACT\t0.30\t48\t180\t60\t0.27\t0.80\t1e-6\n"
+            "TEST_LOW_COV\tTR_OTHER\t0.90\t50\t90\t180\t0.79\t0.28\t1e-12\n",
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", _fake_mmseqs_run)
+
+    work_dir = tmp_path / "work"
+    result = prepare_swissprot.audit_split_leakage(
+        splits,
+        min_identity=0.30,
+        min_coverage=0.80,
+        threads=2,
+        backend=prepare_swissprot.LeakageAuditBackend.MMSEQS,
+        work_dir=work_dir,
+    )
+
+    assert len(recorded_cmds) == 1
+    cmd = recorded_cmds[0]
+    assert cmd[:2] == ["/usr/bin/mmseqs", "easy-search"]
+    assert cmd[4] == str(work_dir / "leakage_audit" / "hits.tsv")
+    assert cmd[6:] == [
+        "-s",
+        "7.5",
+        "-e",
+        "1e-3",
+        "--min-seq-id",
+        "0.3",
+        "--threads",
+        "2",
+        "--format-output",
+        "query,target,fident,alnlen,qlen,tlen,qcov,tcov,evalue",
+    ]
+    # Exact match VAL_EXACT is caught directly without needing MMseqs search.
+    assert ">VAL_EXACT\n" not in recorded_queries[0]
+    assert ">VAL_QCOV_LEAK\n" in recorded_queries[0]
+    assert ">TEST_TCOV_LEAK\n" in recorded_queries[0]
+
+    assert result.dropped_val == ("VAL_EXACT", "VAL_QCOV_LEAK")
+    assert result.dropped_test == ("TEST_TCOV_LEAK",)
+    assert result.splits.val["accession"].tolist() == ["VAL_LOW_ID", "VAL_CLEAN"]
+    assert result.splits.test["accession"].tolist() == ["TEST_LOW_COV"]
+
+    # Also verify work_dir=None uses an ephemeral temp directory cleanly.
+    result_tmp = prepare_swissprot.audit_split_leakage(
+        splits,
+        min_identity=0.30,
+        min_coverage=0.80,
+        threads=2,
+        backend=prepare_swissprot.LeakageAuditBackend.MMSEQS,
+        work_dir=None,
+    )
+    assert result_tmp.dropped_val == ("VAL_EXACT", "VAL_QCOV_LEAK")
+    assert result_tmp.dropped_test == ("TEST_TCOV_LEAK",)
+    assert not pathlib.Path(recorded_cmds[1][4]).exists()
+
+
+def test_audit_split_leakage_mmseqs_errors_and_auto_resolution(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    rng = np.random.default_rng(505)
+    shared = _random_seq(rng, 64)
+    splits = prepare_swissprot.SplitTables(
+        train=pd.DataFrame(
+            [
+                {
+                    "accession": "TR_0",
+                    "sequence": shared,
+                    "superkingdom_id": 1,
+                    "all_pfam_ids": [],
+                    "cluster_id": "TR_0",
+                    "cluster_size": 1,
+                }
+            ]
+        ),
+        val=pd.DataFrame(
+            [
+                {
+                    "accession": "VAL_NEAR",
+                    "sequence": _mutate_seq(shared, (4, 20, 40)),
+                    "superkingdom_id": 1,
+                    "all_pfam_ids": [],
+                    "cluster_id": "VAL_NEAR",
+                    "cluster_size": 1,
+                }
+            ]
+        ),
+        test=pd.DataFrame(
+            [
+                {
+                    "accession": "TEST_CLEAN",
+                    "sequence": _random_seq(rng, 70),
+                    "superkingdom_id": 2,
+                    "all_pfam_ids": [],
+                    "cluster_id": "TEST_CLEAN",
+                    "cluster_size": 1,
+                }
+            ]
+        ),
+    )
+
+    # 1. Missing binary raises clear RuntimeError when MMSEQS backend is explicitly requested.
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    assert (
+        prepare_swissprot._resolve_leakage_backend(prepare_swissprot.LeakageAuditBackend.AUTO)
+        is prepare_swissprot.LeakageAuditBackend.PYHMMER
+    )
+    with pytest.raises(RuntimeError, match="MMseqs2"):
+        prepare_swissprot.audit_split_leakage(
+            splits,
+            backend=prepare_swissprot.LeakageAuditBackend.MMSEQS,
+            work_dir=tmp_path / "work",
+        )
+
+    # 2. AUTO falls back to pyhmmer when mmseqs is absent and catches the near-duplicate.
+    pyhmmer_res = prepare_swissprot.audit_split_leakage(
+        splits,
+        threads=1,
+        backend=prepare_swissprot.LeakageAuditBackend.AUTO,
+    )
+    assert pyhmmer_res.dropped_val == ("VAL_NEAR",)
+    assert pyhmmer_res.dropped_test == ()
+
+    # 3. AUTO resolves to MMSEQS when mmseqs is present, and wraps CalledProcessError cleanly.
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/mmseqs")
+    assert (
+        prepare_swissprot._resolve_leakage_backend(prepare_swissprot.LeakageAuditBackend.AUTO)
+        is prepare_swissprot.LeakageAuditBackend.MMSEQS
+    )
+
+    def _fail_run(*_args: object, **_kwargs: object) -> None:
+        raise subprocess.CalledProcessError(returncode=3, cmd=["/usr/bin/mmseqs", "easy-search"])
+
+    monkeypatch.setattr(subprocess, "run", _fail_run)
+    with pytest.raises(RuntimeError, match="exit code 3") as exc_info:
+        prepare_swissprot.audit_split_leakage(
+            splits,
+            backend=prepare_swissprot.LeakageAuditBackend.AUTO,
+            work_dir=tmp_path / "work",
+        )
+    assert isinstance(exc_info.value.__cause__, subprocess.CalledProcessError)
+
+
+def test_audit_split_leakage_mmseqs_edge_cases_and_stale_tmp_cleanup(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    rng = np.random.default_rng(606)
+    splits = prepare_swissprot.SplitTables(
+        train=pd.DataFrame(
+            [
+                {
+                    "accession": "TR_0",
+                    "sequence": _random_seq(rng, 60),
+                    "superkingdom_id": 1,
+                    "all_pfam_ids": [],
+                    "cluster_id": "TR_0",
+                    "cluster_size": 1,
+                }
+            ]
+        ),
+        val=pd.DataFrame(
+            [
+                {
+                    "accession": "VAL_0",
+                    "sequence": _random_seq(rng, 60),
+                    "superkingdom_id": 1,
+                    "all_pfam_ids": [],
+                    "cluster_id": "VAL_0",
+                    "cluster_size": 1,
+                }
+            ]
+        ),
+        test=pd.DataFrame(
+            [
+                {
+                    "accession": "TEST_0",
+                    "sequence": _random_seq(rng, 60),
+                    "superkingdom_id": 2,
+                    "all_pfam_ids": [],
+                    "cluster_id": "TEST_0",
+                    "cluster_size": 1,
+                }
+            ]
+        ),
+    )
+
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/mmseqs")
+    work_dir = tmp_path / "work"
+    stale_tmp = work_dir / "leakage_audit" / "tmp"
+    stale_tmp.mkdir(parents=True, exist_ok=True)
+    stale_marker = stale_tmp / "stale_intermediate.db"
+    stale_marker.write_text("stale", encoding="utf-8")
+
+    # 1. Empty hits.tsv (0 hits) + stale tmp_dir cleanup across repeated runs.
+    def _empty_hits_run(cmd: list[str], *, check: bool) -> subprocess.CompletedProcess[str]:
+        assert check is True
+        tmp_arg = pathlib.Path(cmd[5])
+        assert tmp_arg.is_dir()
+        assert list(tmp_arg.iterdir()) == []
+        # Simulate MMseqs2 writing intermediate state that must be cleared on the next run.
+        (tmp_arg / "run_state.db").write_text("temp", encoding="utf-8")
+        pathlib.Path(cmd[4]).write_text("", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", _empty_hits_run)
+    first = prepare_swissprot.audit_split_leakage(
+        splits,
+        backend=prepare_swissprot.LeakageAuditBackend.MMSEQS,
+        work_dir=work_dir,
+    )
+    assert not stale_marker.exists()
+    assert first.dropped_val == ()
+    assert first.dropped_test == ()
+    assert first.splits.val["accession"].tolist() == ["VAL_0"]
+    assert first.splits.test["accession"].tolist() == ["TEST_0"]
+
+    # Second run in the same work_dir must also see an empty tmp_dir.
+    second = prepare_swissprot.audit_split_leakage(
+        splits,
+        backend=prepare_swissprot.LeakageAuditBackend.MMSEQS,
+        work_dir=work_dir,
+    )
+    assert second.dropped_val == ()
+    assert second.dropped_test == ()
+
+    # 2. Missing hits.tsv raises RuntimeError (even if a prior run left hits.tsv on disk).
+    def _missing_hits_run(cmd: list[str], *, check: bool) -> subprocess.CompletedProcess[str]:
+        assert check is True
+        assert not pathlib.Path(cmd[4]).exists()
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", _missing_hits_run)
+    with pytest.raises(RuntimeError, match="Expected MMseqs2 search output"):
+        prepare_swissprot.audit_split_leakage(
+            splits,
+            backend=prepare_swissprot.LeakageAuditBackend.MMSEQS,
+            work_dir=work_dir,
+        )
+
+    # 3. Malformed hits.tsv (< 9 columns) raises ValueError.
+    def _malformed_hits_run(cmd: list[str], *, check: bool) -> subprocess.CompletedProcess[str]:
+        assert check is True
+        pathlib.Path(cmd[4]).write_text("VAL_0\tTR_0\t0.50\t40\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", _malformed_hits_run)
+    with pytest.raises(ValueError, match="Malformed MMseqs2 search line"):
+        prepare_swissprot.audit_split_leakage(
+            splits,
+            backend=prepare_swissprot.LeakageAuditBackend.MMSEQS,
+            work_dir=work_dir,
+        )

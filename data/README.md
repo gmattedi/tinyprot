@@ -38,9 +38,9 @@ If you already have a 2-column `(rep_accession, member_accession)` TSV, pass `--
   - `val.parquet`: 4,000 clusters (**1 representative per cluster**, `cluster_size = 1`).
   - `test.parquet`: 4,000 clusters (**1 representative per cluster**, `cluster_size = 1`).
   - `train.parquet`: all remaining clusters (**all members retained**, with `cluster_id` and `cluster_size` for inverse-cluster-size sampling).
-- **Post-Split Leakage Audit:** By default (`--run-leakage-audit`), `pyhmmer.hmmer.phmmer` searches `val` and `test` against `train` and drops any held-out sequence with an exact match or local alignment having `identity >= 0.30` and `aligned_len / min(qlen, tlen) >= 0.80`.
+- **Post-Split Leakage Audit:** By default (`--run-leakage-audit`, `--leakage-audit-backend {auto,mmseqs,pyhmmer}`), `auto` uses `mmseqs easy-search -s 7.5` when `mmseqs` is on `PATH` and falls back to `pyhmmer.hmmer.phmmer` otherwise. Any `val` or `test` sequence with an exact match in `train` or a local hit having `identity >= 0.30` and `max(qcov, tcov) >= 0.80` (or `aligned_len / min(qlen, tlen) >= 0.80` for `pyhmmer`) is dropped.
 - **Train-Only Metadata (`metadata.json`):**
-  - Fits the Top-256 primary Pfam vocabulary strictly on `train` (deterministic tie-break by Pfam ID). Each sequence's `fold_family_id` is the ID (`2..257`) of the first Pfam in `all_pfam_ids` present in Top-256, else `1` (`OTHER`) if annotated, else `0` (`NULL`).
+  - Fits the Top-256 primary Pfam vocabulary strictly on `train`, ranking Pfams by distinct `train` `cluster_id` count (deterministic tie-break by Pfam ID ascending) so large redundant clusters do not dominate. Each sequence's `fold_family_id` is the ID (`2..257`) of its **rarest (highest-rank)** Pfam in `all_pfam_ids` present in Top-256 (preventing ubiquitous domains from shadowing rarer families), else `1` (`OTHER`) if annotated, else `0` (`NULL`).
   - Computes the 6 deterministic physicochemical properties and fits z-score `PropertyStats` (`mean`, `std`) strictly on `train`.
 
 ## Parquet Schema
@@ -86,8 +86,9 @@ uv run python data/prepare_swissprot.py \
   --output-dir data
 ```
 
-Disable the post-split `pyhmmer` leakage audit (not recommended for final splits):
+Select a specific leakage audit backend (`auto`, `mmseqs`, or `pyhmmer`), or disable the post-split leakage audit (not recommended for final splits):
 
 ```bash
+uv run python data/prepare_swissprot.py --leakage-audit-backend mmseqs
 uv run python data/prepare_swissprot.py --no-run-leakage-audit
 ```

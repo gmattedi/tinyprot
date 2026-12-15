@@ -18,6 +18,7 @@ uv.lock
 
 # Data & experiment artifacts
 *.parquet
+data/metadata.json
 *.npz
 data/raw/
 checkpoints/
