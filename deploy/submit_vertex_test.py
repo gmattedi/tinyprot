@@ -17,7 +17,7 @@ from tinyprot import config as config_lib
     ("mode", "expected_cmd", "expected_timeout_s"),
     (
         ("smoke", "tinyprot-train", 1_800),
-        ("train", "tinyprot-train", 18_000),
+        ("train", "tinyprot-train", 21_600),
         ("eval", "tinyprot-eval", 3_600),
     ),
 )
@@ -42,6 +42,7 @@ def test_build_job_plan_yaml_and_cli_args_parse_with_tyro(
     )
     env_map = {entry["name"]: entry["value"] for entry in container_spec["env"]}
     assert env_map["TINYPROT_REQUIRE_GPU"] == "1"
+    assert env_map["JAX_COMPILATION_CACHE_DIR"] == "/gcs/demo-proj-tinyprot/tmp/jax_cache"
 
     args = container_spec["args"]
     assert args[0] == expected_cmd
@@ -51,13 +52,18 @@ def test_build_job_plan_yaml_and_cli_args_parse_with_tyro(
         assert run_cfg.data.train_path == pathlib.Path("/tmp/tinyprot_data/train.parquet")
         assert run_cfg.resume is True
         if mode == "smoke":
-            assert run_cfg.num_steps == 50
-            assert run_cfg.train.warmup_steps == 10
-            assert run_cfg.train.decay_steps == 50
+            assert run_cfg.batch_size == 256
+            assert run_cfg.num_steps == 30
+            assert run_cfg.log_every == 10
+            assert run_cfg.eval_every == 30
+            assert run_cfg.checkpoint_every == 15
+            assert run_cfg.train.warmup_steps == 5
+            assert run_cfg.train.decay_steps == 30
         else:
             assert run_cfg.num_steps == 50_000
             assert run_cfg.batch_size == 256
             assert run_cfg.eval_every == 2_500
+            assert run_cfg.train.decay_steps == 50_000
     else:
         eval_cfg = tyro.cli(config_lib.EvalConfig, args=args[1:])
         assert eval_cfg.split is config_lib.Split.TEST
@@ -98,14 +104,25 @@ def test_gpu_presets_on_demand_and_extra_args(
     assert run_cfg.seed == 42
 
 
-def test_smoke_mode_clamps_warmup_when_num_steps_small() -> None:
-    cfg = submit_vertex.SubmitConfig(project="demo-proj", mode="smoke", num_steps=5, dry_run=True)
-    plan = submit_vertex.build_job_plan(cfg)
-    cli_args = plan.custom_job_spec["workerPoolSpecs"][0]["containerSpec"]["args"][1:]
-    run_cfg = tyro.cli(config_lib.RunConfig, args=cli_args)
-    assert run_cfg.num_steps == 5
-    assert run_cfg.train.warmup_steps == 5
-    assert run_cfg.train.decay_steps == 5
+def test_smoke_mode_clamps_warmup_and_train_mode_aligns_decay_steps() -> None:
+    smoke_plan = submit_vertex.build_job_plan(
+        submit_vertex.SubmitConfig(project="demo-proj", mode="smoke", num_steps=3, dry_run=True)
+    )
+    smoke_args = smoke_plan.custom_job_spec["workerPoolSpecs"][0]["containerSpec"]["args"][1:]
+    smoke_cfg = tyro.cli(config_lib.RunConfig, args=smoke_args)
+    assert smoke_cfg.num_steps == 3
+    assert smoke_cfg.train.warmup_steps == 3
+    assert smoke_cfg.train.decay_steps == 3
+
+    train_plan = submit_vertex.build_job_plan(
+        submit_vertex.SubmitConfig(
+            project="demo-proj", mode="train", num_steps=20_000, dry_run=True
+        )
+    )
+    train_args = train_plan.custom_job_spec["workerPoolSpecs"][0]["containerSpec"]["args"][1:]
+    train_cfg = tyro.cli(config_lib.RunConfig, args=train_args)
+    assert train_cfg.num_steps == 20_000
+    assert train_cfg.train.decay_steps == 20_000
 
 
 def test_run_submit_dry_run_prints_cost_table_and_yaml() -> None:

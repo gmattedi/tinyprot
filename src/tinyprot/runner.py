@@ -355,22 +355,22 @@ def run_sample(sample_config: config_lib.SampleConfig) -> tuple[str, ...]:
     return sample_out.sequences
 
 
-def train_main(args: Sequence[str] | None = None) -> pathlib.Path:
+def train_main(args: Sequence[str] | None = None) -> None:
     """CLI entrypoint for ``tinyprot-train``."""
     _configure_logging()
-    return run_train(tyro.cli(config_lib.RunConfig, args=args))
+    run_train(tyro.cli(config_lib.RunConfig, args=args))
 
 
-def eval_main(args: Sequence[str] | None = None) -> dict[str, float]:
+def eval_main(args: Sequence[str] | None = None) -> None:
     """CLI entrypoint for ``tinyprot-eval``."""
     _configure_logging()
-    return run_eval(tyro.cli(config_lib.EvalConfig, args=args))
+    run_eval(tyro.cli(config_lib.EvalConfig, args=args))
 
 
-def sample_main(args: Sequence[str] | None = None) -> tuple[str, ...]:
+def sample_main(args: Sequence[str] | None = None) -> None:
     """CLI entrypoint for ``tinyprot-sample``."""
     _configure_logging()
-    return run_sample(tyro.cli(config_lib.SampleConfig, args=args))
+    run_sample(tyro.cli(config_lib.SampleConfig, args=args))
 
 
 if __name__ == "__main__":

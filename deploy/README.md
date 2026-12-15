@@ -9,7 +9,7 @@ All deploy CLIs are typed Python scripts powered by `tyro` (run `--help` on any 
 - **Single-region co-location (`us-central1`):** GCS bucket, Artifact Registry, and Vertex AI workers all live in `us-central1` for **$0.00** intra-region egress.
 - **Lean image (~3.5–4 GB):** `python:3.12-slim` + `uv` + `jax[cuda12]` wheels (no 15+ GB CUDA-devel base image) with a strict `.dockerignore` (< 1 MB Cloud Build upload).
 - **Automatic cleanup policies:** Artifact Registry keeps only the 3 most recent tagged images and purges untagged layers after 1 day; GCS aborts incomplete multipart uploads after 1 day and purges `tmp/` after 7 days; the Cloud Build bucket purges tarballs after 7 days.
-- **Spot + atomic auto-resume:** Defaults to `scheduling.strategy: SPOT` (~65–70% cheaper than On-Demand) with a hard `scheduling.timeout`. `deploy/entrypoint.py` stages the ~95 MB dataset once into `/tmp/tinyprot_data` and automatically detects the latest `checkpoints/latest.msgpack` under `TINYPROT_AUTO_RESUME_ROOT` on Spot restart.
+- **Spot + atomic auto-resume + persistent XLA cache:** Defaults to `scheduling.strategy: SPOT` (~65–70% cheaper than On-Demand) with a hard `scheduling.timeout`. `deploy/entrypoint.py` stages the ~95 MB dataset once into `/tmp/tinyprot_data` and automatically detects the latest `checkpoints/latest.msgpack` under `TINYPROT_AUTO_RESUME_ROOT` on Spot restart. `JAX_COMPILATION_CACHE_DIR` points to `/gcs/<bucket>/tmp/jax_cache` (inside the 7-day auto-expiring `tmp/` prefix) so Spot restarts skip XLA recompilation.
 - **Fail-fast GPU guard:** Every Vertex AI job sets `TINYPROT_REQUIRE_GPU=1`, so `deploy/entrypoint.py` checks `jax.default_backend() == "gpu"` at startup and exits non-zero immediately if CUDA fails to initialize rather than burning GPU VM billing on CPU fallback.
 
 ---
@@ -59,19 +59,19 @@ gcloud builds submit \
 
 ## 4. Smoke Test First (< $0.25)
 
-Always verify CUDA/cuDNN, `/tmp/tinyprot_data` staging, throughput, and GCS checkpointing with a short 50-step smoke job before launching a multi-hour run:
+Always verify CUDA/cuDNN, `/tmp/tinyprot_data` staging, production `batch_size=256` VRAM headroom across bucket 512, throughput, and GCS checkpointing with a short 30-step smoke job before launching a multi-hour run:
 
 ```bash
 # Preview generated Vertex AI config.yaml and cost ceiling without submitting
 uv run python deploy/submit_vertex.py --mode smoke --dry-run
 
-# Submit 50-step Spot A100 smoke test (hard timeout: 1800s; typical runtime: 2-4 min, < $0.25)
+# Submit 30-step Spot A100 smoke test (batch_size=256, hard timeout: 1800s; typical runtime: 5-8 min, < $0.25)
 uv run python deploy/submit_vertex.py --mode smoke
 ```
 
 ## 5. Full Spot A100 Training (~$4–$6)
 
-Launch the full 50k-step `tinyprot-base` run (`batch_size=256`, `eval_every=2500`, `checkpoint_every=1000`, `timeout_s=18000`):
+Launch the full 50k-step `tinyprot-base` run (`batch_size=256`, `eval_every=2500`, `checkpoint_every=1000`, `timeout_s=21600`):
 
 ```bash
 uv run python deploy/submit_vertex.py --mode train --run-name tinyprot-base --dry-run

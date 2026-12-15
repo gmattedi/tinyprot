@@ -108,6 +108,7 @@ class TrunkConfig(_FrozenConfig):
     max_seq_len: int = pydantic.Field(default=512, gt=0)
     use_bf16: bool = True
     attention_impl: Literal["auto", "cudnn", "xla"] = "auto"
+    remat: bool = True
 
     @pydantic.model_validator(mode="after")
     def _validate_heads(self) -> Self:
@@ -352,5 +353,6 @@ def tiny_model_config() -> ModelConfig:
             max_seq_len=128,
             use_bf16=False,
             attention_impl="xla",
+            remat=False,
         ),
     )

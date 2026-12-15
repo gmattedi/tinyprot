@@ -1,6 +1,6 @@
 """Cost-guarded Vertex AI Custom Job submitter for tinyprot.
 
-Defaults to a cheap 50-step smoke test on a Spot A100 in ``us-central1`` with a
+Defaults to a cheap 30-step smoke test on a Spot A100 in ``us-central1`` with a
 hard timeout and always prints a pre-spend cost estimate table before
 submitting (or previews the generated ``config.yaml`` in ``--dry-run`` mode).
 """
@@ -64,20 +64,20 @@ MODE_DEFAULTS: Final[Mapping[JobMode, ModeDefaults]] = {
     "smoke": ModeDefaults(
         run_name="smoke-test",
         timeout_s=1_800,
-        batch_size=64,
-        num_steps=50,
-        eval_every=50,
-        checkpoint_every=25,
-        expected_cost_note="Typical 50-step smoke run (~2-4 min): < $0.25",
+        batch_size=256,
+        num_steps=30,
+        eval_every=30,
+        checkpoint_every=15,
+        expected_cost_note="Typical 30-step bs=256 smoke run (~5-8 min): < $0.25",
     ),
     "train": ModeDefaults(
         run_name="tinyprot-base",
-        timeout_s=18_000,
+        timeout_s=21_600,
         batch_size=256,
         num_steps=50_000,
         eval_every=2_500,
         checkpoint_every=1_000,
-        expected_cost_note="Typical 50k-step run (~3-4h on Spot A100): ~$4-$6",
+        expected_cost_note="Typical 50k-step run (~3-5h on Spot A100): ~$4-$6",
     ),
     "eval": ModeDefaults(
         run_name="tinyprot-base",
@@ -206,55 +206,39 @@ def _build_container_args(
         if num_steps <= 0 or eval_every <= 0 or ckpt_every <= 0:
             raise ValueError("num_steps, eval_every, and checkpoint_every must all be positive.")
 
-        if config.mode == "smoke":
-            warmup_steps = min(10, num_steps)
-            args = [
-                "tinyprot-train",
-                "--output-dir",
-                gcs_run_root,
-                *_data_path_args(),
-                "--batch-size",
-                str(batch_size),
-                "--eval-batch-size",
-                "64",
-                "--num-steps",
-                str(num_steps),
-                "--log-every",
-                "10",
-                "--eval-every",
-                str(eval_every),
-                "--checkpoint-every",
-                str(ckpt_every),
-                "--val-num-t-draws",
-                "1",
-                "--val-num-samples",
-                "16",
-                "--train.warmup-steps",
-                str(warmup_steps),
-                "--train.decay-steps",
-                str(num_steps),
-                "--resume",
-            ]
-        else:
-            args = [
-                "tinyprot-train",
-                "--output-dir",
-                gcs_run_root,
-                *_data_path_args(),
-                "--batch-size",
-                str(batch_size),
-                "--eval-batch-size",
-                "128",
-                "--num-steps",
-                str(num_steps),
-                "--log-every",
-                "50",
-                "--eval-every",
-                str(eval_every),
-                "--checkpoint-every",
-                str(ckpt_every),
-                "--resume",
-            ]
+        is_smoke = config.mode == "smoke"
+        args = [
+            "tinyprot-train",
+            "--output-dir",
+            gcs_run_root,
+            *_data_path_args(),
+            "--batch-size",
+            str(batch_size),
+            "--eval-batch-size",
+            "64" if is_smoke else "128",
+            "--num-steps",
+            str(num_steps),
+            "--log-every",
+            "10" if is_smoke else "50",
+            "--eval-every",
+            str(eval_every),
+            "--checkpoint-every",
+            str(ckpt_every),
+            "--train.decay-steps",
+            str(num_steps),
+            "--resume",
+        ]
+        if is_smoke:
+            args.extend(
+                [
+                    "--val-num-t-draws",
+                    "1",
+                    "--val-num-samples",
+                    "16",
+                    "--train.warmup-steps",
+                    str(min(5, num_steps)),
+                ]
+            )
 
     args.extend(config.extra_args)
     return args
@@ -291,6 +275,7 @@ def build_job_plan(
 
     gcs_data_dir = f"/gcs/{bucket}/tinyprot/data"
     gcs_run_root = f"/gcs/{bucket}/tinyprot/runs/{run_name}"
+    gcs_jax_cache = f"/gcs/{bucket}/tmp/jax_cache"
     image_uri = (
         f"{region}-docker.pkg.dev/{project}/{config.ar_repo}/{config.image_name}:{config.image_tag}"
     )
@@ -298,6 +283,7 @@ def build_job_plan(
     env_list: list[dict[str, str]] = [
         {"name": "TINYPROT_GCS_DATA_DIR", "value": gcs_data_dir},
         {"name": "TINYPROT_REQUIRE_GPU", "value": "1"},
+        {"name": "JAX_COMPILATION_CACHE_DIR", "value": gcs_jax_cache},
     ]
     if config.mode != "eval":
         env_list.append({"name": "TINYPROT_AUTO_RESUME_ROOT", "value": gcs_run_root})

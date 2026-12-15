@@ -310,6 +310,31 @@ def test_run_eval_and_sample_ignore_stale_cwd_metadata_and_preserve_test_metrics
         )
 
 
+@pytest.mark.parametrize(
+    ("main_fn_name", "run_fn_name", "return_value"),
+    (
+        ("train_main", "run_train", pathlib.Path("runs/demo")),
+        ("eval_main", "run_eval", {"nll_cond": 1.5}),
+        ("sample_main", "run_sample", ("MKTLLV",)),
+    ),
+)
+def test_cli_main_entrypoints_return_none(
+    monkeypatch: pytest.MonkeyPatch,
+    main_fn_name: str,
+    run_fn_name: str,
+    return_value: object,
+):
+    called: list[object] = []
+
+    def fake_run(cfg: object) -> object:
+        called.append(cfg)
+        return return_value
+
+    monkeypatch.setattr(runner, run_fn_name, fake_run)
+    assert getattr(runner, main_fn_name)([]) is None
+    assert len(called) == 1
+
+
 @pytest.mark.parametrize("script_name", ("tinyprot-train", "tinyprot-eval", "tinyprot-sample"))
 def test_cli_console_scripts_help(script_name: str):
     script_path = pathlib.Path(sys.executable).parent / script_name
