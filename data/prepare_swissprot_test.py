@@ -2,14 +2,17 @@
 
 from collections.abc import Generator, Iterator
 import contextlib
+import dataclasses
 import itertools
 import pathlib
 import shutil
+import subprocess
 
 import httpx
 import numpy as np
 import pandas as pd
 import prepare_swissprot
+import pyhmmer
 import pytest
 
 from tinyprot.data import data_source, properties, vocab
@@ -171,6 +174,12 @@ def test_clean_swissprot_table_filtering_parsing_and_dedup():
     assert by_acc["P_MAX"]["all_pfam_ids"] == ["PF00010", "PF00100"]
 
 
+def test_clean_swissprot_table_rejects_duplicate_canonical_columns():
+    dup_frame = pd.DataFrame([{"Entry": "P1", "accession": "P2", "Sequence": "A" * 40}])
+    with pytest.raises(ValueError, match="duplicate columns"):
+        prepare_swissprot.clean_swissprot_table(dup_frame)
+
+
 def test_load_clusters_tsv_and_missing_mmseqs(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -188,6 +197,21 @@ def test_load_clusters_tsv_and_missing_mmseqs(
     monkeypatch.setattr(shutil, "which", lambda _name: None)
     with pytest.raises(RuntimeError, match="MMseqs2"):
         prepare_swissprot.cluster_with_mmseqs(tmp_path / "dummy.fasta", tmp_path / "work")
+
+
+def test_cluster_with_mmseqs_wraps_called_process_error_as_runtime_error(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/mmseqs")
+
+    def _fail_run(*_args: object, **_kwargs: object) -> None:
+        raise subprocess.CalledProcessError(returncode=2, cmd=["/usr/bin/mmseqs", "easy-cluster"])
+
+    monkeypatch.setattr(subprocess, "run", _fail_run)
+    with pytest.raises(RuntimeError, match="exit code 2") as exc_info:
+        prepare_swissprot.cluster_with_mmseqs(tmp_path / "cleaned.fasta", tmp_path / "work")
+    assert isinstance(exc_info.value.__cause__, subprocess.CalledProcessError)
 
 
 def test_build_splits_stratification_cluster_sizes_and_zero_overlap():
@@ -360,6 +384,91 @@ def test_audit_split_leakage_catches_single_domain_in_multidomain_train():
     assert result.splits.val["accession"].tolist() == ["VAL_CLEAN"]
     assert result.splits.test["accession"].tolist() == ["TEST_CLEAN"]
     assert len(result.splits.train) == len(train_rows)
+
+
+def test_alignment_identity_and_coverage_exact_gapped_and_threshold():
+    @dataclasses.dataclass(frozen=True)
+    class _FakeAlignment:
+        hmm_length: int
+        target_length: int
+        hmm_sequence: str
+        target_sequence: str
+
+    # Exact 60-AA alignment must produce identity == 1.0 (never > 1.0).
+    exact_seq = "MKTLLVAGKDEFWYHRSTQN" * 3
+    exact_aln = _FakeAlignment(60, 60, exact_seq, exact_seq)
+    exact_id, exact_cov = prepare_swissprot._alignment_identity_and_coverage(exact_aln)
+    assert exact_id == pytest.approx(1.0)
+    assert exact_cov == pytest.approx(1.0)
+
+    # Gapped alignment with 60 columns (54 aligned pairs + 6 target insertions):
+    # - 18 identical pairs -> identity = 18/60 = 0.30, coverage = 54/60 = 0.90 -> exceeds.
+    # - 17 identical pairs -> identity = 17/60 = 0.2833 < 0.30 -> does NOT exceed.
+    q_gapped = "A" * 54 + "." * 6
+    t_at_thresh = "A" * 18 + "C" * 36 + "g" * 6
+    t_below_thresh = "A" * 17 + "C" * 37 + "g" * 6
+
+    aln_at = _FakeAlignment(60, 66, q_gapped, t_at_thresh)
+    id_at, cov_at = prepare_swissprot._alignment_identity_and_coverage(aln_at)
+    assert 0.0 <= id_at <= 1.0
+    assert id_at == pytest.approx(0.30)
+    assert cov_at == pytest.approx(0.90)
+    assert prepare_swissprot._alignment_exceeds_leakage(
+        aln_at, min_identity=0.30, min_coverage=0.80
+    )
+
+    aln_below = _FakeAlignment(60, 66, q_gapped, t_below_thresh)
+    id_below, cov_below = prepare_swissprot._alignment_identity_and_coverage(aln_below)
+    assert id_below == pytest.approx(17 / 60)
+    assert cov_below == pytest.approx(0.90)
+    assert not prepare_swissprot._alignment_exceeds_leakage(
+        aln_below, min_identity=0.30, min_coverage=0.80
+    )
+
+    # Verify against a real pyhmmer Alignment (exact + gapped with insertion):
+    # pyhmmer's len(alignment) is hmm_to - hmm_from (59 for a 60-AA hit), so
+    # using len(alignment.hmm_sequence) is required to keep identity <= 1.0.
+    rng = np.random.default_rng(77)
+    base_domain = _random_seq(rng, 60)
+    gapped_target = base_domain[:30] + "GGGGG" + base_domain[30:]
+    alphabet: pyhmmer.easel.Alphabet = pyhmmer.easel.Alphabet.amino()
+    query = pyhmmer.easel.TextSequence(name="Q", sequence=base_domain).digitize(alphabet)
+    targets: pyhmmer.easel.DigitalSequenceBlock = pyhmmer.easel.DigitalSequenceBlock(
+        alphabet,
+        [
+            pyhmmer.easel.TextSequence(name="EXACT", sequence=base_domain).digitize(alphabet),
+            pyhmmer.easel.TextSequence(name="GAPPED", sequence=gapped_target).digitize(alphabet),
+        ],
+    )
+    hits_by_name = {
+        hit.name: hit
+        for top_hits in pyhmmer.hmmer.phmmer([query], targets, cpus=1)
+        for hit in top_hits
+    }
+    real_exact_id, real_exact_cov = prepare_swissprot._alignment_identity_and_coverage(
+        hits_by_name["EXACT"].best_domain.alignment
+    )
+    assert real_exact_id == pytest.approx(1.0)
+    assert real_exact_cov == pytest.approx(1.0)
+
+    real_gapped_id, real_gapped_cov = prepare_swissprot._alignment_identity_and_coverage(
+        hits_by_name["GAPPED"].best_domain.alignment
+    )
+    assert 0.0 < real_gapped_id < 1.0
+    assert 0.0 < real_gapped_cov <= 1.0
+
+
+def test_prepare_swissprot_validates_buckets_fail_fast(tmp_path: pathlib.Path):
+    # max_seq_len=256 requires 258 tokens (> largest bucket 256); must fail before I/O.
+    cfg = prepare_swissprot.PrepareConfig(
+        output_dir=tmp_path / "out",
+        input_tsv=tmp_path / "nonexistent.tsv",
+        buckets=(128, 256),
+        min_seq_len=32,
+        max_seq_len=256,
+    )
+    with pytest.raises(ValueError, match="exceeds largest bucket"):
+        prepare_swissprot.prepare_swissprot(cfg)
 
 
 def test_train_only_metadata_fitting_ignores_val_and_test(tmp_path: pathlib.Path):

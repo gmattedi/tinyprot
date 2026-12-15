@@ -14,7 +14,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from typing import Final
+from typing import Final, Protocol
 
 import httpx
 import numpy as np
@@ -100,6 +100,32 @@ class PrepareConfig:
     leakage_min_coverage: float = DEFAULT_LEAKAGE_MIN_COVERAGE
     threads: int = DEFAULT_THREADS
     seed: int = 0
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _CleanedRow:
+    """Typed cleaned Swiss-Prot row used during split construction."""
+
+    accession: str
+    sequence: str
+    superkingdom_id: int
+    all_pfam_ids: tuple[str, ...]
+
+
+class _AlignmentLike(Protocol):
+    """Minimal alignment interface shared by ``pyhmmer.plan7.Alignment`` and test doubles."""
+
+    @property
+    def hmm_length(self) -> int: ...
+
+    @property
+    def target_length(self) -> int: ...
+
+    @property
+    def hmm_sequence(self) -> str: ...
+
+    @property
+    def target_sequence(self) -> str: ...
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -224,11 +250,20 @@ def parse_pfam_ids(raw_pfam: object) -> list[str]:
 
 def _normalize_input_columns(frame: pd.DataFrame) -> pd.DataFrame:
     """Normalizes UniProt TSV headers or API field names to canonical column names."""
+    sources_by_canonical: dict[str, list[str]] = collections.defaultdict(list)
     rename_map: dict[str, str] = {}
     for col in frame.columns:
-        canonical = _COLUMN_ALIASES.get(str(col).strip().lower())
-        if canonical is not None and canonical not in rename_map.values():
-            rename_map[str(col)] = canonical
+        col_name = str(col)
+        canonical = _COLUMN_ALIASES.get(col_name.strip().lower())
+        if canonical is not None:
+            sources_by_canonical[canonical].append(col_name)
+            rename_map[col_name] = canonical
+
+    duplicates = {key: cols for key, cols in sources_by_canonical.items() if len(cols) > 1}
+    if duplicates:
+        raise ValueError(
+            f"Input Swiss-Prot table has duplicate columns for canonical fields: {duplicates}."
+        )
 
     normalized = frame.rename(columns=rename_map)
     missing = [col for col in _REQUIRED_CLEAN_COLUMNS if col not in normalized.columns]
@@ -456,8 +491,11 @@ def cluster_with_mmseqs(
         "--threads",
         str(threads),
     ]
-    # Arguments are constructed strictly from validated local paths and numeric flags.
-    subprocess.run(cmd, check=True)  # noqa: S603
+    try:
+        # Arguments are constructed strictly from validated local paths and numeric flags.
+        subprocess.run(cmd, check=True)  # noqa: S603
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"MMseqs2 easy-cluster failed with exit code {exc.returncode}.") from exc
 
     clusters_tsv = work_dir / "clusters_cluster.tsv"
     if not clusters_tsv.exists():
@@ -524,18 +562,30 @@ def _stratified_sample_clusters(
 def _group_rows_by_cluster(
     cleaned: pd.DataFrame,
     member_to_rep: Mapping[str, str],
-) -> dict[str, list[dict[str, object]]]:
+) -> dict[str, list[_CleanedRow]]:
     """Groups cleaned sequence rows by their cluster representative ID."""
-    clusters: dict[str, list[dict[str, object]]] = collections.defaultdict(list)
+    clusters: dict[str, list[_CleanedRow]] = collections.defaultdict(list)
     missing_accessions: list[str] = []
-    for rec in cleaned.to_dict(orient="records"):
-        row = {str(k): v for k, v in rec.items()}
-        acc = str(row["accession"])
-        rep_id = member_to_rep.get(acc)
+    for acc, seq, sk_id, pfams in zip(
+        cleaned["accession"].tolist(),
+        cleaned["sequence"].tolist(),
+        cleaned["superkingdom_id"].tolist(),
+        cleaned["all_pfam_ids"].tolist(),
+        strict=True,
+    ):
+        accession = str(acc)
+        rep_id = member_to_rep.get(accession)
         if rep_id is None:
-            missing_accessions.append(acc)
+            missing_accessions.append(accession)
             continue
-        clusters[rep_id].append(row)
+        clusters[rep_id].append(
+            _CleanedRow(
+                accession=accession,
+                sequence=str(seq),
+                superkingdom_id=int(sk_id),
+                all_pfam_ids=tuple(str(p) for p in pfams),
+            )
+        )
 
     if missing_accessions:
         preview = ", ".join(missing_accessions[:5])
@@ -546,27 +596,41 @@ def _group_rows_by_cluster(
     return clusters
 
 
-def _select_cluster_rep(cluster_id: str, members: Sequence[dict[str, object]]) -> dict[str, object]:
+def _select_cluster_rep(cluster_id: str, members: Sequence[_CleanedRow]) -> _CleanedRow:
     """Returns the representative row for ``cluster_id``, falling back deterministically."""
     for member in members:
-        if str(member["accession"]) == cluster_id:
+        if member.accession == cluster_id:
             return member
-    return min(
-        members,
-        key=lambda m: (-len(list(m["all_pfam_ids"])), str(m["accession"])),  # ty: ignore[invalid-argument-type]
-    )
+    return min(members, key=lambda m: (-len(m.all_pfam_ids), m.accession))
+
+
+def _row_to_split_dict(
+    row: _CleanedRow,
+    *,
+    cluster_id: str,
+    cluster_size: int,
+) -> dict[str, object]:
+    """Converts a typed ``_CleanedRow`` to a split DataFrame record."""
+    return {
+        "accession": row.accession,
+        "sequence": row.sequence,
+        "superkingdom_id": row.superkingdom_id,
+        "all_pfam_ids": list(row.all_pfam_ids),
+        "cluster_id": cluster_id,
+        "cluster_size": cluster_size,
+    }
 
 
 def _build_rep_split_frame(
     selected_ids: set[str],
-    cluster_reps: Mapping[str, dict[str, object]],
+    cluster_reps: Mapping[str, _CleanedRow],
 ) -> pd.DataFrame:
     """Constructs a 1-representative-per-cluster split DataFrame."""
-    rows = [
-        {**cluster_reps[cid], "cluster_id": cid, "cluster_size": 1} for cid in sorted(selected_ids)
-    ]
-    rows.sort(key=lambda r: str(r["accession"]))
-    if not rows:
+    selected_pairs = sorted(
+        ((cluster_reps[cid], cid) for cid in selected_ids),
+        key=lambda pair: pair[0].accession,
+    )
+    if not selected_pairs:
         return pd.DataFrame(
             columns=[
                 "accession",
@@ -577,7 +641,9 @@ def _build_rep_split_frame(
                 "cluster_size",
             ]
         )
-    return pd.DataFrame(rows)
+    return pd.DataFrame(
+        [_row_to_split_dict(rep, cluster_id=cid, cluster_size=1) for rep, cid in selected_pairs]
+    )
 
 
 def build_splits(
@@ -617,60 +683,75 @@ def build_splits(
             f"than total clusters ({len(clusters)}) so train is non-empty."
         )
 
-    cluster_reps: dict[str, dict[str, object]] = {}
+    cluster_reps: dict[str, _CleanedRow] = {}
     strata_to_clusters: dict[tuple[int, int], list[str]] = collections.defaultdict(list)
     for cluster_id in sorted(clusters):
         rep_row = _select_cluster_rep(cluster_id, clusters[cluster_id])
         cluster_reps[cluster_id] = rep_row
-        length_bucket = batch.select_bucket(len(str(rep_row["sequence"])) + 2, buckets)
-        superkingdom_id = int(str(rep_row["superkingdom_id"]))
-        strata_to_clusters[(length_bucket, superkingdom_id)].append(cluster_id)
+        length_bucket = batch.select_bucket(len(rep_row.sequence) + 2, buckets)
+        strata_to_clusters[(length_bucket, rep_row.superkingdom_id)].append(cluster_id)
 
     rng = np.random.default_rng(seed)
     val_clusters, after_val = _stratified_sample_clusters(strata_to_clusters, val_size, rng)
     test_clusters, after_test = _stratified_sample_clusters(after_val, test_size, rng)
     train_clusters = {cid for members in after_test.values() for cid in members}
 
-    train_rows: list[dict[str, object]] = []
+    train_items: list[tuple[_CleanedRow, str, int]] = []
     for cid in sorted(train_clusters):
         members = clusters[cid]
         c_size = len(members)
-        train_rows.extend(
-            {**member, "cluster_id": cid, "cluster_size": c_size} for member in members
-        )
-    train_rows.sort(key=lambda r: str(r["accession"]))
+        train_items.extend((member, cid, c_size) for member in members)
+    train_items.sort(key=lambda item: item[0].accession)
 
     return SplitTables(
-        train=pd.DataFrame(train_rows),
+        train=pd.DataFrame(
+            [
+                _row_to_split_dict(member, cluster_id=cid, cluster_size=c_size)
+                for member, cid, c_size in train_items
+            ]
+        ),
         val=_build_rep_split_frame(val_clusters, cluster_reps),
         test=_build_rep_split_frame(test_clusters, cluster_reps),
     )
 
 
-def _alignment_exceeds_leakage(
-    alignment: pyhmmer.plan7.Alignment,
-    *,
-    min_identity: float,
-    min_coverage: float,
-) -> bool:
-    """Returns whether a local ``phmmer`` alignment crosses identity and coverage cutoffs."""
-    aln_len = len(alignment)
-    if aln_len == 0:
-        return False
+def _alignment_identity_and_coverage(alignment: _AlignmentLike) -> tuple[float, float]:
+    """Computes alignment column identity and shorter-sequence coverage in ``[0, 1]``.
+
+    Uses ``len(alignment.hmm_sequence)`` (total alignment columns including gaps)
+    rather than ``len(alignment)`` because ``pyhmmer``'s ``Alignment.__len__``
+    returns ``hmm_to - hmm_from`` (off by one and excluding target insertions).
+    """
+    q_aln = alignment.hmm_sequence
+    t_aln = alignment.target_sequence
+    if len(q_aln) != len(t_aln):
+        raise ValueError(f"Mismatched alignment sequence lengths: {len(q_aln)} vs {len(t_aln)}.")
+    aln_cols = len(q_aln)
     min_seq_len = min(alignment.hmm_length, alignment.target_length)
-    if min_seq_len == 0:
-        return False
+    if aln_cols == 0 or min_seq_len == 0:
+        return 0.0, 0.0
 
     aligned_pairs = 0
     identical_pairs = 0
-    for q_ch, t_ch in zip(alignment.hmm_sequence, alignment.target_sequence, strict=True):
+    for q_ch, t_ch in zip(q_aln, t_aln, strict=True):
         if q_ch.isalpha() and t_ch.isalpha():
             aligned_pairs += 1
             if q_ch.upper() == t_ch.upper():
                 identical_pairs += 1
 
-    identity = identical_pairs / aln_len
+    identity = identical_pairs / aln_cols
     coverage = aligned_pairs / min_seq_len
+    return identity, coverage
+
+
+def _alignment_exceeds_leakage(
+    alignment: _AlignmentLike,
+    *,
+    min_identity: float,
+    min_coverage: float,
+) -> bool:
+    """Returns whether a local ``phmmer`` alignment crosses identity and coverage cutoffs."""
+    identity, coverage = _alignment_identity_and_coverage(alignment)
     return identity >= min_identity and coverage >= min_coverage
 
 
@@ -946,8 +1027,22 @@ def finalize_and_write_splits(
     return metadata
 
 
+def _validate_prepare_config(cfg: PrepareConfig) -> None:
+    """Validates ``PrepareConfig`` bounds and buckets before starting expensive work."""
+    if cfg.min_seq_len < 1 or cfg.min_seq_len > cfg.max_seq_len:
+        raise ValueError(
+            f"Invalid length bounds: min_seq_len={cfg.min_seq_len}, max_seq_len={cfg.max_seq_len}."
+        )
+    batch.select_bucket(cfg.max_seq_len + 2, cfg.buckets)
+    if cfg.val_size < 0 or cfg.test_size < 0:
+        raise ValueError(f"val_size ({cfg.val_size}) and test_size ({cfg.test_size}) must be >= 0.")
+    if cfg.num_fold_families < 0:
+        raise ValueError(f"num_fold_families must be >= 0, got {cfg.num_fold_families}.")
+
+
 def prepare_swissprot(cfg: PrepareConfig) -> data_source.DatasetMetadata:
     """Runs the complete Swiss-Prot data preparation pipeline end-to-end."""
+    _validate_prepare_config(cfg)
     console = rich.console.Console()
 
     if cfg.input_tsv is not None:
