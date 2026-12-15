@@ -1,0 +1,583 @@
+"""Unit and end-to-end tests for data/prepare_swissprot.py."""
+
+from collections.abc import Generator, Iterator
+import contextlib
+import itertools
+import pathlib
+import shutil
+
+import httpx
+import numpy as np
+import pandas as pd
+import prepare_swissprot
+import pytest
+
+from tinyprot.data import data_source, properties, vocab
+
+_AA_ALPHABET = tuple(vocab.AMINO_ACIDS)
+
+
+def _random_seq(rng: np.random.Generator, length: int) -> str:
+    indices = rng.integers(0, len(_AA_ALPHABET), size=length)
+    return "".join(_AA_ALPHABET[int(i)] for i in indices)
+
+
+def _mutate_seq(seq: str, positions: tuple[int, ...]) -> str:
+    chars = list(seq)
+    for pos in positions:
+        cur_idx = _AA_ALPHABET.index(chars[pos])
+        chars[pos] = _AA_ALPHABET[(cur_idx + 7) % len(_AA_ALPHABET)]
+    return "".join(chars)
+
+
+def test_download_swissprot_tsv_atomic_write_and_cleanup(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    payload = b"Entry\tSequence\nP00001\t" + b"A" * 32 + b"\n"
+
+    class _FakeResponse:
+        def __init__(self, *, fail: bool) -> None:
+            self.headers: dict[str, str] = {"content-length": str(len(payload))}
+            self._fail = fail
+
+        def raise_for_status(self) -> None:
+            if self._fail:
+                raise httpx.HTTPStatusError(
+                    "boom",
+                    request=httpx.Request("GET", "https://example.test/swissprot"),
+                    response=httpx.Response(500),
+                )
+
+        def iter_bytes(self, chunk_size: int) -> Iterator[bytes]:
+            for start in range(0, len(payload), chunk_size):
+                yield payload[start : start + chunk_size]
+
+    @contextlib.contextmanager
+    def _ok_stream(*_args: object, **_kwargs: object) -> Generator[_FakeResponse]:
+        yield _FakeResponse(fail=False)
+
+    monkeypatch.setattr(httpx, "stream", _ok_stream)
+    out_path = tmp_path / "raw" / "swissprot.tsv"
+    written = prepare_swissprot.download_swissprot_tsv(out_path)
+    assert written == out_path
+    assert out_path.read_bytes() == payload
+    assert [p.name for p in out_path.parent.iterdir()] == ["swissprot.tsv"]
+
+    @contextlib.contextmanager
+    def _fail_stream(*_args: object, **_kwargs: object) -> Generator[_FakeResponse]:
+        yield _FakeResponse(fail=True)
+
+    monkeypatch.setattr(httpx, "stream", _fail_stream)
+    fail_path = tmp_path / "fail_dir" / "swissprot.tsv"
+    with pytest.raises(httpx.HTTPStatusError, match="boom"):
+        prepare_swissprot.download_swissprot_tsv(fail_path)
+    assert not fail_path.exists()
+    assert list(fail_path.parent.iterdir()) == []
+
+
+def test_clean_swissprot_table_filtering_parsing_and_dedup():
+    seq_dup = "MKTLLVAGKDEFWYHRSTQN" * 2  # 40 AA
+    seq_valid_min = "A" * 32
+    seq_valid_max = "G" * 50
+    seq_too_short = "M" * 31
+    seq_too_long = "V" * 51
+    seq_non_canonical = "MKTLLVAGKX" + "A" * 30  # contains 'X'
+
+    raw = pd.DataFrame(
+        [
+            # Fragment should be dropped.
+            {
+                "Entry": "P_FRAG",
+                "Sequence": "M" * 40,
+                "Fragment": "fragment",
+                "Taxonomic lineage": "Bacteria (domain), Pseudomonadota (phylum)",
+                "Pfam": "PF00001;",
+            },
+            # Length & canonical filters.
+            {
+                "Entry": "P_SHORT",
+                "Sequence": seq_too_short,
+                "Fragment": "",
+                "Taxonomic lineage": "Bacteria",
+                "Pfam": "",
+            },
+            {
+                "Entry": "P_LONG",
+                "Sequence": seq_too_long,
+                "Fragment": "",
+                "Taxonomic lineage": "Archaea",
+                "Pfam": "",
+            },
+            {
+                "Entry": "P_NONCANON",
+                "Sequence": seq_non_canonical,
+                "Fragment": "",
+                "Taxonomic lineage": "Eukaryota",
+                "Pfam": "",
+            },
+            # Exact duplicates: P_DUP_B has 2 Pfams (wins over P_DUP_A with 1 Pfam),
+            # P_DUP_C also has 2 Pfams, so P_DUP_B wins by lexicographically smaller accession.
+            {
+                "Entry": "P_DUP_A",
+                "Sequence": seq_dup,
+                "Fragment": "",
+                "Taxonomic lineage": "cellular organisms (no rank), Bacteria (domain)",
+                "Pfam": "PF00001;",
+            },
+            {
+                "Entry": "P_DUP_C",
+                "Sequence": seq_dup,
+                "Fragment": "false",
+                "Taxonomic lineage": "cellular organisms (no rank), Eukaryota (domain)",
+                "Pfam": "PF00069; PF00001; PF00069;",
+            },
+            {
+                "Entry": "P_DUP_B",
+                "Sequence": seq_dup,
+                "Fragment": None,
+                "Taxonomic lineage": "Viruses (no rank), Riboviria (realm)",
+                "Pfam": "PF00400;PF00069;",
+            },
+            # Boundary-valid entries.
+            {
+                "Entry": "P_MIN",
+                "Sequence": seq_valid_min,
+                "Fragment": "",
+                "Taxonomic lineage": "Archaea (domain), Euryarchaeota (phylum)",
+                "Pfam": "",
+            },
+            {
+                "Entry": "P_MAX",
+                "Sequence": seq_valid_max,
+                "Fragment": "",
+                "Taxonomic lineage": "unclassified sequences",
+                "Pfam": "PF00100;invalid_id;PF00010;",
+            },
+        ]
+    )
+
+    cleaned = prepare_swissprot.clean_swissprot_table(raw, min_seq_len=32, max_seq_len=50)
+    assert cleaned["accession"].tolist() == ["P_DUP_B", "P_MAX", "P_MIN"]
+
+    by_acc = {row["accession"]: row for row in cleaned.to_dict(orient="records")}
+    assert by_acc["P_DUP_B"]["superkingdom_id"] == int(properties.Superkingdom.VIRUSES)
+    assert by_acc["P_DUP_B"]["all_pfam_ids"] == ["PF00069", "PF00400"]
+
+    assert by_acc["P_MIN"]["superkingdom_id"] == int(properties.Superkingdom.ARCHAEA)
+    assert by_acc["P_MIN"]["all_pfam_ids"] == []
+
+    assert by_acc["P_MAX"]["superkingdom_id"] == int(properties.Superkingdom.NULL)
+    assert by_acc["P_MAX"]["all_pfam_ids"] == ["PF00010", "PF00100"]
+
+
+def test_load_clusters_tsv_and_missing_mmseqs(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    clusters_path = tmp_path / "clusters.tsv"
+    clusters_path.write_text("C1\tC1\nC1\tM1\n\nC2\tC2\n", encoding="utf-8")
+    mapping = prepare_swissprot.load_clusters_tsv(clusters_path)
+    assert mapping == {"C1": "C1", "M1": "C1", "C2": "C2"}
+
+    bad_path = tmp_path / "bad.tsv"
+    bad_path.write_text("C1\tM1\nC2\tM1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Conflicting clusters"):
+        prepare_swissprot.load_clusters_tsv(bad_path)
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    with pytest.raises(RuntimeError, match="MMseqs2"):
+        prepare_swissprot.cluster_with_mmseqs(tmp_path / "dummy.fasta", tmp_path / "work")
+
+
+def test_build_splits_stratification_cluster_sizes_and_zero_overlap():
+    rng = np.random.default_rng(123)
+    buckets = (128, 256)
+    rows: list[dict[str, object]] = []
+    member_to_rep: dict[str, str] = {}
+
+    # Create 40 clusters across 4 strata: 2 buckets (128, 256) x 2 superkingdoms (1, 3),
+    # 10 clusters per stratum, with 1..3 members per cluster.
+    for stratum_idx, (seq_len, sk_id) in enumerate([(60, 1), (60, 3), (180, 1), (180, 3)]):
+        for local_idx in range(10):
+            rep_acc = f"C{stratum_idx}_{local_idx:02d}"
+            cluster_size = (local_idx % 3) + 1
+            for member_idx in range(cluster_size):
+                acc = rep_acc if member_idx == 0 else f"{rep_acc}_M{member_idx}"
+                rows.append(
+                    {
+                        "accession": acc,
+                        "sequence": _random_seq(rng, seq_len),
+                        "superkingdom_id": sk_id,
+                        "all_pfam_ids": [f"PF{stratum_idx:05d}"],
+                    }
+                )
+                member_to_rep[acc] = rep_acc
+
+    cleaned = pd.DataFrame(rows)
+    splits = prepare_swissprot.build_splits(
+        cleaned,
+        member_to_rep,
+        buckets=buckets,
+        val_size=8,
+        test_size=8,
+        seed=7,
+    )
+
+    assert len(splits.val) == 8
+    assert len(splits.test) == 8
+
+    # 1 representative per cluster in val and test.
+    assert splits.val["cluster_id"].nunique() == 8
+    assert splits.test["cluster_id"].nunique() == 8
+    assert set(splits.val["cluster_size"].tolist()) == {1}
+    assert set(splits.test["cluster_size"].tolist()) == {1}
+
+    # Remaining 24 clusters go to train with ALL members retained and accurate cluster_size.
+    assert splits.train["cluster_id"].nunique() == 24
+    expected_train_sizes = splits.train.groupby("cluster_id").size().to_dict()
+    for row in splits.train.to_dict(orient="records"):
+        assert row["cluster_size"] == expected_train_sizes[row["cluster_id"]]
+    # Total train rows must match all members belonging to train clusters.
+    train_cluster_set = set(splits.train["cluster_id"].tolist())
+    expected_train_accs = {acc for acc, rep in member_to_rep.items() if rep in train_cluster_set}
+    assert set(splits.train["accession"].tolist()) == expected_train_accs
+
+    # Zero cluster, accession, or sequence overlap across splits.
+    val_clusters = set(splits.val["cluster_id"].tolist())
+    test_clusters = set(splits.test["cluster_id"].tolist())
+    assert train_cluster_set.isdisjoint(val_clusters)
+    assert train_cluster_set.isdisjoint(test_clusters)
+    assert val_clusters.isdisjoint(test_clusters)
+
+    for left, right in itertools.combinations([splits.train, splits.val, splits.test], 2):
+        assert set(left["accession"]).isdisjoint(set(right["accession"]))
+        assert set(left["sequence"]).isdisjoint(set(right["sequence"]))
+
+    # Balanced stratification: 4 equal strata -> 2 clusters per stratum in val and test.
+    for held_out in (splits.val, splits.test):
+        strata_counts = [
+            (
+                60 if len(str(row["sequence"])) < 120 else 180,
+                int(row["superkingdom_id"]),
+            )
+            for row in held_out.to_dict(orient="records")
+        ]
+        for expected_stratum in [(60, 1), (60, 3), (180, 1), (180, 3)]:
+            assert strata_counts.count(expected_stratum) == 2
+
+    # Determinism check with the same seed.
+    splits_repeat = prepare_swissprot.build_splits(
+        cleaned,
+        member_to_rep,
+        buckets=buckets,
+        val_size=8,
+        test_size=8,
+        seed=7,
+    )
+    assert splits_repeat.val["accession"].tolist() == splits.val["accession"].tolist()
+    assert splits_repeat.test["accession"].tolist() == splits.test["accession"].tolist()
+
+
+def test_audit_split_leakage_catches_single_domain_in_multidomain_train():
+    rng = np.random.default_rng(2026)
+
+    # Construct a 64-AA domain embedded inside a 192-AA multi-domain training protein.
+    shared_domain = _random_seq(rng, 64)
+    multidomain_train = _random_seq(rng, 64) + shared_domain + _random_seq(rng, 64)
+    # Near-duplicate single-domain query in val (4 point mutations -> ~93.75% identity).
+    leaking_val_seq = _mutate_seq(shared_domain, (5, 20, 38, 55))
+
+    # Distinct unrelated sequences.
+    clean_val_seq = _random_seq(rng, 70)
+    clean_test_seq = _random_seq(rng, 80)
+    other_train_seqs = [_random_seq(rng, 90) for _ in range(5)]
+
+    train_rows = [
+        {
+            "accession": "TR_MULTI",
+            "sequence": multidomain_train,
+            "superkingdom_id": 1,
+            "all_pfam_ids": ["PF00001"],
+            "cluster_id": "TR_MULTI",
+            "cluster_size": 1,
+        },
+        *[
+            {
+                "accession": f"TR_{idx}",
+                "sequence": seq,
+                "superkingdom_id": 1,
+                "all_pfam_ids": [],
+                "cluster_id": f"TR_{idx}",
+                "cluster_size": 1,
+            }
+            for idx, seq in enumerate(other_train_seqs)
+        ],
+    ]
+    val_rows = [
+        {
+            "accession": "VAL_LEAK",
+            "sequence": leaking_val_seq,
+            "superkingdom_id": 1,
+            "all_pfam_ids": ["PF00001"],
+            "cluster_id": "VAL_LEAK",
+            "cluster_size": 1,
+        },
+        {
+            "accession": "VAL_CLEAN",
+            "sequence": clean_val_seq,
+            "superkingdom_id": 3,
+            "all_pfam_ids": [],
+            "cluster_id": "VAL_CLEAN",
+            "cluster_size": 1,
+        },
+    ]
+    test_rows = [
+        {
+            "accession": "TEST_CLEAN",
+            "sequence": clean_test_seq,
+            "superkingdom_id": 2,
+            "all_pfam_ids": [],
+            "cluster_id": "TEST_CLEAN",
+            "cluster_size": 1,
+        },
+    ]
+
+    splits = prepare_swissprot.SplitTables(
+        train=pd.DataFrame(train_rows),
+        val=pd.DataFrame(val_rows),
+        test=pd.DataFrame(test_rows),
+    )
+    result = prepare_swissprot.audit_split_leakage(
+        splits,
+        min_identity=0.30,
+        min_coverage=0.80,
+        threads=1,
+    )
+
+    assert result.dropped_val == ("VAL_LEAK",)
+    assert result.dropped_test == ()
+    assert result.splits.val["accession"].tolist() == ["VAL_CLEAN"]
+    assert result.splits.test["accession"].tolist() == ["TEST_CLEAN"]
+    assert len(result.splits.train) == len(train_rows)
+
+
+def test_train_only_metadata_fitting_ignores_val_and_test(tmp_path: pathlib.Path):
+    train_seqs = [
+        "MKTLLVAGKDEFWYHR" * 3,  # 48 AA
+        "ACDEFGHIKLMNPQRS" * 4,  # 64 AA
+        "VWYMKTLLVAGKDEFW" * 5,  # 80 AA
+    ]
+    # Extreme outliers in val/test with dominant Pfam PF99999 that is absent from train.
+    val_seq = "K" * 400
+    test_seq = "D" * 450
+
+    splits = prepare_swissprot.SplitTables(
+        train=pd.DataFrame(
+            [
+                {
+                    "accession": "T1",
+                    "sequence": train_seqs[0],
+                    "superkingdom_id": 1,
+                    "all_pfam_ids": ["PF00020", "PF00010"],
+                    "cluster_id": "T1",
+                    "cluster_size": 1,
+                },
+                {
+                    "accession": "T2",
+                    "sequence": train_seqs[1],
+                    "superkingdom_id": 1,
+                    "all_pfam_ids": ["PF00010"],
+                    "cluster_id": "T2",
+                    "cluster_size": 1,
+                },
+                {
+                    "accession": "T3",
+                    "sequence": train_seqs[2],
+                    "superkingdom_id": 3,
+                    "all_pfam_ids": ["PF00005", "PF00030"],
+                    "cluster_id": "T3",
+                    "cluster_size": 1,
+                },
+            ]
+        ),
+        val=pd.DataFrame(
+            [
+                {
+                    "accession": f"V{i}",
+                    "sequence": val_seq,
+                    "superkingdom_id": 1,
+                    "all_pfam_ids": ["PF99999"],
+                    "cluster_id": f"V{i}",
+                    "cluster_size": 1,
+                }
+                for i in range(5)
+            ]
+        ),
+        test=pd.DataFrame(
+            [
+                {
+                    "accession": "E1",
+                    "sequence": test_seq,
+                    "superkingdom_id": 2,
+                    "all_pfam_ids": [],
+                    "cluster_id": "E1",
+                    "cluster_size": 1,
+                },
+                {
+                    "accession": "E2",
+                    "sequence": test_seq,
+                    "superkingdom_id": 2,
+                    "all_pfam_ids": ["PF99999", "PF00005"],
+                    "cluster_id": "E2",
+                    "cluster_size": 1,
+                },
+            ]
+        ),
+    )
+
+    # Top-2 on train: PF00010 (count=2), then tie between PF00005/PF00020/PF00030 (count=1)
+    # -> deterministic tie-break selects PF00005! PF99999 from val/test is ignored.
+    metadata = prepare_swissprot.finalize_and_write_splits(
+        splits,
+        tmp_path,
+        num_fold_families=2,
+    )
+    assert metadata.fold_families == ("PF00010", "PF00005")
+    assert metadata.num_train == 3
+    assert metadata.num_val == 5
+    assert metadata.num_test == 2
+
+    # PropertyStats must equal train-only mean and std exactly.
+    expected_train_props = np.stack([properties.compute_properties(s) for s in train_seqs], axis=0)
+    expected_mean = expected_train_props.mean(axis=0, dtype=np.float64)
+    expected_std = expected_train_props.std(axis=0, dtype=np.float64)
+    assert np.allclose(metadata.property_stats.mean, expected_mean, rtol=1e-6, atol=1e-6)
+    assert np.allclose(metadata.property_stats.std, expected_std, rtol=1e-6, atol=1e-6)
+
+    # Check primary fold_family_id mapping in written Parquet files:
+    # - val PF99999 (not in Top-2) -> OTHER (1)
+    # - test E1 ([]) -> NULL (0)
+    # - test E2 (["PF99999", "PF00005"]) -> first Top-K hit PF00005 -> ID 3
+    val_ds = data_source.ProteinDataset(tmp_path / "val.parquet", metadata)
+    test_ds = data_source.ProteinDataset(tmp_path / "test.parquet", metadata)
+    assert np.all(val_ds.cond_cat[:, 1] == data_source.FOLD_FAMILY_OTHER_ID)
+    assert test_ds.cond_cat[:, 1].tolist() == [data_source.FOLD_FAMILY_NULL_ID, 3]
+
+
+def test_end_to_end_pipeline_round_trip_with_protein_dataset_and_bucket_iterator(
+    tmp_path: pathlib.Path,
+):
+    rng = np.random.default_rng(99)
+    raw_rows: list[dict[str, str]] = []
+    cluster_lines: list[str] = []
+
+    lineages = [
+        "cellular organisms (no rank), Bacteria (domain), Bacillota (phylum)",
+        "cellular organisms (no rank), Archaea (domain), Euryarchaeota (phylum)",
+        "cellular organisms (no rank), Eukaryota (domain), Metazoa (kingdom)",
+        "Viruses (no rank), Duplodnaviria (realm)",
+    ]
+    pfam_pool = ["PF00069;", "PF00001;PF00400;", "PF00076;", ""]
+
+    # Create 24 distinct clusters (some with 2 members) spanning buckets 128 and 256.
+    for cid in range(24):
+        rep_acc = f"P{cid:05d}"
+        seq_len = 50 if cid % 2 == 0 else 160
+        lineage = lineages[cid % len(lineages)]
+        pfam = pfam_pool[cid % len(pfam_pool)]
+        num_members = 2 if cid % 3 == 0 else 1
+
+        for m_idx in range(num_members):
+            acc = rep_acc if m_idx == 0 else f"{rep_acc}_M{m_idx}"
+            raw_rows.append(
+                {
+                    "Entry": acc,
+                    "Sequence": _random_seq(rng, seq_len),
+                    "Fragment": "",
+                    "Taxonomic lineage": lineage,
+                    "Pfam": pfam,
+                }
+            )
+            cluster_lines.append(f"{rep_acc}\t{acc}")
+
+    # Add a fragment row to verify end-to-end cleaning drops it before clustering.
+    raw_rows.append(
+        {
+            "Entry": "P_FRAG_DROP",
+            "Sequence": _random_seq(rng, 60),
+            "Fragment": "fragment",
+            "Taxonomic lineage": lineages[0],
+            "Pfam": "PF00069;",
+        }
+    )
+
+    input_tsv = tmp_path / "raw_swissprot.tsv"
+    pd.DataFrame(raw_rows).to_csv(input_tsv, sep="\t", index=False)
+    clusters_tsv = tmp_path / "precomputed_clusters.tsv"
+    clusters_tsv.write_text("\n".join(cluster_lines) + "\n", encoding="utf-8")
+
+    output_dir = tmp_path / "prepared"
+    cfg = prepare_swissprot.PrepareConfig(
+        output_dir=output_dir,
+        input_tsv=input_tsv,
+        clusters_tsv=clusters_tsv,
+        buckets=(128, 256),
+        min_seq_len=32,
+        max_seq_len=250,
+        val_size=4,
+        test_size=4,
+        num_fold_families=8,
+        run_leakage_audit=True,
+        threads=1,
+        seed=42,
+    )
+    saved_meta = prepare_swissprot.prepare_swissprot(cfg)
+
+    loaded_meta = data_source.DatasetMetadata.load_json(output_dir / "metadata.json")
+    assert loaded_meta == saved_meta
+    assert loaded_meta.num_val == 4
+    assert loaded_meta.num_test == 4
+    assert loaded_meta.num_train >= 16
+
+    train_ds = data_source.ProteinDataset(output_dir / "train.parquet", loaded_meta)
+    val_ds = data_source.ProteinDataset(output_dir / "val.parquet", loaded_meta)
+    test_ds = data_source.ProteinDataset(output_dir / "test.parquet", loaded_meta)
+
+    assert len(train_ds) == loaded_meta.num_train
+    assert len(val_ds) == loaded_meta.num_val
+    assert len(test_ds) == loaded_meta.num_test
+
+    # Verify BucketBatchIterator works cleanly for both train and eval splits.
+    train_iter = data_source.BucketBatchIterator(
+        train_ds,
+        batch_size=4,
+        buckets=(128, 256),
+        shuffle=True,
+        seed=0,
+    )
+    train_batches = list(itertools.islice(train_iter, 3))
+    assert len(train_batches) == 3
+    for batch_item in train_batches:
+        assert int(batch_item.tokens.shape[0]) == 4
+        assert int(batch_item.tokens.shape[1]) in (128, 256)
+        assert int(batch_item.cond_cont.shape[1]) == properties.NUM_CONT_PROPERTIES
+        assert int(batch_item.cond_cat.shape[1]) == 2
+
+    val_iter = data_source.BucketBatchIterator(
+        val_ds,
+        batch_size=2,
+        buckets=(128, 256),
+        shuffle=False,
+    )
+    val_batches = list(val_iter)
+    assert sum(int(b.tokens.shape[0]) for b in val_batches) == len(val_ds)
+
+    test_iter = data_source.BucketBatchIterator(
+        test_ds,
+        batch_size=2,
+        buckets=(128, 256),
+        shuffle=False,
+    )
+    test_batches = list(test_iter)
+    assert sum(int(b.tokens.shape[0]) for b in test_batches) == len(test_ds)
