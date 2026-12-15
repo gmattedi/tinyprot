@@ -235,7 +235,7 @@ def _superkingdom_retrieval_metrics(
         hit_refs = sig_hit_ref_indices[q_idx]
         if hit_refs and ref_db.superkingdom_ids[hit_refs[0]] == target_sk:
             top1_hits += 1
-    return {"superkingdom_top1_acc": top1_hits / float(eval_count) if eval_count else 0.0}
+    return {"superkingdom_top1_acc": top1_hits / float(eval_count) if eval_count > 0 else 0.0}
 
 
 def phmmer_novelty_and_retrieval(

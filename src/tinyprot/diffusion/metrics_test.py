@@ -83,6 +83,11 @@ def test_initiator_met_homopolymer_and_low_complexity():
         expected_mixed,
         abs_tol=1e-12,
     )
+    for const_len in (1, 49):
+        ent = metrics._window_entropy_bits("A" * const_len)
+        assert ent == 0.0
+        assert math.copysign(1.0, ent) == 1.0
+
     with pytest.raises(ValueError, match="window"):
         metrics.low_complexity_rate(["ACDE"], window=0)
 

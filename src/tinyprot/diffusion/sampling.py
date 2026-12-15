@@ -401,7 +401,12 @@ def sample_prompts(
     if buckets is not None and pad_len is not None:
         raise ValueError("Specify at most one of buckets or pad_len.")
 
-    max_token_len = max(len(prompt.tokens) for prompt in prompts)
+    max_token_len = 0
+    for idx, prompt in enumerate(prompts):
+        tok = np.asarray(prompt.tokens)
+        if tok.ndim != 1:
+            raise ValueError(f"Prompt {idx} tokens must be 1D, got shape {tok.shape}.")
+        max_token_len = max(max_token_len, int(tok.shape[0]))
     if pad_len is not None:
         if pad_len < max_token_len:
             raise ValueError(

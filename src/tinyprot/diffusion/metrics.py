@@ -43,7 +43,7 @@ def _normalize_counts(counts: np.ndarray) -> np.ndarray:
     total = int(counts.sum())
     return (
         counts.astype(np.float64) / float(total)
-        if total
+        if total > 0
         else np.zeros(counts.shape, dtype=np.float64)
     )
 
@@ -131,14 +131,14 @@ def homopolymer_rate(seqs: Sequence[str], min_run: int = 4) -> float:
             run_len = sum(1 for _ in group)
             if run_len >= min_run:
                 homopolymer_residues += run_len
-    return homopolymer_residues / float(total_residues) if total_residues else 0.0
+    return homopolymer_residues / float(total_residues) if total_residues > 0 else 0.0
 
 
 def _window_entropy_bits(seq: str) -> float:
     """Computes base-2 Shannon entropy of characters in a non-empty string."""
-    inv_n = 1.0 / float(len(seq))
-    return -sum(
-        (count * inv_n) * math.log2(count * inv_n) for count in collections.Counter(seq).values()
+    n = float(len(seq))
+    return 0.0 - sum(
+        (count / n) * math.log2(count / n) for count in collections.Counter(seq).values()
     )
 
 
@@ -201,7 +201,7 @@ def low_complexity_rate(
         )
         low_windows += seq_low
         total_windows += seq_total
-    return low_windows / float(total_windows) if total_windows else 0.0
+    return low_windows / float(total_windows) if total_windows > 0 else 0.0
 
 
 def _compute_property_matrix(seqs: Sequence[str]) -> np.ndarray:
@@ -328,7 +328,7 @@ def kmer_jaccard_diversity(seqs: Sequence[str], k: int = 3) -> dict[str, float]:
 
     mean_key, p05_key = f"pw_{k}mer_jaccard_mean", f"pw_{k}mer_jaccard_p05"
     n = len(seqs)
-    unique_frac = len(set(seqs)) / float(n) if n else 0.0
+    unique_frac = len(set(seqs)) / float(n) if n > 0 else 0.0
     if n <= 1:
         return {"unique_frac": unique_frac, mean_key: 0.0, p05_key: 0.0}
 
@@ -336,11 +336,12 @@ def kmer_jaccard_diversity(seqs: Sequence[str], k: int = 3) -> dict[str, float]:
     rows: list[int] = []
     cols: list[int] = []
     for row_idx, seq in enumerate(seqs):
-        kmers = (
-            {seq[i : i + k] for i in range(len(seq) - k + 1)}
-            if len(seq) >= k
-            else ({seq} if seq else set())
-        )
+        if len(seq) >= k:
+            kmers = {seq[i : i + k] for i in range(len(seq) - k + 1)}
+        elif seq:
+            kmers = {seq}
+        else:
+            kmers = set()
         for kmer in kmers:
             rows.append(row_idx)
             cols.append(kmer_to_col.setdefault(kmer, len(kmer_to_col)))
