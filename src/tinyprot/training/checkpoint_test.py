@@ -193,13 +193,59 @@ def test_atomic_save_preserves_existing_file_and_cleans_tmp_on_error(
 
 def test_load_checkpoint_rejects_mismatched_template(tmp_path: pathlib.Path):
     ckpt_path = tmp_path / "state.msgpack"
-    checkpoint.save_checkpoint(ckpt_path, {"a": jnp.ones((2,), dtype=jnp.float32)})
+    checkpoint.save_checkpoint(
+        ckpt_path,
+        {
+            "a": jnp.array([1.5, 2.5], dtype=jnp.float32),
+            "n": np.array([1, 2], dtype=np.int64),
+        },
+    )
 
     with pytest.raises(ValueError, match="paths do not match"):
-        checkpoint.load_checkpoint(ckpt_path, {"b": jnp.zeros((2,), dtype=jnp.float32)})
+        checkpoint.load_checkpoint(
+            ckpt_path,
+            {
+                "b": jnp.zeros((2,), dtype=jnp.float32),
+                "n": np.zeros((2,), dtype=np.int64),
+            },
+        )
 
     with pytest.raises(ValueError, match="shape mismatch"):
-        checkpoint.load_checkpoint(ckpt_path, {"a": jnp.zeros((3,), dtype=jnp.float32)})
+        checkpoint.load_checkpoint(
+            ckpt_path,
+            {
+                "a": jnp.zeros((3,), dtype=jnp.float32),
+                "n": np.zeros((2,), dtype=np.int64),
+            },
+        )
+
+    # Dtype mismatch on JAX Array, typed PRNG key, and NumPy array must raise ValueError.
+    with pytest.raises(ValueError, match="Array dtype mismatch"):
+        checkpoint.load_checkpoint(
+            ckpt_path,
+            {
+                "a": jnp.zeros((2,), dtype=jnp.int32),
+                "n": np.zeros((2,), dtype=np.int64),
+            },
+        )
+
+    with pytest.raises(ValueError, match="PRNG key dtype mismatch"):
+        checkpoint.load_checkpoint(
+            ckpt_path,
+            {
+                "a": jax.random.key(0),
+                "n": np.zeros((2,), dtype=np.int64),
+            },
+        )
+
+    with pytest.raises(ValueError, match="NumPy array dtype mismatch"):
+        checkpoint.load_checkpoint(
+            ckpt_path,
+            {
+                "a": jnp.zeros((2,), dtype=jnp.float32),
+                "n": np.zeros((2,), dtype=np.float32),
+            },
+        )
 
 
 def test_resolve_run_dir(tmp_path: pathlib.Path):

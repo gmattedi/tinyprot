@@ -34,31 +34,49 @@ def _decode_leaf(path_str: str, template_leaf: object, restored_leaf: object) ->
     if _is_typed_prng_key(template_leaf):
         template_key = cast("jax.Array", template_leaf)
         expected_data = jax.random.key_data(template_key)
-        key_data = jnp.asarray(restored_leaf, dtype=expected_data.dtype)
-        if key_data.shape != expected_data.shape:
+        expected_dtype = np.dtype(expected_data.dtype)
+        raw_arr = np.asarray(restored_leaf)
+        if raw_arr.dtype != expected_dtype:
+            raise ValueError(
+                f"PRNG key dtype mismatch at {path_str}: expected {expected_dtype}, "
+                f"got {raw_arr.dtype}."
+            )
+        if raw_arr.shape != expected_data.shape:
             raise ValueError(
                 f"PRNG key shape mismatch at {path_str}: expected {expected_data.shape}, "
-                f"got {key_data.shape}."
+                f"got {raw_arr.shape}."
             )
+        key_data = jnp.asarray(raw_arr, dtype=expected_data.dtype)
         return jax.random.wrap_key_data(key_data, impl=jax.random.key_impl(template_key))
 
     if isinstance(template_leaf, jax.Array):
-        arr = jnp.asarray(restored_leaf, dtype=template_leaf.dtype)
-        if arr.shape != template_leaf.shape:
+        expected_dtype = np.dtype(template_leaf.dtype)
+        raw_arr = np.asarray(restored_leaf)
+        if raw_arr.dtype != expected_dtype:
+            raise ValueError(
+                f"Array dtype mismatch at {path_str}: expected {expected_dtype}, "
+                f"got {raw_arr.dtype}."
+            )
+        if raw_arr.shape != template_leaf.shape:
             raise ValueError(
                 f"Array shape mismatch at {path_str}: expected {template_leaf.shape}, "
-                f"got {arr.shape}."
+                f"got {raw_arr.shape}."
             )
-        return arr
+        return jnp.asarray(raw_arr, dtype=template_leaf.dtype)
 
     if isinstance(template_leaf, np.ndarray):
-        np_arr = np.asarray(restored_leaf, dtype=template_leaf.dtype)
-        if np_arr.shape != template_leaf.shape:
+        raw_arr = np.asarray(restored_leaf)
+        if raw_arr.dtype != template_leaf.dtype:
+            raise ValueError(
+                f"NumPy array dtype mismatch at {path_str}: expected {template_leaf.dtype}, "
+                f"got {raw_arr.dtype}."
+            )
+        if raw_arr.shape != template_leaf.shape:
             raise ValueError(
                 f"NumPy array shape mismatch at {path_str}: expected {template_leaf.shape}, "
-                f"got {np_arr.shape}."
+                f"got {raw_arr.shape}."
             )
-        return np_arr
+        return raw_arr
 
     return restored_leaf
 

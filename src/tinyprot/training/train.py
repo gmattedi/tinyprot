@@ -1,9 +1,9 @@
 """Training state, Optax schedule, JIT train step, and resumable training loop."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+import contextlib
 import dataclasses
 import datetime as dt
-import enum
 import json
 import logging
 import math
@@ -30,14 +30,6 @@ from tinyprot.training import checkpoint
 
 _LOGGER: Final = logging.getLogger(__name__)
 _MIN_ELAPSED_SEC: Final = 1e-6
-
-
-class MetricSplit(enum.StrEnum):
-    """Split identifiers written to TensorBoard and JSONL metric logs."""
-
-    TRAIN = "train"
-    VAL = "val"
-    TEST = "test"
 
 
 @jax.tree_util.register_dataclass
@@ -271,7 +263,7 @@ def make_train_step(
 
 def append_metrics_jsonl(
     path: pathlib.Path,
-    split: MetricSplit,
+    split: config_lib.Split,
     step: int,
     metrics: Mapping[str, float],
 ) -> None:
@@ -297,7 +289,7 @@ def _prepare_run_dir(
     run_config: config_lib.RunConfig,
     resume_dir: pathlib.Path | None,
 ) -> tuple[pathlib.Path, pathlib.Path | None]:
-    """Resolves an existing run directory to resume or creates a fresh timestamped run."""
+    """Resolves a run directory to resume or creates a fresh timestamped run."""
     checkpoints_name = config_lib.ArtifactName.CHECKPOINTS_DIR
     latest_name = config_lib.CheckpointName.LATEST
 
@@ -325,31 +317,46 @@ def _prepare_run_dir(
     return active_run_dir, None
 
 
-def _extract_primary_val_metric(metrics: Mapping[str, float]) -> float | None:
-    """Returns ``nll_cond`` (falling back to ``nll_uncond``) when finite."""
-    raw = metrics.get("nll_cond", metrics.get("nll_uncond"))
+def _extract_primary_val_metric(metrics: Mapping[str, object]) -> float | None:
+    """Returns finite ``nll_cond`` (falling back to ``nll_uncond``)."""
+    raw = metrics.get("nll_cond")
     if raw is None:
+        raw = metrics.get("nll_uncond")
+    if not isinstance(raw, (int, float)) or isinstance(raw, bool):
         return None
     value = float(raw)
     return value if math.isfinite(value) else None
 
 
-def _load_best_val_metric(metrics_path: pathlib.Path) -> float:
-    """Scans an existing ``metrics.jsonl`` to recover the best validation metric."""
-    if not metrics_path.is_file():
+def _load_best_val_metric(
+    metrics_path: pathlib.Path,
+    best_ckpt_path: pathlib.Path,
+) -> float:
+    """Recovers the best logged validation metric when ``best.msgpack`` exists."""
+    if not best_ckpt_path.is_file() or not metrics_path.is_file():
         return math.inf
     best = math.inf
     with metrics_path.open("r", encoding="utf-8") as handle:
-        for line in handle:
+        for line_num, line in enumerate(handle, start=1):
             stripped = line.strip()
             if not stripped:
                 continue
-            record = cast("dict[str, object]", json.loads(stripped))
-            if record.get("split") != str(MetricSplit.VAL):
+            try:
+                parsed: object = json.loads(stripped)
+            except json.JSONDecodeError:
+                _LOGGER.warning(
+                    "Skipping malformed JSONL line %d in %s.",
+                    line_num,
+                    metrics_path,
+                )
                 continue
-            raw_val = record.get("nll_cond", record.get("nll_uncond"))
-            if isinstance(raw_val, (int, float)) and math.isfinite(float(raw_val)):
-                best = min(best, float(raw_val))
+            if not isinstance(parsed, Mapping):
+                continue
+            if parsed.get("split") != str(config_lib.Split.VAL):
+                continue
+            val = _extract_primary_val_metric(parsed)
+            if val is not None:
+                best = min(best, val)
     return best
 
 
@@ -357,11 +364,11 @@ def _log_scalars(
     writer: tensorboardX.SummaryWriter,
     metrics_path: pathlib.Path,
     *,
-    split: MetricSplit,
+    split: config_lib.Split,
     step: int,
     metrics: Mapping[str, float],
 ) -> None:
-    """Writes scalar metrics to TensorBoardX and appends a record to ``metrics.jsonl``."""
+    """Writes scalar metrics to TensorBoardX and appends to ``metrics.jsonl``."""
     for name, value in metrics.items():
         writer.add_scalar(f"{split}/{name}", float(value), global_step=step)
     writer.flush()
@@ -415,21 +422,16 @@ def _run_eval_and_checkpoint(
     eval_rng: jt.Array,
     best_val_metric: float,
 ) -> float:
-    """Saves ``latest.msgpack``, optionally runs validation, and updates ``best.msgpack``."""
+    """Saves checkpoints, runs optional validation, and logs validation metrics."""
     checkpoint.save_checkpoint(checkpoints_dir / config_lib.CheckpointName.LATEST, state)
     if eval_fn is None or val_dataset is None:
         return best_val_metric
 
     val_metrics = eval_fn(state, val_dataset, eval_rng)
-    _log_scalars(
-        writer,
-        metrics_path,
-        split=MetricSplit.VAL,
-        step=step_idx,
-        metrics=val_metrics,
-    )
     val_metric = _extract_primary_val_metric(val_metrics)
+    updated_best = best_val_metric
     if val_metric is not None and val_metric < best_val_metric:
+        # Persist best.msgpack before logging metrics so crash recovery stays consistent.
         checkpoint.save_checkpoint(checkpoints_dir / config_lib.CheckpointName.BEST, state)
         _LOGGER.info(
             "step=%d new best val metric=%.4f (prev=%.4f); saved %s.",
@@ -438,39 +440,58 @@ def _run_eval_and_checkpoint(
             best_val_metric,
             config_lib.CheckpointName.BEST,
         )
-        return val_metric
-    return best_val_metric
+        updated_best = val_metric
+
+    _log_scalars(
+        writer,
+        metrics_path,
+        split=config_lib.Split.VAL,
+        step=step_idx,
+        metrics=val_metrics,
+    )
+    return updated_best
 
 
 @dataclasses.dataclass(slots=True)
 class _StepWindow:
     """Running throughput and padding counters between training log intervals."""
 
-    real_aa: int = 0
-    pad_tokens: int = 0
+    real_aa: jax.Array = dataclasses.field(default_factory=lambda: jnp.int32(0))
+    pad_tokens: jax.Array = dataclasses.field(default_factory=lambda: jnp.int32(0))
     total_tokens: int = 0
     start_time: float = dataclasses.field(default_factory=time.perf_counter)
 
     def record(self, batch: batch_lib.ProteinBatch) -> None:
-        self.real_aa += int(jnp.sum(batch.residue_mask))
-        self.pad_tokens += int(jnp.sum(~batch.seq_mask))
+        self.real_aa = self.real_aa + jnp.sum(batch.residue_mask, dtype=jnp.int32)
+        self.pad_tokens = self.pad_tokens + jnp.sum(~batch.seq_mask, dtype=jnp.int32)
         self.total_tokens += int(batch.tokens.size)
+
+    @contextlib.contextmanager
+    def pause(self) -> Generator[None]:
+        """Excludes non-training overhead (eval, checkpointing) from throughput."""
+        paused_at = time.perf_counter()
+        try:
+            yield
+        finally:
+            self.start_time += time.perf_counter() - paused_at
 
     def flush_metrics(self, step_out: TrainStepOutput) -> dict[str, float]:
         loss_out = step_out.loss_output
         loss_total = float(loss_out.total_loss)
         elapsed_s = max(time.perf_counter() - self.start_time, _MIN_ELAPSED_SEC)
+        real_aa = int(self.real_aa)
+        pad_tokens = int(self.pad_tokens)
         metrics = {
             "loss_total": loss_total,
             "loss_mdlm": float(loss_out.mdlm_loss),
             "loss_active_region": float(loss_out.active_region_loss),
             "grad_norm": float(step_out.grad_norm),
             "lr": float(step_out.learning_rate),
-            "real_aa_per_sec": self.real_aa / elapsed_s,
-            "pad_frac": self.pad_tokens / max(self.total_tokens, 1),
+            "real_aa_per_sec": real_aa / elapsed_s,
+            "pad_frac": pad_tokens / max(self.total_tokens, 1),
         }
-        self.real_aa = 0
-        self.pad_tokens = 0
+        self.real_aa = jnp.int32(0)
+        self.pad_tokens = jnp.int32(0)
         self.total_tokens = 0
         self.start_time = time.perf_counter()
         return metrics
@@ -484,7 +505,7 @@ def train_loop(
     eval_fn: EvalFn | None = None,
     resume_dir: pathlib.Path | None = None,
 ) -> pathlib.Path:
-    """Runs the end-to-end resumable training, logging, evaluation, and checkpoint loop.
+    """Runs the resumable training, logging, evaluation, and checkpoint loop.
 
     Args:
         run_config: End-to-end training configuration.
@@ -532,7 +553,10 @@ def train_loop(
             seed=run_config.seed + start_step,
         )
     )
-    best_val_metric = _load_best_val_metric(metrics_path)
+    best_val_metric = _load_best_val_metric(
+        metrics_path,
+        checkpoints_dir / config_lib.CheckpointName.BEST,
+    )
     window = _StepWindow()
 
     writer = tensorboardX.SummaryWriter(logdir=str(active_run_dir))
@@ -559,7 +583,7 @@ def train_loop(
                         _log_scalars(
                             writer,
                             metrics_path,
-                            split=MetricSplit.TRAIN,
+                            split=config_lib.Split.TRAIN,
                             step=step_idx,
                             metrics=train_metrics,
                         )
@@ -572,22 +596,24 @@ def train_loop(
                         )
 
                     if step_idx % run_config.eval_every == 0 or is_final_step:
-                        best_val_metric = _run_eval_and_checkpoint(
-                            state,
-                            step_idx=step_idx,
-                            checkpoints_dir=checkpoints_dir,
-                            writer=writer,
-                            metrics_path=metrics_path,
-                            val_dataset=val_dataset,
-                            eval_fn=eval_fn,
-                            eval_rng=eval_rng,
-                            best_val_metric=best_val_metric,
-                        )
+                        with window.pause():
+                            best_val_metric = _run_eval_and_checkpoint(
+                                state,
+                                step_idx=step_idx,
+                                checkpoints_dir=checkpoints_dir,
+                                writer=writer,
+                                metrics_path=metrics_path,
+                                val_dataset=val_dataset,
+                                eval_fn=eval_fn,
+                                eval_rng=eval_rng,
+                                best_val_metric=best_val_metric,
+                            )
                     elif step_idx % run_config.checkpoint_every == 0:
-                        checkpoint.save_checkpoint(
-                            checkpoints_dir / config_lib.CheckpointName.LATEST,
-                            state,
-                        )
+                        with window.pause():
+                            checkpoint.save_checkpoint(
+                                checkpoints_dir / config_lib.CheckpointName.LATEST,
+                                state,
+                            )
             except KeyboardInterrupt:
                 latest_path = checkpoints_dir / config_lib.CheckpointName.LATEST
                 checkpoint.save_checkpoint(latest_path, state)
@@ -597,6 +623,7 @@ def train_loop(
                     run_config.num_steps,
                     latest_path,
                 )
+                raise
     finally:
         writer.close()
 

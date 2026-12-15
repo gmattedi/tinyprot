@@ -9,6 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pandas as pd
+import pytest
 
 from tinyprot import config as config_lib
 from tinyprot.data import batch as batch_lib
@@ -203,9 +204,9 @@ def test_train_step_jit_across_multiple_buckets_warmup_and_ema():
 
 def test_append_metrics_jsonl(tmp_path: pathlib.Path):
     path = tmp_path / "logs" / "metrics.jsonl"
-    train.append_metrics_jsonl(path, train.MetricSplit.TRAIN, 10, {"loss_total": 2.5})
-    train.append_metrics_jsonl(path, train.MetricSplit.VAL, 10, {"nll_cond": 2.1})
-    train.append_metrics_jsonl(path, train.MetricSplit.TEST, 10, {"nll_uncond": 2.3})
+    train.append_metrics_jsonl(path, config_lib.Split.TRAIN, 10, {"loss_total": 2.5})
+    train.append_metrics_jsonl(path, config_lib.Split.VAL, 10, {"nll_cond": 2.1})
+    train.append_metrics_jsonl(path, config_lib.Split.TEST, 10, {"nll_uncond": 2.3})
 
     records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     assert records == [
@@ -213,6 +214,115 @@ def test_append_metrics_jsonl(tmp_path: pathlib.Path):
         {"step": 10, "split": "val", "nll_cond": 2.1},
         {"step": 10, "split": "test", "nll_uncond": 2.3},
     ]
+
+
+def test_load_best_val_metric_handles_missing_best_booleans_and_corrupt_lines(
+    tmp_path: pathlib.Path,
+):
+    metrics_path = tmp_path / "metrics.jsonl"
+    best_ckpt = tmp_path / "best.msgpack"
+    metrics_path.write_text(
+        "\n".join(
+            [
+                json.dumps({"step": 1, "split": "val", "nll_cond": True}),
+                json.dumps({"step": 2, "split": "val", "nll_uncond": 2.75}),
+                json.dumps({"step": 3, "split": "val", "nll_cond": None, "nll_uncond": 2.25}),
+                json.dumps({"step": 4, "split": "val", "nll_cond": float("nan")}),
+                '{"step": 5, "split": "val", "nll_cond": ',  # Truncated JSONL line.
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Without best.msgpack on disk, returns +inf so resume will always create best.msgpack.
+    assert math.isinf(train._load_best_val_metric(metrics_path, best_ckpt))
+
+    best_ckpt.write_bytes(b"placeholder")
+    assert math.isclose(train._load_best_val_metric(metrics_path, best_ckpt), 2.25, rel_tol=1e-6)
+
+
+def test_step_window_pause_excludes_non_training_overhead(monkeypatch: pytest.MonkeyPatch):
+    now = iter([102.0, 112.0, 115.0])
+    monkeypatch.setattr(train.time, "perf_counter", lambda: next(now))
+
+    window = train._StepWindow(start_time=100.0)
+    batch = _make_batch(pad_len=16)
+    window.record(batch)
+    with window.pause():  # enters at t=102.0, exits at t=112.0 (+10.0s paused)
+        pass
+
+    # At t=115.0, only 5.0s of active training time elapsed (15.0s total - 10.0s paused).
+    assert math.isclose(train.time.perf_counter() - window.start_time, 5.0, abs_tol=1e-9)
+    assert isinstance(window.real_aa, jax.Array)
+    assert isinstance(window.pad_tokens, jax.Array)
+
+
+def test_train_loop_keyboard_interrupt_saves_latest_and_reraises(tmp_path: pathlib.Path):
+    train_ds = _make_synthetic_dataset(tmp_path, "train.parquet")
+    val_ds = _make_synthetic_dataset(tmp_path, "val.parquet")
+    run_cfg = _make_run_config(tmp_path, num_steps=4).model_copy(
+        update={"log_every": 1, "eval_every": 1, "checkpoint_every": 4}
+    )
+
+    def interrupting_eval(
+        state: train.TrainState,
+        dataset: data_source.ProteinDataset,
+        rng: jax.Array,
+    ) -> dict[str, float]:
+        del dataset, rng
+        if int(state.step) >= 2:
+            raise KeyboardInterrupt
+        return {"nll_cond": 2.5}
+
+    with pytest.raises(KeyboardInterrupt):
+        train.train_loop(run_cfg, train_ds, val_ds, eval_fn=interrupting_eval)
+
+    run_dir = checkpoint.resolve_run_dir(run_cfg.output_dir)
+    latest_path = (
+        run_dir / config_lib.ArtifactName.CHECKPOINTS_DIR / config_lib.CheckpointName.LATEST
+    )
+    assert latest_path.is_file()
+    denoiser = denoiser_lib.ProteinDenoiser(config=run_cfg.train.model)
+    template = train.init_train_state(
+        jax.random.key(0), denoiser, run_cfg.train, _make_batch(pad_len=16)
+    )
+    assert int(checkpoint.load_checkpoint(latest_path, template).step) == 2
+
+
+def test_train_loop_nonfinite_eval_and_nll_uncond_fallback(tmp_path: pathlib.Path):
+    train_ds = _make_synthetic_dataset(tmp_path, "train.parquet")
+    val_ds = _make_synthetic_dataset(tmp_path, "val.parquet")
+    run_cfg = _make_run_config(tmp_path, num_steps=3).model_copy(
+        update={"log_every": 1, "eval_every": 1, "checkpoint_every": 1}
+    )
+
+    # Step 1 uses nll_uncond fallback (2.4); steps 2 and 3 return NaN / -inf and must not win.
+    metrics_by_step: dict[int, dict[str, float]] = {
+        1: {"nll_uncond": 2.4},
+        2: {"nll_uncond": float("nan")},
+        3: {"nll_cond": float("-inf"), "nll_uncond": 1.0},
+    }
+
+    def eval_fn(
+        state: train.TrainState,
+        dataset: data_source.ProteinDataset,
+        rng: jax.Array,
+    ) -> dict[str, float]:
+        del dataset, rng
+        return metrics_by_step[int(state.step)]
+
+    run_dir = train.train_loop(run_cfg, train_ds, val_ds, eval_fn=eval_fn)
+    ckpt_dir = run_dir / config_lib.ArtifactName.CHECKPOINTS_DIR
+    best_path = ckpt_dir / config_lib.CheckpointName.BEST
+    latest_path = ckpt_dir / config_lib.CheckpointName.LATEST
+
+    denoiser = denoiser_lib.ProteinDenoiser(config=run_cfg.train.model)
+    template = train.init_train_state(
+        jax.random.key(0), denoiser, run_cfg.train, _make_batch(pad_len=16)
+    )
+    assert int(checkpoint.load_checkpoint(latest_path, template).step) == 3
+    assert int(checkpoint.load_checkpoint(best_path, template).step) == 1
 
 
 def _read_metrics_jsonl(path: pathlib.Path) -> list[dict[str, object]]:
