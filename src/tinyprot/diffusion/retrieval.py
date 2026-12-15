@@ -23,6 +23,12 @@ _NOVELTY_ID_50: Final[float] = 0.50
 _NOVELTY_ID_40: Final[float] = 0.40
 _HIGH_ID_80: Final[float] = 0.80
 _MIN_PAIRWISE_SEQS: Final[int] = 2
+_FAMILY_METRIC_KEYS: Final[tuple[str, ...]] = (
+    "family_top1_acc",
+    "family_top5_acc",
+    "novel_family_top1_acc",
+    "novel_family_top1_acc_40",
+)
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -45,10 +51,9 @@ class ReferenceDatabase:
     superkingdom_ids: tuple[int, ...]
 
     def __post_init__(self) -> None:
-        n = len(self.sequences)
         lengths = {
             "accessions": len(self.accessions),
-            "sequences": n,
+            "sequences": len(self.sequences),
             "fold_family_ids": len(self.fold_family_ids),
             "all_pfam_ids": len(self.all_pfam_ids),
             "superkingdom_ids": len(self.superkingdom_ids),
@@ -60,18 +65,10 @@ class ReferenceDatabase:
         return len(self.sequences)
 
 
-def _require_pyhmmer() -> None:
-    if pyhmmer is None:
+def _require_optional_dep(module: object, name: str, purpose: str) -> None:
+    if module is None:
         raise ImportError(
-            "pyhmmer is required for homology novelty and retrieval evaluation. "
-            "Install optional eval dependencies with `uv sync --extra eval`."
-        )
-
-
-def _require_pyopal() -> None:
-    if pyopal is None:
-        raise ImportError(
-            "pyopal is required for SIMD pairwise identity diversity evaluation. "
+            f"{name} is required for {purpose}. "
             "Install optional eval dependencies with `uv sync --extra eval`."
         )
 
@@ -87,9 +84,8 @@ def _alignment_identity_min_len(
     if denom <= 0:
         return 0.0
     matches = sum(
-        1
+        q_ch.isalpha() and q_ch == t_ch
         for q_ch, t_ch in zip(hmm_seq.upper(), target_seq.upper(), strict=True)
-        if q_ch.isalpha() and q_ch == t_ch
     )
     return min(1.0, matches / float(denom))
 
@@ -114,14 +110,7 @@ def _empty_retrieval_results(
         "hit_rate_e1e3": 0.0,
     }
     if include_pfam:
-        out.update(
-            {
-                "family_top1_acc": 0.0,
-                "family_top5_acc": 0.0,
-                "novel_family_top1_acc": 0.0,
-                "novel_family_top1_acc_40": 0.0,
-            }
-        )
+        out.update(dict.fromkeys(_FAMILY_METRIC_KEYS, 0.0))
     if include_superkingdom:
         out["superkingdom_top1_acc"] = 0.0
     return out
@@ -170,20 +159,23 @@ def _run_phmmer_search(
         max_id = float(nn_ids[q_idx])
         sig_candidates: list[tuple[float, float, int]] = []
         for hit in top_hits:
-            hit_id = 0.0
-            for domain in hit.domains:
-                aln = domain.alignment
-                dom_id = _alignment_identity_min_len(
-                    aln.hmm_sequence,
-                    aln.target_sequence,
-                    aln.hmm_length,
-                    aln.target_length,
-                )
-                hit_id = max(hit_id, dom_id)
+            hit_id = max(
+                (
+                    _alignment_identity_min_len(
+                        dom.alignment.hmm_sequence,
+                        dom.alignment.target_sequence,
+                        dom.alignment.hmm_length,
+                        dom.alignment.target_length,
+                    )
+                    for dom in hit.domains
+                ),
+                default=0.0,
+            )
             max_id = max(max_id, hit_id)
             if hit.evalue < evalue_threshold:
-                ref_idx = _decode_ref_index(hit.name)
-                sig_candidates.append((float(hit.evalue), -float(hit.score), ref_idx))
+                sig_candidates.append(
+                    (float(hit.evalue), -float(hit.score), _decode_ref_index(hit.name))
+                )
 
         nn_ids[q_idx] = max_id
         if sig_candidates:
@@ -201,11 +193,7 @@ def _family_retrieval_metrics(
     nn_ids: np.ndarray,
 ) -> dict[str, float]:
     """Computes top-1, top-5, and novel (<50% / <40% ID) Pfam retrieval accuracy."""
-    eval_count = 0
-    top1_hits = 0
-    top5_hits = 0
-    novel_50_hits = 0
-    novel_40_hits = 0
+    eval_count = top1_hits = top5_hits = novel_50_hits = novel_40_hits = 0
     for q_idx, target_pfam in enumerate(target_pfams):
         if target_pfam is None:
             continue
@@ -213,24 +201,17 @@ def _family_retrieval_metrics(
         hit_refs = sig_hit_ref_indices[q_idx]
         if not hit_refs:
             continue
-        top1_match = target_pfam in ref_db.all_pfam_ids[hit_refs[0]]
-        top5_match = any(target_pfam in ref_db.all_pfam_ids[ref_idx] for ref_idx in hit_refs[:5])
-        if top1_match:
+        if target_pfam in ref_db.all_pfam_ids[hit_refs[0]]:
             top1_hits += 1
             if nn_ids[q_idx] < _NOVELTY_ID_50:
                 novel_50_hits += 1
             if nn_ids[q_idx] < _NOVELTY_ID_40:
                 novel_40_hits += 1
-        if top5_match:
+        if any(target_pfam in ref_db.all_pfam_ids[ref_idx] for ref_idx in hit_refs[:5]):
             top5_hits += 1
 
     if eval_count == 0:
-        return {
-            "family_top1_acc": 0.0,
-            "family_top5_acc": 0.0,
-            "novel_family_top1_acc": 0.0,
-            "novel_family_top1_acc_40": 0.0,
-        }
+        return dict.fromkeys(_FAMILY_METRIC_KEYS, 0.0)
     denom = float(eval_count)
     return {
         "family_top1_acc": top1_hits / denom,
@@ -246,8 +227,7 @@ def _superkingdom_retrieval_metrics(
     sig_hit_ref_indices: Sequence[Sequence[int]],
 ) -> dict[str, float]:
     """Computes top-1 superkingdom retrieval accuracy over non-null targets."""
-    eval_count = 0
-    top1_hits = 0
+    eval_count = top1_hits = 0
     for q_idx, target_sk in enumerate(target_superkingdoms):
         if target_sk is None:
             continue
@@ -255,9 +235,7 @@ def _superkingdom_retrieval_metrics(
         hit_refs = sig_hit_ref_indices[q_idx]
         if hit_refs and ref_db.superkingdom_ids[hit_refs[0]] == target_sk:
             top1_hits += 1
-    return {
-        "superkingdom_top1_acc": top1_hits / float(eval_count) if eval_count > 0 else 0.0,
-    }
+    return {"superkingdom_top1_acc": top1_hits / float(eval_count) if eval_count else 0.0}
 
 
 def phmmer_novelty_and_retrieval(
@@ -271,31 +249,26 @@ def phmmer_novelty_and_retrieval(
 ) -> dict[str, float]:
     """Evaluates memorization, novelty, and conditioned retrieval via ``phmmer``.
 
-    Alignment identity for each hit is defined as
-    ``matches / min(query_length, target_length)`` taking the maximum over domains
-    of that hit. Nearest-neighbor identity (``nn_id``) is the maximum identity
-    across all reference hits returned by ``phmmer`` (or ``1.0`` for exact string
-    matches in ``ref_db.sequences``).
+    Alignment identity for each hit is ``matches / min(query_length, target_length)``
+    maximized over domains. ``nn_id`` is the maximum hit identity (or ``1.0`` for
+    exact matches in ``ref_db.sequences``).
 
     Args:
         generated_seqs: Generated protein sequences to search against ``ref_db``.
         ref_db: Reference database (typically the training split).
-        target_pfams: Optional per-query target Pfam accession (``None`` entries are
-            excluded from family accuracy metrics).
-        target_superkingdoms: Optional per-query target superkingdom ID (``None``
-            entries are excluded from superkingdom accuracy).
+        target_pfams: Optional per-query target Pfam accession (``None`` excluded).
+        target_superkingdoms: Optional per-query superkingdom ID (``None`` excluded).
         evalue_threshold: Maximum full-sequence E-value for significant hits.
         cpus: Number of worker threads passed to ``pyhmmer.hmmer.phmmer``.
 
     Returns:
-        Flat dictionary containing novelty/memorization metrics and (when targets
-        are provided) Pfam family and superkingdom retrieval accuracies.
+        Flat dictionary of novelty/memorization and optional retrieval accuracies.
 
     Raises:
         ImportError: If ``pyhmmer`` is not installed.
         ValueError: If arguments have invalid lengths or non-positive thresholds.
     """
-    _require_pyhmmer()
+    _require_optional_dep(pyhmmer, "pyhmmer", "homology novelty and retrieval evaluation")
 
     n_queries = len(generated_seqs)
     if target_pfams is not None and len(target_pfams) != n_queries:
@@ -354,11 +327,8 @@ def pairwise_identity_diversity(
     """Computes pairwise Smith-Waterman identity diversity using ``pyopal`` SIMD.
 
     Aligns up to ``max_seqs`` leading sequences with BLOSUM62 Smith-Waterman
-    (gap open ``11``, gap extend ``1``). Pairwise identity is defined as
-    ``exact_matches / min(len_a, len_b)`` to prevent inflated identities on short
-    random local alignments. Greedy clustering assigns each sequence (ordered by
-    descending length) to an existing representative if their pairwise identity is
-    ``>= cluster_threshold``.
+    (gap open ``11``, gap extend ``1``) using ``exact_matches / min(len_a, len_b)``,
+    then applies greedy CD-HIT-style clustering ordered by descending length.
 
     Args:
         seqs: Protein sequences to evaluate.
@@ -373,7 +343,7 @@ def pairwise_identity_diversity(
         ImportError: If ``pyopal`` is not installed.
         ValueError: If ``max_seqs <= 0`` or ``cluster_threshold`` is outside ``(0, 1]``.
     """
-    _require_pyopal()
+    _require_optional_dep(pyopal, "pyopal", "SIMD pairwise identity diversity evaluation")
     assert pyopal is not None
 
     if max_seqs <= 0:
@@ -401,8 +371,7 @@ def pairwise_identity_diversity(
         for res in aligner.align(query, db, mode="full", algorithm="sw", start=q_idx + 1):
             t_idx = int(res.target_index)
             min_len = min(int(res.query_length), int(res.target_length))
-            matches = res.alignment.count("M")
-            identity = min(1.0, matches / float(min_len)) if min_len > 0 else 0.0
+            identity = min(1.0, res.alignment.count("M") / float(min_len)) if min_len > 0 else 0.0
             id_matrix[q_idx, t_idx] = identity
             id_matrix[t_idx, q_idx] = identity
 
