@@ -262,3 +262,27 @@ def test_bucket_iterator_validation(tmp_path: pathlib.Path):
         data_source.BucketBatchIterator(ds, batch_size=2, buckets=(16,), shuffle=False)
     with pytest.raises(ValueError, match="batch_size must be positive"):
         data_source.BucketBatchIterator(ds, batch_size=0, buckets=(32,), shuffle=False)
+    for bad_gamma in (-0.1, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="finite and non-negative"):
+            data_source.BucketBatchIterator(
+                ds,
+                batch_size=2,
+                buckets=(32,),
+                shuffle=True,
+                cluster_balance_gamma=bad_gamma,
+            )
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    (
+        (None, ()),
+        (pd.NA, ()),
+        (float("nan"), ()),
+        (np.float32("nan"), ()),
+        ("PF00001; PF00002 ; ", ("PF00001", "PF00002")),
+        ([None, pd.NA, float("nan"), " PF00001 ", ""], ("PF00001",)),
+    ),
+)
+def test_parse_pfam_list_handles_missing_values(raw: object, expected: tuple[str, ...]):
+    assert data_source._parse_pfam_list(raw) == expected

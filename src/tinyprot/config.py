@@ -1,5 +1,6 @@
 """Frozen Pydantic configuration models for tinyprot."""
 
+from collections.abc import Sequence
 import enum
 import itertools
 import math
@@ -7,6 +8,29 @@ import pathlib
 from typing import Final, Literal, Self
 
 import pydantic
+
+
+def validate_buckets(buckets: Sequence[int]) -> tuple[int, ...]:
+    """Validates that static length buckets are non-empty, positive, and strictly ascending.
+
+    Args:
+        buckets: Candidate sequence of static bucket lengths.
+
+    Returns:
+        Validated bucket lengths as a tuple.
+
+    Raises:
+        ValueError: If ``buckets`` is empty, contains non-positive lengths, or
+            is not strictly sorted in ascending order.
+    """
+    bucket_tuple = tuple(buckets)
+    if not bucket_tuple:
+        raise ValueError("buckets must be non-empty.")
+    if any(bucket <= 0 for bucket in bucket_tuple):
+        raise ValueError(f"All bucket lengths must be positive, got {bucket_tuple}.")
+    if not all(left < right for left, right in itertools.pairwise(bucket_tuple)):
+        raise ValueError(f"buckets must be strictly sorted in ascending order, got {bucket_tuple}.")
+    return bucket_tuple
 
 
 class _FrozenConfig(pydantic.BaseModel):
@@ -175,14 +199,7 @@ class DataConfig(_FrozenConfig):
 
     @pydantic.model_validator(mode="after")
     def _validate_data(self) -> Self:
-        if not self.buckets:
-            raise ValueError("buckets must be non-empty.")
-        if any(bucket <= 0 for bucket in self.buckets):
-            raise ValueError(f"All bucket lengths must be positive, got {self.buckets}.")
-        if not all(left < right for left, right in itertools.pairwise(self.buckets)):
-            raise ValueError(
-                f"buckets must be strictly sorted in ascending order, got {self.buckets}."
-            )
+        validate_buckets(self.buckets)
         if self.min_seq_len > self.max_seq_len:
             raise ValueError(
                 f"min_seq_len ({self.min_seq_len}) must be <= max_seq_len ({self.max_seq_len})."

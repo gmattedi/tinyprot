@@ -2,12 +2,12 @@
 
 from collections.abc import Sequence
 import dataclasses
-import itertools
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
+from tinyprot import config as config_lib
 from tinyprot import jaxtypes as jt
 from tinyprot.data import vocab
 
@@ -69,19 +69,14 @@ def select_bucket(token_len: int, buckets: Sequence[int]) -> int:
         ValueError: If ``buckets`` is invalid, ``token_len <= 0``, or
             ``token_len`` exceeds the largest bucket.
     """
-    if not buckets:
-        raise ValueError("buckets must be non-empty.")
-    if any(bucket <= 0 for bucket in buckets) or not all(
-        left < right for left, right in itertools.pairwise(buckets)
-    ):
-        raise ValueError(f"buckets must be strictly ascending positive ints, got {tuple(buckets)}.")
+    validated_buckets = config_lib.validate_buckets(buckets)
     if token_len <= 0:
         raise ValueError(f"token_len must be positive, got {token_len}.")
 
-    for bucket in buckets:
+    for bucket in validated_buckets:
         if token_len <= bucket:
             return bucket
-    raise ValueError(f"token_len ({token_len}) exceeds largest bucket ({buckets[-1]}).")
+    raise ValueError(f"token_len ({token_len}) exceeds largest bucket ({validated_buckets[-1]}).")
 
 
 def collate_examples(examples: Sequence[ProteinExample], pad_len: int) -> ProteinBatch:

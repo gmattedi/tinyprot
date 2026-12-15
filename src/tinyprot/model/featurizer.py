@@ -2,7 +2,7 @@
 
 import dataclasses
 import math
-from typing import override
+from typing import Final, override
 
 import flax.linen as nn
 import jax
@@ -12,8 +12,8 @@ from tinyprot import config as config_lib
 from tinyprot import jaxtypes as jt
 from tinyprot.data import vocab
 
-_TIME_SCALE: float = 1_000.0
-_TIME_MAX_PERIOD: float = 10_000.0
+_TIME_SCALE: Final[float] = 1_000.0
+_TIME_MAX_PERIOD: Final[float] = 10_000.0
 
 
 @jax.tree_util.register_dataclass

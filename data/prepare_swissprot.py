@@ -200,22 +200,27 @@ def download_swissprot_tsv(
     return output_path
 
 
+def _is_missing(value: object) -> bool:
+    """Returns whether a tabular cell represents a missing value (None, pd.NA, or NaN)."""
+    if value is None or value is pd.NA:
+        return True
+    return isinstance(value, (float, np.floating)) and math.isnan(float(value))
+
+
 def _is_fragment(value: object) -> bool:
     """Returns whether a UniProt ``fragment`` cell marks a fragment entry."""
-    if value is None:
+    if _is_missing(value):
         return False
     if isinstance(value, bool):
         return value
-    if isinstance(value, (int, float)):
-        return not math.isnan(float(value)) and bool(value)
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return bool(value)
     return str(value).strip().lower() not in _FALSY_FRAGMENT_VALUES
 
 
 def parse_lineage_superkingdom(lineage: object) -> int:
     """Extracts the ``Superkingdom`` ID from a UniProt taxonomic lineage string."""
-    if lineage is None:
-        return int(properties.Superkingdom.NULL)
-    if isinstance(lineage, float) and math.isnan(lineage):
+    if _is_missing(lineage):
         return int(properties.Superkingdom.NULL)
     text = str(lineage).strip()
     if not text:
@@ -231,12 +236,10 @@ def parse_lineage_superkingdom(lineage: object) -> int:
 
 def parse_pfam_ids(raw_pfam: object) -> list[str]:
     """Parses semicolon-delimited Pfam accessions into a sorted unique list."""
-    if raw_pfam is None:
-        return []
-    if isinstance(raw_pfam, float) and math.isnan(raw_pfam):
+    if _is_missing(raw_pfam):
         return []
     if isinstance(raw_pfam, (list, tuple, np.ndarray)):
-        raw_tokens = [str(item) for item in raw_pfam if item is not None]
+        raw_tokens = [str(item) for item in raw_pfam if not _is_missing(item)]
     else:
         raw_tokens = str(raw_pfam).split(";")
 
@@ -286,11 +289,7 @@ def _parse_clean_row(
     max_seq_len: int,
 ) -> tuple[str, str, int, list[str]] | None:
     """Validates and parses one raw Swiss-Prot row, returning ``None`` if filtered out."""
-    if _is_fragment(raw_frag) or raw_acc is None or raw_seq is None:
-        return None
-    if (isinstance(raw_acc, float) and math.isnan(raw_acc)) or (
-        isinstance(raw_seq, float) and math.isnan(raw_seq)
-    ):
+    if _is_fragment(raw_frag) or _is_missing(raw_acc) or _is_missing(raw_seq):
         return None
 
     accession = str(raw_acc).strip()
@@ -514,7 +513,7 @@ def _compute_stratum_allocations(
     remainders: list[tuple[float, tuple[int, int]]] = []
     for key in sorted_keys:
         size = len(strata_to_clusters[key])
-        exact_quota = target_count * size / total_available if size else 0.0
+        exact_quota = target_count * size / total_available if size > 0 else 0.0
         base_alloc = min(size, math.floor(exact_quota))
         allocations[key] = base_alloc
         if size > base_alloc:

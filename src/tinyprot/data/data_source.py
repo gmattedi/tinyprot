@@ -1,7 +1,7 @@
 """Parquet dataset loader, dataset metadata, and cluster-balanced bucket iterator."""
 
 from collections.abc import Iterator, Sequence
-import itertools
+import math
 import pathlib
 from typing import Final, Self, override
 
@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 import pydantic
 
+from tinyprot import config as config_lib
 from tinyprot.data import batch, properties, vocab
 
 FOLD_FAMILY_NULL_ID: Final[int] = 0
@@ -83,15 +84,24 @@ class DatasetMetadata(pydantic.BaseModel):
 
 def _parse_pfam_list(raw: object) -> tuple[str, ...]:
     """Normalizes a Parquet ``all_pfam_ids`` cell into a tuple of stripped strings."""
-    if raw is None:
+    if raw is None or raw is pd.NA:
         return ()
-    if isinstance(raw, float) and np.isnan(raw):
+    if isinstance(raw, (float, np.floating)) and np.isnan(raw):
         return ()
     if isinstance(raw, str):
         return tuple(part.strip() for part in raw.split(";") if part.strip())
     if isinstance(raw, (list, tuple, np.ndarray)):
         items = raw.tolist() if isinstance(raw, np.ndarray) else raw
-        return tuple(str(item).strip() for item in items if item is not None and str(item).strip())
+        parsed: list[str] = []
+        for item in items:
+            if item is None or item is pd.NA:
+                continue
+            if isinstance(item, (float, np.floating)) and np.isnan(item):
+                continue
+            cleaned = str(item).strip()
+            if cleaned:
+                parsed.append(cleaned)
+        return tuple(parsed)
     raise TypeError(f"Unsupported all_pfam_ids cell type: {type(raw).__name__}.")
 
 
@@ -182,29 +192,23 @@ class BucketBatchIterator:
             raise ValueError("Cannot iterate over an empty ProteinDataset.")
         if batch_size <= 0:
             raise ValueError(f"batch_size must be positive, got {batch_size}.")
-        if cluster_balance_gamma < 0.0:
+        if not math.isfinite(cluster_balance_gamma) or cluster_balance_gamma < 0.0:
             raise ValueError(
-                f"cluster_balance_gamma must be non-negative, got {cluster_balance_gamma}."
+                "cluster_balance_gamma must be finite and non-negative, "
+                f"got {cluster_balance_gamma}."
             )
-        if (
-            not buckets
-            or any(bucket <= 0 for bucket in buckets)
-            or not all(left < right for left, right in itertools.pairwise(buckets))
-        ):
-            raise ValueError(
-                f"buckets must be strictly ascending positive ints, got {tuple(buckets)}."
-            )
+        validated_buckets = config_lib.validate_buckets(buckets)
 
         max_token_len = int(dataset.token_lengths.max())
-        if max_token_len > buckets[-1]:
+        if max_token_len > validated_buckets[-1]:
             raise ValueError(
                 f"Dataset contains sequence with token length {max_token_len} "
-                f"exceeding largest bucket {buckets[-1]}."
+                f"exceeding largest bucket {validated_buckets[-1]}."
             )
 
         self._dataset = dataset
         self._batch_size = batch_size
-        self._buckets = tuple(buckets)
+        self._buckets = validated_buckets
         self._shuffle = shuffle
         self._seed = seed
 
