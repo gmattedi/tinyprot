@@ -113,6 +113,25 @@ uv run tinyprot-sample \
 
 Run `--help` on any command (`uv run tinyprot-train --help`, `uv run tinyprot-eval --help`, `uv run tinyprot-sample --help`) for all configuration flags.
 
+## Documentation
+
+Build or serve the MkDocs Material + `mkdocstrings` documentation site locally:
+
+```bash
+uv sync --extra docs
+uv run mkdocs serve
+uv run mkdocs build --strict
+```
+
+Package-level overviews live alongside the source tree:
+
+- [`src/tinyprot/README.md`](src/tinyprot/README.md) — top-level config, jaxtyping, and CLI runner
+- [`src/tinyprot/data/README.md`](src/tinyprot/data/README.md) — vocabulary, physicochemical properties, prompt DSL, and bucketed batching
+- [`src/tinyprot/model/README.md`](src/tinyprot/model/README.md) — `ProteinFeaturizer`, `DiT1DTrunk`, `ProteinDiffusionHead`, and `ProteinDenoiser`
+- [`src/tinyprot/diffusion/README.md`](src/tinyprot/diffusion/README.md) — schedules, masking, NELBO loss, reverse samplers, metrics, and retrieval
+- [`src/tinyprot/training/README.md`](src/tinyprot/training/README.md) — atomic checkpointing, EMA training loop, and Tier 2/3 evaluation
+- [`data/README.md`](data/README.md) — Swiss-Prot preparation, MMseqs2 clustering, and Parquet schema
+
 ## Development
 
 Run linting, formatting, type checking, tests, and pre-commit hooks:
