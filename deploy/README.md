@@ -10,6 +10,7 @@ All deploy CLIs are typed Python scripts powered by `tyro` (run `--help` on any 
 - **Lean image (~3.5–4 GB):** `python:3.12-slim` + `uv` + `jax[cuda12]` wheels (no 15+ GB CUDA-devel base image) with a strict `.dockerignore` (< 1 MB Cloud Build upload).
 - **Automatic cleanup policies:** Artifact Registry keeps only the 3 most recent tagged images and purges untagged layers after 1 day; GCS aborts incomplete multipart uploads after 1 day and purges `tmp/` after 7 days; the Cloud Build bucket purges tarballs after 7 days.
 - **Spot + atomic auto-resume:** Defaults to `scheduling.strategy: SPOT` (~65–70% cheaper than On-Demand) with a hard `scheduling.timeout`. `deploy/entrypoint.py` stages the ~95 MB dataset once into `/tmp/tinyprot_data` and automatically detects the latest `checkpoints/latest.msgpack` under `TINYPROT_AUTO_RESUME_ROOT` on Spot restart.
+- **Fail-fast GPU guard:** Every Vertex AI job sets `TINYPROT_REQUIRE_GPU=1`, so `deploy/entrypoint.py` checks `jax.default_backend() == "gpu"` at startup and exits non-zero immediately if CUDA fails to initialize rather than burning GPU VM billing on CPU fallback.
 
 ---
 
@@ -49,11 +50,12 @@ Build remotely on Cloud Build's default `e2-medium` machine (covered by the 2,50
 gcloud builds submit \
   --project="${GCP_PROJECT}" \
   --region="${GCP_REGION}" \
-  --tag="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT}/tinyprot/tinyprot:latest" \
+  --gcs-source-staging-dir="gs://${GCS_BUCKET}/tmp/cloudbuild-source" \
+  --tag="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT}/tinyprot/train:latest" \
   .
 ```
 
-> **Tip:** After your very first build, re-run `uv run python deploy/setup_gcp.py` once if `gs://${GCP_PROJECT}_cloudbuild` did not exist yet so its 7-day cleanup policy is attached.
+> **Tip:** Passing `--gcs-source-staging-dir="gs://${GCS_BUCKET}/tmp/cloudbuild-source"` stages Cloud Build source tarballs inside your single-region bucket (covered by its 7-day `tmp/` lifecycle deletion rule) so builds never create a stray multi-region `gs://${GCP_PROJECT}_cloudbuild` bucket.
 
 ## 4. Smoke Test First (< $0.25)
 

@@ -36,6 +36,13 @@ def test_build_job_plan_yaml_and_cli_args_parse_with_tyro(
     assert parsed_yaml["scheduling"]["restartJobOnWorkerRestart"] is True
 
     container_spec = parsed_yaml["workerPoolSpecs"][0]["containerSpec"]
+    assert cfg.image_name == "train"
+    assert (
+        container_spec["imageUri"] == "us-central1-docker.pkg.dev/demo-proj/tinyprot/train:latest"
+    )
+    env_map = {entry["name"]: entry["value"] for entry in container_spec["env"]}
+    assert env_map["TINYPROT_REQUIRE_GPU"] == "1"
+
     args = container_spec["args"]
     assert args[0] == expected_cmd
 

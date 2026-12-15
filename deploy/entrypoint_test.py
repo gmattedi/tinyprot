@@ -1,6 +1,9 @@
 """Unit tests for deploy/entrypoint.py."""
 
 import pathlib
+import shutil
+import sys
+import types
 
 import entrypoint
 import pytest
@@ -115,3 +118,95 @@ def test_prepare_command_stages_data_and_leaves_non_train_commands_unchanged(
     assert cmd == ["echo", "hello", "--output-dir", "/foo"]
     assert (local_dir / "metadata.json").is_file()
     assert (tmp_path / "jax_cache").is_dir()
+
+
+def test_stage_gcs_data_cleans_up_tmp_file_on_copy_error(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gcs_dir = tmp_path / "gcs_data"
+    local_dir = tmp_path / "local_data"
+    _write_mock_dataset(gcs_dir)
+
+    def _failing_copy2(src: pathlib.Path, dst: pathlib.Path) -> None:
+        del src  # Unused.
+        dst.write_bytes(b"partial")
+        raise OSError("simulated copy failure")
+
+    monkeypatch.setattr(shutil, "copy2", _failing_copy2)
+    with pytest.raises(OSError, match="simulated copy failure"):
+        entrypoint.stage_gcs_data(gcs_dir, local_dir)
+    assert list(local_dir.iterdir()) == []
+
+
+def test_prepare_command_require_gpu_fails_fast_on_cpu_backend(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_jax = types.SimpleNamespace(
+        default_backend=lambda: "cpu",
+        devices=lambda: ["CpuDevice(id=0)"],
+    )
+    monkeypatch.setitem(sys.modules, "jax", fake_jax)
+
+    with pytest.raises(RuntimeError, match="cpu"):
+        entrypoint.prepare_command(
+            ["echo", "hi"],
+            env={
+                "TINYPROT_REQUIRE_GPU": "1",
+                "JAX_COMPILATION_CACHE_DIR": str(tmp_path / "jax_cache"),
+            },
+        )
+    assert "[tinyprot-entrypoint] JAX backend=cpu" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag_value", ("1", "true", "YES"))
+def test_prepare_command_require_gpu_passes_on_gpu_backend(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flag_value: str,
+) -> None:
+    fake_jax = types.SimpleNamespace(
+        default_backend=lambda: "gpu",
+        devices=lambda: ["CudaDevice(id=0)"],
+    )
+    monkeypatch.setitem(sys.modules, "jax", fake_jax)
+
+    cmd = entrypoint.prepare_command(
+        ["echo", "hi"],
+        env={
+            "TINYPROT_REQUIRE_GPU": flag_value,
+            "JAX_COMPILATION_CACHE_DIR": str(tmp_path / "jax_cache"),
+        },
+    )
+    assert cmd == ["echo", "hi"]
+    assert "[tinyprot-entrypoint] JAX backend=gpu" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "env_overrides",
+    (
+        {},
+        {"TINYPROT_REQUIRE_GPU": "0"},
+        {"TINYPROT_REQUIRE_GPU": "false"},
+    ),
+)
+def test_prepare_command_skips_gpu_check_when_unset_or_disabled(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env_overrides: dict[str, str],
+) -> None:
+    def _unexpected_call() -> str:
+        raise AssertionError("verify_gpu_backend should not be called")
+
+    monkeypatch.setattr(entrypoint, "verify_gpu_backend", _unexpected_call)
+    cmd = entrypoint.prepare_command(
+        ["echo", "hi"],
+        env={
+            **env_overrides,
+            "JAX_COMPILATION_CACHE_DIR": str(tmp_path / "jax_cache"),
+        },
+    )
+    assert cmd == ["echo", "hi"]

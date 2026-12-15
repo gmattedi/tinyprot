@@ -3,10 +3,13 @@
 
 Features:
     1. Logs available GPU hardware via ``nvidia-smi`` (best-effort).
-    2. If ``TINYPROT_GCS_DATA_DIR`` is set, stages Parquet splits and
+    2. When ``TINYPROT_REQUIRE_GPU`` is truthy (``1``/``true``/``yes``),
+       verifies ``jax.default_backend() == "gpu"`` and fails fast with a
+       ``RuntimeError`` if CUDA failed to initialize.
+    3. If ``TINYPROT_GCS_DATA_DIR`` is set, stages Parquet splits and
        ``metadata.json`` once into local disk (``TINYPROT_LOCAL_DATA_DIR``,
        default ``/tmp/tinyprot_data``) to avoid repeated GCS FUSE Class B reads.
-    3. If ``TINYPROT_AUTO_RESUME_ROOT`` is set and the command is
+    4. If ``TINYPROT_AUTO_RESUME_ROOT`` is set and the command is
        ``tinyprot-train``, detects an existing ``checkpoints/latest.msgpack``
        (directly under the root or in its latest timestamped subdirectory) and
        rewrites ``--output-dir`` with ``--resume`` so Spot preemptions
@@ -30,6 +33,7 @@ DATA_FILES: Final[tuple[str, ...]] = (
 DEFAULT_LOCAL_DATA_DIR: Final[pathlib.Path] = pathlib.Path("/tmp/tinyprot_data")
 DEFAULT_JAX_CACHE_DIR: Final[pathlib.Path] = pathlib.Path("/tmp/jax_cache")
 _CHECKPOINTS_RELPATH: Final[pathlib.Path] = pathlib.Path("checkpoints") / "latest.msgpack"
+_TRUTHY_ENV_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes"})
 
 
 def _log(message: str) -> None:
@@ -54,6 +58,30 @@ def log_gpu_info() -> str | None:
         _log(f"GPU: {info}")
         return info
     return None
+
+
+def verify_gpu_backend() -> str:
+    """Verifies JAX initializes on a GPU backend to fail fast on broken CUDA setups.
+
+    Keeps ``import jax`` lazy so non-GPU invocations remain stdlib-only and instant.
+
+    Returns:
+        The active JAX default backend name (guaranteed to be ``"gpu"``).
+
+    Raises:
+        RuntimeError: If JAX initializes on a non-GPU backend.
+    """
+    import jax  # noqa: PLC0415
+
+    backend = jax.default_backend()
+    devices = jax.devices()
+    _log(f"JAX backend={backend}, devices={devices}")
+    if backend != "gpu":
+        raise RuntimeError(
+            f"TINYPROT_REQUIRE_GPU is enabled, but JAX initialized on {backend!r} "
+            f"(devices={devices}). Refusing to fall back to CPU on a billed GPU VM."
+        )
+    return backend
 
 
 def stage_gcs_data(gcs_dir: pathlib.Path, local_dir: pathlib.Path) -> tuple[int, int]:
@@ -86,8 +114,12 @@ def stage_gcs_data(gcs_dir: pathlib.Path, local_dir: pathlib.Path) -> tuple[int,
                 f"Required dataset file not found in TINYPROT_GCS_DATA_DIR: {src}"
             )
         tmp_dst = dst.with_name(f"{fname}.tmp.{pid}")
-        shutil.copy2(src, tmp_dst)
-        tmp_dst.replace(dst)
+        try:
+            shutil.copy2(src, tmp_dst)
+            tmp_dst.replace(dst)
+        except BaseException:
+            tmp_dst.unlink(missing_ok=True)
+            raise
         copied += 1
     _log(f"Dataset ready in {local_dir} (copied={copied}, cached={cached}).")
     return copied, cached
@@ -148,9 +180,12 @@ def prepare_command(
     argv: Sequence[str],
     env: Mapping[str, str] | None = None,
 ) -> list[str]:
-    """Runs GPU logging, data staging, and Spot auto-resume preparation."""
+    """Runs GPU checks, data staging, and Spot auto-resume preparation."""
     environ = os.environ if env is None else env
     log_gpu_info()
+
+    if environ.get("TINYPROT_REQUIRE_GPU", "").strip().lower() in _TRUTHY_ENV_VALUES:
+        verify_gpu_backend()
 
     jax_cache = pathlib.Path(environ.get("JAX_COMPILATION_CACHE_DIR") or DEFAULT_JAX_CACHE_DIR)
     jax_cache.mkdir(parents=True, exist_ok=True)
