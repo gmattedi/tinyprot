@@ -892,6 +892,8 @@ def _run_mmseqs_leakage_search(
     if hits_tsv.exists():
         hits_tsv.unlink()
     tmp_dir = audit_dir / "tmp"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
     tmp_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
         mmseqs_bin,

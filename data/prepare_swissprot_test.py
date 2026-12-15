@@ -568,7 +568,7 @@ def test_train_only_metadata_fitting_ignores_val_and_test(tmp_path: pathlib.Path
     # Check primary fold_family_id mapping in written Parquet files:
     # - val PF99999 (not in Top-2) -> OTHER (1)
     # - test E1 ([]) -> NULL (0)
-    # - test E2 (["PF99999", "PF00005"]) -> first Top-K hit PF00005 -> ID 3
+    # - test E2 (["PF99999", "PF00005"]) -> rarest Top-K hit PF00005 -> ID 3
     val_ds = data_source.ProteinDataset(tmp_path / "val.parquet", metadata)
     test_ds = data_source.ProteinDataset(tmp_path / "test.parquet", metadata)
     assert np.all(val_ds.cond_cat[:, 1] == data_source.FOLD_FAMILY_OTHER_ID)
@@ -1070,3 +1070,115 @@ def test_audit_split_leakage_mmseqs_errors_and_auto_resolution(
             work_dir=tmp_path / "work",
         )
     assert isinstance(exc_info.value.__cause__, subprocess.CalledProcessError)
+
+
+def test_audit_split_leakage_mmseqs_edge_cases_and_stale_tmp_cleanup(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    rng = np.random.default_rng(606)
+    splits = prepare_swissprot.SplitTables(
+        train=pd.DataFrame(
+            [
+                {
+                    "accession": "TR_0",
+                    "sequence": _random_seq(rng, 60),
+                    "superkingdom_id": 1,
+                    "all_pfam_ids": [],
+                    "cluster_id": "TR_0",
+                    "cluster_size": 1,
+                }
+            ]
+        ),
+        val=pd.DataFrame(
+            [
+                {
+                    "accession": "VAL_0",
+                    "sequence": _random_seq(rng, 60),
+                    "superkingdom_id": 1,
+                    "all_pfam_ids": [],
+                    "cluster_id": "VAL_0",
+                    "cluster_size": 1,
+                }
+            ]
+        ),
+        test=pd.DataFrame(
+            [
+                {
+                    "accession": "TEST_0",
+                    "sequence": _random_seq(rng, 60),
+                    "superkingdom_id": 2,
+                    "all_pfam_ids": [],
+                    "cluster_id": "TEST_0",
+                    "cluster_size": 1,
+                }
+            ]
+        ),
+    )
+
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/mmseqs")
+    work_dir = tmp_path / "work"
+    stale_tmp = work_dir / "leakage_audit" / "tmp"
+    stale_tmp.mkdir(parents=True, exist_ok=True)
+    stale_marker = stale_tmp / "stale_intermediate.db"
+    stale_marker.write_text("stale", encoding="utf-8")
+
+    # 1. Empty hits.tsv (0 hits) + stale tmp_dir cleanup across repeated runs.
+    def _empty_hits_run(cmd: list[str], *, check: bool) -> subprocess.CompletedProcess[str]:
+        assert check is True
+        tmp_arg = pathlib.Path(cmd[5])
+        assert tmp_arg.is_dir()
+        assert list(tmp_arg.iterdir()) == []
+        # Simulate MMseqs2 writing intermediate state that must be cleared on the next run.
+        (tmp_arg / "run_state.db").write_text("temp", encoding="utf-8")
+        pathlib.Path(cmd[4]).write_text("", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", _empty_hits_run)
+    first = prepare_swissprot.audit_split_leakage(
+        splits,
+        backend=prepare_swissprot.LeakageAuditBackend.MMSEQS,
+        work_dir=work_dir,
+    )
+    assert not stale_marker.exists()
+    assert first.dropped_val == ()
+    assert first.dropped_test == ()
+    assert first.splits.val["accession"].tolist() == ["VAL_0"]
+    assert first.splits.test["accession"].tolist() == ["TEST_0"]
+
+    # Second run in the same work_dir must also see an empty tmp_dir.
+    second = prepare_swissprot.audit_split_leakage(
+        splits,
+        backend=prepare_swissprot.LeakageAuditBackend.MMSEQS,
+        work_dir=work_dir,
+    )
+    assert second.dropped_val == ()
+    assert second.dropped_test == ()
+
+    # 2. Missing hits.tsv raises RuntimeError (even if a prior run left hits.tsv on disk).
+    def _missing_hits_run(cmd: list[str], *, check: bool) -> subprocess.CompletedProcess[str]:
+        assert check is True
+        assert not pathlib.Path(cmd[4]).exists()
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", _missing_hits_run)
+    with pytest.raises(RuntimeError, match="Expected MMseqs2 search output"):
+        prepare_swissprot.audit_split_leakage(
+            splits,
+            backend=prepare_swissprot.LeakageAuditBackend.MMSEQS,
+            work_dir=work_dir,
+        )
+
+    # 3. Malformed hits.tsv (< 9 columns) raises ValueError.
+    def _malformed_hits_run(cmd: list[str], *, check: bool) -> subprocess.CompletedProcess[str]:
+        assert check is True
+        pathlib.Path(cmd[4]).write_text("VAL_0\tTR_0\t0.50\t40\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", _malformed_hits_run)
+    with pytest.raises(ValueError, match="Malformed MMseqs2 search line"):
+        prepare_swissprot.audit_split_leakage(
+            splits,
+            backend=prepare_swissprot.LeakageAuditBackend.MMSEQS,
+            work_dir=work_dir,
+        )
