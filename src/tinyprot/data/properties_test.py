@@ -42,10 +42,11 @@ def test_acidic_vs_basic_peptides_charge_and_pi():
     assert basic_props["frac_charged"] == 1.0
     assert math.isclose(basic_props["gravy"], -3.9, abs_tol=1e-7)
 
-    # Verify bisection pI truly zeroes net_charge within tolerance.
-    for seq in ("MKTLLVAGKDEFWYHR", acidic, basic, "CCCCYYYY"):
-        pi = properties.compute_properties_dict(seq)["isoelectric_point"]
-        assert abs(properties.net_charge(seq, ph=pi)) < 1e-2
+
+@pytest.mark.parametrize("seq", ("MKTLLVAGKDEFWYHR", "DDDDDDDDDD", "KKKKKKKKKK", "CCCCYYYY"))
+def test_isoelectric_point_zeroes_net_charge(seq: str):
+    pi = properties.compute_properties_dict(seq)["isoelectric_point"]
+    assert abs(properties.net_charge(seq, ph=pi)) < 1e-2
 
 
 def test_aromaticity_and_vector_order():
@@ -65,11 +66,10 @@ def test_aromaticity_and_vector_order():
     assert np.allclose(props_vec, expected_vec)
 
 
-def test_compute_properties_rejects_invalid_sequence():
+@pytest.mark.parametrize("bad_seq", ("MKTX", ""))
+def test_compute_properties_rejects_invalid_sequence(bad_seq: str):
     with pytest.raises(ValueError, match="canonical uppercase"):
-        properties.compute_properties("MKTX")
-    with pytest.raises(ValueError, match="canonical uppercase"):
-        properties.compute_properties("")
+        properties.compute_properties(bad_seq)
 
 
 def test_property_stats_normalize_and_denormalize():

@@ -27,6 +27,27 @@ def _make_metadata(
     )
 
 
+def _protein_row(
+    accession: str,
+    sequence: str,
+    *,
+    superkingdom_id: int = 1,
+    fold_family_id: int = 2,
+    cluster_id: str | None = None,
+    cluster_size: int = 1,
+    all_pfam_ids: object = None,
+) -> dict[str, object]:
+    return {
+        "accession": accession,
+        "sequence": sequence,
+        "superkingdom_id": superkingdom_id,
+        "fold_family_id": fold_family_id,
+        "cluster_id": cluster_id if cluster_id is not None else accession,
+        "cluster_size": cluster_size,
+        "all_pfam_ids": [] if all_pfam_ids is None else all_pfam_ids,
+    }
+
+
 def _write_parquet(
     path: pathlib.Path,
     rows: Sequence[Mapping[str, object]],
@@ -42,29 +63,34 @@ def test_dataset_metadata_json_round_trip_and_pfam_lookup(tmp_path: pathlib.Path
 
     loaded = data_source.DatasetMetadata.load_json(json_path)
     assert loaded == meta
-    assert loaded.family_id_for_pfam(None) == 0
-    assert loaded.family_id_for_pfam("") == 0
-    assert loaded.family_id_for_pfam("   ") == 0
-    assert loaded.family_id_for_pfam("PF00069") == 2
-    assert loaded.family_id_for_pfam("PF00001") == 3
-    assert loaded.family_id_for_pfam("PF00400") == 4
-    assert loaded.family_id_for_pfam("PF99999") == 1
+    expected_ids = {
+        None: 0,
+        "": 0,
+        "   ": 0,
+        "PF00069": 2,
+        "PF00001": 3,
+        "PF00400": 4,
+        "PF99999": 1,
+    }
+    for pfam_id, expected in expected_ids.items():
+        assert loaded.family_id_for_pfam(pfam_id) == expected
 
 
-def test_dataset_metadata_rejects_duplicate_or_blank_pfam():
-    stats = _make_metadata().property_stats
-    with pytest.raises(pydantic.ValidationError, match="Duplicate"):
+@pytest.mark.parametrize(
+    ("fold_families", "match"),
+    (
+        (("PF00001", "PF00001"), "Duplicate"),
+        ((" PF00001",), "non-empty stripped"),
+    ),
+)
+def test_dataset_metadata_rejects_duplicate_or_blank_pfam(
+    fold_families: tuple[str, ...],
+    match: str,
+):
+    with pytest.raises(pydantic.ValidationError, match=match):
         data_source.DatasetMetadata(
-            property_stats=stats,
-            fold_families=("PF00001", "PF00001"),
-            num_train=1,
-            num_val=0,
-            num_test=0,
-        )
-    with pytest.raises(pydantic.ValidationError, match="non-empty stripped"):
-        data_source.DatasetMetadata(
-            property_stats=stats,
-            fold_families=(" PF00001",),
+            property_stats=_make_metadata().property_stats,
+            fold_families=fold_families,
             num_train=1,
             num_val=0,
             num_test=0,
@@ -75,33 +101,23 @@ def test_protein_dataset_computes_properties_on_the_fly_and_loads_precomputed(
     tmp_path: pathlib.Path,
 ):
     meta = _make_metadata()
-    seq_a = "MKTLLVAGKDEFWYHR"
-    seq_b = "AAAAAAAAAA"
+    seq_a, seq_b = "MKTLLVAGKDEFWYHR", "AAAAAAAAAA"
     base_rows = [
-        {
-            "accession": "P00001",
-            "sequence": seq_a,
-            "superkingdom_id": 1,
-            "fold_family_id": 2,
-            "cluster_id": "C1",
-            "cluster_size": 3,
-            "all_pfam_ids": ["PF00001", "PF00002"],
-        },
-        {
-            "accession": "P00002",
-            "sequence": seq_b,
-            "superkingdom_id": 3,
-            "fold_family_id": 0,
-            "cluster_id": "C2",
-            "cluster_size": 1,
-            "all_pfam_ids": ["PF00002", "PF00999"],
-        },
+        _protein_row(
+            "P00001", seq_a, cluster_id="C1", cluster_size=3, all_pfam_ids=["PF00001", "PF00002"]
+        ),
+        _protein_row(
+            "P00002",
+            seq_b,
+            superkingdom_id=3,
+            fold_family_id=0,
+            cluster_id="C2",
+            all_pfam_ids=["PF00002", "PF00999"],
+        ),
     ]
 
     # Without precomputed continuous columns -> computed on the fly.
-    on_the_fly_path = _write_parquet(tmp_path / "raw.parquet", base_rows)
-    ds_raw = data_source.ProteinDataset(on_the_fly_path, meta)
-
+    ds_raw = data_source.ProteinDataset(_write_parquet(tmp_path / "raw.parquet", base_rows), meta)
     assert len(ds_raw) == 2
     assert ds_raw.all_pfam_ids == (("PF00001", "PF00002"), ("PF00002", "PF00999"))
 
@@ -113,16 +129,15 @@ def test_protein_dataset_computes_properties_on_the_fly_and_loads_precomputed(
     assert np.array_equal(ex0.cond_cat, np.array([1, 2], dtype=np.int32))
 
     # With precomputed continuous columns including a NaN -> mask False and value 0.0.
-    precomp_rows: list[dict[str, object]] = []
-    for row in base_rows:
-        enriched: dict[str, object] = dict(row)
-        enriched.update(properties.compute_properties_dict(str(row["sequence"])))
-        precomp_rows.append(enriched)
+    precomp_rows = [
+        {**row, **properties.compute_properties_dict(str(row["sequence"]))} for row in base_rows
+    ]
     precomp_rows[0]["all_pfam_ids"] = "PF00001;PF00002"
     precomp_rows[1]["all_pfam_ids"] = "PF00002;PF00999"
     precomp_rows[1]["gravy"] = float("nan")
-    precomp_path = _write_parquet(tmp_path / "precomp.parquet", precomp_rows)
-    ds_precomp = data_source.ProteinDataset(precomp_path, meta)
+    ds_precomp = data_source.ProteinDataset(
+        _write_parquet(tmp_path / "precomp.parquet", precomp_rows), meta
+    )
 
     assert ds_precomp.all_pfam_ids == (("PF00001", "PF00002"), ("PF00002", "PF00999"))
     assert np.allclose(ds_precomp[0].cond_cont, ds_raw[0].cond_cont)
@@ -148,28 +163,11 @@ def test_bucket_iterator_eval_visits_every_sequence_once(tmp_path: pathlib.Path)
         "M" + "E" * 24,  # 26 tokens -> bucket 32
         "M" + "F" * 13,  # 15 tokens -> bucket 16
     ]
-    rows = [
-        {
-            "accession": f"P{idx}",
-            "sequence": seq,
-            "superkingdom_id": 1,
-            "fold_family_id": 2,
-            "cluster_id": f"C{idx}",
-            "cluster_size": 1,
-            "all_pfam_ids": [],
-        }
-        for idx, seq in enumerate(seqs)
-    ]
+    rows = [_protein_row(f"P{idx}", seq, cluster_id=f"C{idx}") for idx, seq in enumerate(seqs)]
     ds = data_source.ProteinDataset(_write_parquet(tmp_path / "val.parquet", rows), meta)
-    iterator = data_source.BucketBatchIterator(
-        ds,
-        batch_size=2,
-        buckets=(16, 32),
-        shuffle=False,
-    )
+    iterator = data_source.BucketBatchIterator(ds, batch_size=2, buckets=(16, 32), shuffle=False)
 
     batches = list(iterator)
-    # Bucket 16 has 3 seqs (batches of 2 and 1); bucket 32 has 2 seqs (1 batch of 2).
     assert [(int(b.tokens.shape[0]), int(b.tokens.shape[1])) for b in batches] == [
         (2, 16),
         (1, 16),
@@ -178,8 +176,6 @@ def test_bucket_iterator_eval_visits_every_sequence_once(tmp_path: pathlib.Path)
 
     visited = [vocab.decode_tokens(np.asarray(row_tok)) for b in batches for row_tok in b.tokens]
     assert visited == [seqs[0], seqs[2], seqs[4], seqs[1], seqs[3]]
-
-    # Determinism check: a second pass produces identical order.
     second_pass = [
         vocab.decode_tokens(np.asarray(row_tok)) for b in iterator for row_tok in b.tokens
     ]
@@ -189,33 +185,22 @@ def test_bucket_iterator_eval_visits_every_sequence_once(tmp_path: pathlib.Path)
 def test_bucket_iterator_train_emits_full_batches_and_cluster_balances(tmp_path: pathlib.Path):
     meta = _make_metadata()
     # 1 singleton cluster (superkingdom 1) vs 20 members of a large cluster (superkingdom 2).
-    # With gamma=0.75: singleton weight = 1.0, each large-cluster member has weight 20^-0.75,
-    # so expected singleton fraction = 1 / (1 + 20 * 20^-0.75) = 1 / (1 + 20^0.25) ~= 0.321.
-    # Under uniform sampling (gamma=0), singleton fraction would be 1 / 21 ~= 0.048.
-    rows: list[dict[str, object]] = [
-        {
-            "accession": "SINGLETON",
-            "sequence": "MKTLLVAGK",  # 11 tokens -> bucket 16
-            "superkingdom_id": 1,
-            "fold_family_id": 2,
-            "cluster_id": "C_SINGLE",
-            "cluster_size": 1,
-            "all_pfam_ids": ["PF00001"],
-        }
+    # With gamma=0.75: expected singleton fraction = 1 / (1 + 20^0.25) ~= 0.321 (uniform ~= 0.048).
+    rows = [
+        _protein_row("SINGLETON", "MKTLLVAGK", cluster_id="C_SINGLE", all_pfam_ids=["PF00001"]),
+        *[
+            _protein_row(
+                f"BIG_{idx}",
+                "ACDEFGHIK" if idx % 2 == 0 else "ACDEFGHIKLMNPQRSTVWY",
+                superkingdom_id=2,
+                fold_family_id=3,
+                cluster_id="C_BIG",
+                cluster_size=20,
+                all_pfam_ids=["PF00002"],
+            )
+            for idx in range(20)
+        ],
     ]
-    for idx in range(20):
-        seq = "ACDEFGHIK" if idx % 2 == 0 else "ACDEFGHIKLMNPQRSTVWY"
-        rows.append(
-            {
-                "accession": f"BIG_{idx}",
-                "sequence": seq,
-                "superkingdom_id": 2,
-                "fold_family_id": 3,
-                "cluster_id": "C_BIG",
-                "cluster_size": 20,
-                "all_pfam_ids": ["PF00002"],
-            }
-        )
 
     ds = data_source.ProteinDataset(_write_parquet(tmp_path / "train.parquet", rows), meta)
     train_iter = data_source.BucketBatchIterator(
@@ -234,43 +219,47 @@ def test_bucket_iterator_train_emits_full_batches_and_cluster_balances(tmp_path:
         assert int(b.tokens.shape[1]) in (16, 32)
 
     superkingdoms = np.concatenate([np.asarray(b.cond_cat[:, 0]) for b in batches])
-    singleton_rate = float(np.mean(superkingdoms == 1))
-    # True rate is ~0.321 (far above uniform 0.048).
-    assert 0.22 < singleton_rate < 0.42
+    assert 0.22 < float(np.mean(superkingdoms == 1)) < 0.42
 
-    # Re-iterating with the same seed reproduces the exact same first batch.
     first_repeat = next(iter(train_iter))
     assert np.array_equal(np.asarray(first_repeat.tokens), np.asarray(batches[0].tokens))
 
 
-def test_bucket_iterator_validation(tmp_path: pathlib.Path):
-    meta = _make_metadata()
-    rows = [
-        {
-            "accession": "P1",
-            "sequence": "A" * 20,  # 22 tokens
-            "superkingdom_id": 1,
-            "fold_family_id": 0,
-            "cluster_id": "C1",
-            "cluster_size": 1,
-            "all_pfam_ids": [],
-        }
-    ]
-    ds = data_source.ProteinDataset(_write_parquet(tmp_path / "small.parquet", rows), meta)
-
-    with pytest.raises(ValueError, match="exceeding largest bucket"):
-        data_source.BucketBatchIterator(ds, batch_size=2, buckets=(16,), shuffle=False)
-    with pytest.raises(ValueError, match="batch_size must be positive"):
-        data_source.BucketBatchIterator(ds, batch_size=0, buckets=(32,), shuffle=False)
-    for bad_gamma in (-0.1, float("nan"), float("inf"), float("-inf")):
-        with pytest.raises(ValueError, match="finite and non-negative"):
-            data_source.BucketBatchIterator(
-                ds,
-                batch_size=2,
-                buckets=(32,),
-                shuffle=True,
-                cluster_balance_gamma=bad_gamma,
-            )
+@pytest.mark.parametrize(
+    ("batch_size", "buckets", "shuffle", "gamma", "match"),
+    (
+        (2, (16,), False, 0.75, "exceeding largest bucket"),
+        (0, (32,), False, 0.75, "batch_size must be positive"),
+        (2, (32,), True, -0.1, "finite and non-negative"),
+        (2, (32,), True, float("nan"), "finite and non-negative"),
+        (2, (32,), True, float("inf"), "finite and non-negative"),
+        (2, (32,), True, float("-inf"), "finite and non-negative"),
+    ),
+)
+def test_bucket_iterator_validation(
+    tmp_path: pathlib.Path,
+    batch_size: int,
+    buckets: tuple[int, ...],
+    *,
+    shuffle: bool,
+    gamma: float,
+    match: str,
+):
+    ds = data_source.ProteinDataset(
+        _write_parquet(
+            tmp_path / "small.parquet",
+            [_protein_row("P1", "A" * 20, fold_family_id=0, cluster_id="C1")],
+        ),
+        _make_metadata(),
+    )
+    with pytest.raises(ValueError, match=match):
+        data_source.BucketBatchIterator(
+            ds,
+            batch_size=batch_size,
+            buckets=buckets,
+            shuffle=shuffle,
+            cluster_balance_gamma=gamma,
+        )
 
 
 @pytest.mark.parametrize(

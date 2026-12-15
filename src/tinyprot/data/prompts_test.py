@@ -6,41 +6,29 @@ import pytest
 from tinyprot.data import prompts, vocab
 
 
-def test_parse_inpainting_prompt():
-    spec = prompts.parse_prompt("MKTLLV[30]GKLPA")
-    assert spec.seq_len == 41
+@pytest.mark.parametrize(
+    ("prompt_str", "expected_decoded"),
+    (
+        ("MKTLLV[30]GKLPA", f"MKTLLV{'X' * 30}GKLPA"),
+        ("[40]MKTLLVAGK[40]", f"{'X' * 40}MKTLLVAGK{'X' * 40}"),
+        ("[25]HE__H[40]E[20]", f"{'X' * 25}HEXXH{'X' * 40}E{'X' * 20}"),
+        ("AX_C", "AXXC"),
+    ),
+)
+def test_parse_prompt_variants(prompt_str: str, expected_decoded: str):
+    spec = prompts.parse_prompt(prompt_str)
+    expected_len = len(expected_decoded)
+    expected_clamp = np.array([True, *(ch != "X" for ch in expected_decoded), True], dtype=bool)
+
+    assert spec.seq_len == expected_len
     assert spec.tokens.dtype == np.int32
     assert spec.clamp_mask.dtype == bool
-    assert spec.tokens.shape == (43,)
-    assert spec.clamp_mask.shape == (43,)
+    assert spec.tokens.shape == (expected_len + 2,)
     assert int(spec.tokens[0]) == vocab.BOS_ID
     assert int(spec.tokens[-1]) == vocab.EOS_ID
-    assert bool(spec.clamp_mask[0]) is True
-    assert bool(spec.clamp_mask[-1]) is True
-
-    assert vocab.decode_tokens(spec.tokens) == f"MKTLLV{'X' * 30}GKLPA"
-    assert np.all(spec.clamp_mask[1:7])
-    assert not np.any(spec.clamp_mask[7:37])
-    assert np.all(spec.tokens[7:37] == vocab.MASK_ID)
-    assert np.all(spec.clamp_mask[37:42])
-
-
-def test_parse_outpainting_and_motif_scaffolding():
-    outpaint = prompts.parse_prompt("[40]MKTLLVAGK[40]")
-    assert outpaint.seq_len == 89
-    assert vocab.decode_tokens(outpaint.tokens) == f"{'X' * 40}MKTLLVAGK{'X' * 40}"
-    assert int(outpaint.clamp_mask.sum()) == 9 + 2
-
-    motif = prompts.parse_prompt("[25]HE__H[40]E[20]")
-    assert motif.seq_len == 91
-    assert vocab.decode_tokens(motif.tokens) == f"{'X' * 25}HEXXH{'X' * 40}E{'X' * 20}"
-    # Clamped residues: H, E, H, E + [BOS] + [EOS].
-    assert int(motif.clamp_mask.sum()) == 6
-
-    wildcard_x = prompts.parse_prompt("AX_C")
-    assert wildcard_x.seq_len == 4
-    assert vocab.decode_tokens(wildcard_x.tokens) == "AXXC"
-    assert np.array_equal(wildcard_x.clamp_mask, np.array([True, True, False, False, True, True]))
+    assert vocab.decode_tokens(spec.tokens) == expected_decoded
+    assert np.array_equal(spec.clamp_mask, expected_clamp)
+    assert np.all(spec.tokens[~spec.clamp_mask] == vocab.MASK_ID)
 
 
 def test_parse_de_novo_matches_helper():
@@ -77,10 +65,14 @@ def test_parse_prompt_rejects_invalid_inputs(bad_prompt: str, max_seq_len: int, 
         prompts.parse_prompt(bad_prompt, max_seq_len=max_seq_len)
 
 
-def test_de_novo_prompt_validation():
-    with pytest.raises(ValueError, match="Prompt length must be positive"):
-        prompts.de_novo_prompt(0)
-    with pytest.raises(ValueError, match="exceeds max_seq_len"):
-        prompts.de_novo_prompt(101, max_seq_len=100)
-    with pytest.raises(ValueError, match="max_seq_len must be positive"):
-        prompts.de_novo_prompt(10, max_seq_len=0)
+@pytest.mark.parametrize(
+    ("length", "max_seq_len", "match"),
+    (
+        (0, 510, "Prompt length must be positive"),
+        (101, 100, "exceeds max_seq_len"),
+        (10, 0, "max_seq_len must be positive"),
+    ),
+)
+def test_de_novo_prompt_validation(length: int, max_seq_len: int, match: str):
+    with pytest.raises(ValueError, match=match):
+        prompts.de_novo_prompt(length, max_seq_len=max_seq_len)
