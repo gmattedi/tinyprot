@@ -100,3 +100,8 @@ def test_tiny_model_config_is_valid_and_cpu_friendly():
     assert tiny.trunk.max_seq_len == 128
     assert tiny.trunk.use_bf16 is False
     assert tiny.trunk.attention_impl == "xla"
+
+
+def test_sample_config_rejects_both_prompt_and_prompts():
+    with pytest.raises(pydantic.ValidationError, match="prompt or prompts"):
+        config.SampleConfig(prompt="MKT[4]GKL", prompts=("MKT[4]GKL",))

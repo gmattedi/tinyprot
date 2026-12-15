@@ -278,12 +278,20 @@ class EvalConfig(_FrozenConfig):
     sampling: SamplingConfig = pydantic.Field(default_factory=SamplingConfig)
     split: Split = Split.TEST
     checkpoint_name: CheckpointName = CheckpointName.BEST
+    use_ema: bool = True
+    fast: bool = False
     batch_size: int = pydantic.Field(default=128, gt=0)
     num_t_draws: int = pydantic.Field(default=16, gt=0)
     num_uncond_samples: int = pydantic.Field(default=1_024, ge=0)
     num_cond_samples: int = pydantic.Field(default=1_024, ge=0)
+    family_samples_per_family: int = pydantic.Field(default=4, ge=0)
+    num_inpaint_samples: int = pydantic.Field(default=256, ge=0)
+    num_within_cond_targets: int = pydantic.Field(default=32, ge=0)
+    within_cond_k: int = pydantic.Field(default=16, ge=0)
     run_retrieval: bool = True
     run_diversity: bool = True
+    retrieval_cpus: int = pydantic.Field(default=1, gt=0)
+    output_path: pathlib.Path | None = None
     seed: int = 0
 
 
@@ -291,10 +299,12 @@ class SampleConfig(_FrozenConfig):
     """Inference and sequence sampling CLI configuration."""
 
     checkpoint_dir: pathlib.Path = pathlib.Path("runs/default")
-    metadata_path: pathlib.Path = pathlib.Path("data/metadata.json")
+    metadata_path: pathlib.Path | None = None
     checkpoint_name: CheckpointName = CheckpointName.BEST
+    use_ema: bool = True
     sampling: SamplingConfig = pydantic.Field(default_factory=SamplingConfig)
     prompt: str | None = None
+    prompts: tuple[str, ...] = ()
     length: int = pydantic.Field(default=128, gt=0)
     num_samples: int = pydantic.Field(default=8, gt=0)
     superkingdom: str | None = None
@@ -304,8 +314,14 @@ class SampleConfig(_FrozenConfig):
     isoelectric_point: float | None = None
     aromaticity: float | None = None
     frac_charged: float | None = None
-    output_path: pathlib.Path | None = None
+    output_fasta: pathlib.Path | None = None
     seed: int = 0
+
+    @pydantic.model_validator(mode="after")
+    def _validate_prompts(self) -> Self:
+        if self.prompt is not None and self.prompts:
+            raise ValueError("Specify at most one of prompt or prompts.")
+        return self
 
 
 DEFAULT_FEATURIZER_CONFIG: Final[FeaturizerConfig] = FeaturizerConfig()
