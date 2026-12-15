@@ -1,0 +1,151 @@
+"""Unit tests for deploy/submit_vertex.py."""
+
+import datetime as dt
+import io
+import pathlib
+
+import pytest
+from rich import console as rich_console
+import submit_vertex
+import tyro
+import yaml
+
+from tinyprot import config as config_lib
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_cmd", "expected_timeout_s"),
+    (
+        ("smoke", "tinyprot-train", 1_800),
+        ("train", "tinyprot-train", 18_000),
+        ("eval", "tinyprot-eval", 3_600),
+    ),
+)
+def test_build_job_plan_yaml_and_cli_args_parse_with_tyro(
+    mode: submit_vertex.JobMode,
+    expected_cmd: str,
+    expected_timeout_s: int,
+) -> None:
+    cfg = submit_vertex.SubmitConfig(project="demo-proj", mode=mode, dry_run=True)
+    plan = submit_vertex.build_job_plan(cfg, now=dt.datetime(2026, 12, 15, 17, 0, 0, tzinfo=dt.UTC))
+
+    parsed_yaml = yaml.safe_load(submit_vertex.dump_yaml(plan.custom_job_spec))
+    assert parsed_yaml == plan.custom_job_spec
+    assert parsed_yaml["scheduling"]["timeout"] == f"{expected_timeout_s}s"
+    assert parsed_yaml["scheduling"]["strategy"] == "SPOT"
+    assert parsed_yaml["scheduling"]["restartJobOnWorkerRestart"] is True
+
+    container_spec = parsed_yaml["workerPoolSpecs"][0]["containerSpec"]
+    args = container_spec["args"]
+    assert args[0] == expected_cmd
+
+    if expected_cmd == "tinyprot-train":
+        run_cfg = tyro.cli(config_lib.RunConfig, args=args[1:])
+        assert run_cfg.data.train_path == pathlib.Path("/tmp/tinyprot_data/train.parquet")
+        assert run_cfg.resume is True
+        if mode == "smoke":
+            assert run_cfg.num_steps == 50
+            assert run_cfg.train.warmup_steps == 10
+            assert run_cfg.train.decay_steps == 50
+        else:
+            assert run_cfg.num_steps == 50_000
+            assert run_cfg.batch_size == 256
+            assert run_cfg.eval_every == 2_500
+    else:
+        eval_cfg = tyro.cli(config_lib.EvalConfig, args=args[1:])
+        assert eval_cfg.split is config_lib.Split.TEST
+        assert eval_cfg.checkpoint_name is config_lib.CheckpointName.BEST
+        assert eval_cfg.data.test_path == pathlib.Path("/tmp/tinyprot_data/test.parquet")
+
+
+@pytest.mark.parametrize(
+    ("gpu", "expected_machine", "expected_accel"),
+    (
+        ("t4", "n1-standard-4", "NVIDIA_TESLA_T4"),
+        ("l4", "g2-standard-8", "NVIDIA_L4"),
+        ("a100", "a2-highgpu-1g", "NVIDIA_TESLA_A100"),
+        ("h100", "a3-highgpu-1g", "NVIDIA_H100_80GB"),
+    ),
+)
+def test_gpu_presets_on_demand_and_extra_args(
+    gpu: submit_vertex.GpuPreset,
+    expected_machine: str,
+    expected_accel: str,
+) -> None:
+    cfg = submit_vertex.SubmitConfig(
+        project="demo-proj",
+        gpu=gpu,
+        strategy="ON_DEMAND",
+        mode="train",
+        extra_args=("--seed", "42"),
+        dry_run=True,
+    )
+    plan = submit_vertex.build_job_plan(cfg)
+    assert plan.custom_job_spec["scheduling"]["strategy"] == "STANDARD"
+    assert plan.custom_job_spec["scheduling"]["restartJobOnWorkerRestart"] is False
+    ms = plan.custom_job_spec["workerPoolSpecs"][0]["machineSpec"]
+    assert (ms["machineType"], ms["acceleratorType"]) == (expected_machine, expected_accel)
+
+    cli_args = plan.custom_job_spec["workerPoolSpecs"][0]["containerSpec"]["args"][1:]
+    run_cfg = tyro.cli(config_lib.RunConfig, args=cli_args)
+    assert run_cfg.seed == 42
+
+
+def test_smoke_mode_clamps_warmup_when_num_steps_small() -> None:
+    cfg = submit_vertex.SubmitConfig(project="demo-proj", mode="smoke", num_steps=5, dry_run=True)
+    plan = submit_vertex.build_job_plan(cfg)
+    cli_args = plan.custom_job_spec["workerPoolSpecs"][0]["containerSpec"]["args"][1:]
+    run_cfg = tyro.cli(config_lib.RunConfig, args=cli_args)
+    assert run_cfg.num_steps == 5
+    assert run_cfg.train.warmup_steps == 5
+    assert run_cfg.train.decay_steps == 5
+
+
+def test_run_submit_dry_run_prints_cost_table_and_yaml() -> None:
+    buf = io.StringIO()
+    console = rich_console.Console(file=buf, force_terminal=False, width=200)
+    plan = submit_vertex.run_submit(
+        submit_vertex.SubmitConfig(project="demo-proj", mode="smoke", dry_run=True),
+        console=console,
+    )
+    output = buf.getvalue()
+    assert plan.max_cost_usd == pytest.approx(0.60)
+    assert "Pre-Spend Estimate" in output
+    assert "Generated Vertex AI config.yaml" in output
+    assert "gcloud ai custom-jobs create" in output
+
+
+def test_tyro_cli_parses_presets_and_extra_args() -> None:
+    parsed = submit_vertex.parse_submit_config(
+        [
+            "--project",
+            "demo-proj",
+            "--gpu",
+            "l4",
+            "--strategy",
+            "ON_DEMAND",
+            "--mode",
+            "train",
+            "--run-name",
+            "exp-l4",
+            "--timeout-s",
+            "7200",
+            "--dry-run",
+            "--",
+            "--seed",
+            "7",
+        ]
+    )
+    assert parsed.gpu == "l4"
+    assert parsed.strategy == "ON_DEMAND"
+    assert parsed.mode == "train"
+    assert parsed.timeout_s == 7200
+    assert parsed.extra_args == ("--seed", "7")
+    assert parsed.dry_run is True
+
+
+def test_rejects_multi_region() -> None:
+    with pytest.raises(ValueError, match="single GCP region"):
+        submit_vertex.build_job_plan(
+            submit_vertex.SubmitConfig(project="demo-proj", region="US", dry_run=True)
+        )

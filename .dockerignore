@@ -1,0 +1,47 @@
+# Git & virtual environments
+.git
+.venv
+venv
+uv.lock
+
+# Data, runs, checkpoints & generated artifacts
+data/
+runs/
+outputs/
+checkpoints/
+pretrained_weights/
+wandb/
+*.parquet
+*.msgpack
+*.npz
+*.tsv
+*.fasta
+
+# Docs, notebooks & build/test caches
+site/
+docs/
+notebooks/
+mkdocs.yml
+.pre-commit-config.yaml
+.pytest_cache/
+.ruff_cache/
+**/__pycache__/
+**/*.py[cod]
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Tests & deploy scripts not needed inside the container
+src/**/*_test.py
+src/**/_test_utils.py
+deploy/*_test.py
+deploy/README.md
+deploy/_gcp_common.py
+deploy/setup_gcp.py
+deploy/submit_vertex.py
+
+# Exclude Markdown files except root README.md (required by pyproject.toml / uv_build)
+*.md
+**/*.md
+!README.md
