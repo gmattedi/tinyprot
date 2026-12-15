@@ -1,0 +1,254 @@
+"""Exact deterministic physicochemical property calculators and taxonomy enums."""
+
+import collections
+import enum
+import math
+from typing import Final, Self
+
+import immutabledict
+import numpy as np
+import pydantic
+
+from tinyprot.data import vocab
+
+CONT_PROPERTY_NAMES: Final[tuple[str, ...]] = (
+    "log_length",
+    "net_charge_per_res",
+    "gravy",
+    "isoelectric_point",
+    "aromaticity",
+    "frac_charged",
+)
+NUM_CONT_PROPERTIES: Final[int] = len(CONT_PROPERTY_NAMES)
+
+# EMBOSS / Biopython pKa constants for Henderson-Hasselbalch charge calculation.
+N_TERM_PKA: Final[float] = 8.6
+C_TERM_PKA: Final[float] = 3.6
+ACIDIC_PKAS: Final[immutabledict.immutabledict[str, float]] = immutabledict.immutabledict(
+    {
+        "D": 3.9,
+        "E": 4.1,
+        "C": 8.5,
+        "Y": 10.1,
+    }
+)
+BASIC_PKAS: Final[immutabledict.immutabledict[str, float]] = immutabledict.immutabledict(
+    {
+        "H": 6.0,
+        "K": 10.8,
+        "R": 12.5,
+    }
+)
+
+# Kyte & Doolittle (1982) hydropathy index for the 20 canonical amino acids.
+KYTE_DOOLITTLE: Final[immutabledict.immutabledict[str, float]] = immutabledict.immutabledict(
+    {
+        "A": 1.8,
+        "C": 2.5,
+        "D": -3.5,
+        "E": -3.5,
+        "F": 2.8,
+        "G": -0.4,
+        "H": -3.2,
+        "I": 4.5,
+        "K": -3.9,
+        "L": 3.8,
+        "M": 1.9,
+        "N": -3.5,
+        "P": -1.6,
+        "Q": -3.5,
+        "R": -4.5,
+        "S": -0.8,
+        "T": -0.7,
+        "V": 4.2,
+        "W": -0.9,
+        "Y": -1.3,
+    }
+)
+
+AROMATIC_AAS: Final[frozenset[str]] = frozenset({"F", "W", "Y"})
+CHARGED_AAS: Final[frozenset[str]] = frozenset({"D", "E", "K", "R"})
+PHYSIOLOGICAL_PH: Final[float] = 7.4
+_PI_MIN_PH: Final[float] = 0.0
+_PI_MAX_PH: Final[float] = 14.0
+_PI_TOL: Final[float] = 1e-4
+
+
+class Superkingdom(enum.IntEnum):
+    """Categorical superkingdom IDs (``0`` is the CFG null token)."""
+
+    NULL = 0
+    BACTERIA = 1
+    ARCHAEA = 2
+    EUKARYOTA = 3
+    VIRUSES = 4
+
+
+_SUPERKINGDOM_BY_NAME: Final[immutabledict.immutabledict[str, Superkingdom]] = (
+    immutabledict.immutabledict(
+        {
+            "bacteria": Superkingdom.BACTERIA,
+            "archaea": Superkingdom.ARCHAEA,
+            "eukaryota": Superkingdom.EUKARYOTA,
+            "viruses": Superkingdom.VIRUSES,
+        }
+    )
+)
+
+
+def parse_superkingdom(label: str | None) -> int:
+    """Maps a superkingdom name to its integer ID, defaulting unknown values to ``NULL``."""
+    if label is None:
+        return int(Superkingdom.NULL)
+    normalized = label.strip().lower()
+    return int(_SUPERKINGDOM_BY_NAME.get(normalized, Superkingdom.NULL))
+
+
+def _validate_sequence(seq: str) -> None:
+    if not vocab.is_canonical_sequence(seq):
+        raise ValueError(
+            "Expected a non-empty sequence of canonical uppercase amino acids "
+            f"({vocab.AMINO_ACIDS!r})."
+        )
+
+
+def _net_charge_from_counts(counts: collections.Counter[str], ph: float) -> float:
+    """Computes Henderson-Hasselbalch net charge at ``ph`` from residue counts."""
+    positive = 1.0 / (1.0 + math.pow(10.0, ph - N_TERM_PKA))
+    for aa, pka in BASIC_PKAS.items():
+        count = counts[aa]
+        if count:
+            positive += count / (1.0 + math.pow(10.0, ph - pka))
+
+    negative = 1.0 / (1.0 + math.pow(10.0, C_TERM_PKA - ph))
+    for aa, pka in ACIDIC_PKAS.items():
+        count = counts[aa]
+        if count:
+            negative += count / (1.0 + math.pow(10.0, pka - ph))
+
+    return positive - negative
+
+
+def net_charge(seq: str, ph: float = PHYSIOLOGICAL_PH) -> float:
+    """Computes total Henderson-Hasselbalch net charge of ``seq`` at ``ph``.
+
+    Uses EMBOSS / Biopython pKa values: N-term 8.6, C-term 3.6, D 3.9, E 4.1,
+    H 6.0, C 8.5, Y 10.1, K 10.8, and R 12.5.
+
+    Args:
+        seq: Canonical uppercase protein sequence.
+        ph: Solution pH (defaults to physiological pH 7.4).
+
+    Returns:
+        Net electrical charge at the specified pH.
+    """
+    _validate_sequence(seq)
+    return _net_charge_from_counts(collections.Counter(seq), ph)
+
+
+def _isoelectric_point_from_counts(counts: collections.Counter[str]) -> float:
+    """Finds the root of ``net_charge(seq, pH) == 0`` on ``[0.0, 14.0]`` via bisection."""
+    lo = _PI_MIN_PH
+    hi = _PI_MAX_PH
+    while hi - lo > _PI_TOL:
+        mid = 0.5 * (lo + hi)
+        if _net_charge_from_counts(counts, mid) > 0.0:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def compute_properties_dict(seq: str) -> dict[str, float]:
+    """Computes all six continuous physicochemical properties as a named dict.
+
+    Args:
+        seq: Canonical uppercase protein sequence.
+
+    Returns:
+        Dictionary mapping each name in ``CONT_PROPERTY_NAMES`` to its float value.
+    """
+    _validate_sequence(seq)
+    length = len(seq)
+    counts = collections.Counter(seq)
+
+    charge_at_74 = _net_charge_from_counts(counts, PHYSIOLOGICAL_PH)
+    gravy = sum(KYTE_DOOLITTLE[aa] * count for aa, count in counts.items()) / length
+    pi = _isoelectric_point_from_counts(counts)
+    aromaticity = sum(counts[aa] for aa in AROMATIC_AAS) / length
+    frac_charged = sum(counts[aa] for aa in CHARGED_AAS) / length
+
+    return {
+        "log_length": math.log(length),
+        "net_charge_per_res": charge_at_74 / length,
+        "gravy": gravy,
+        "isoelectric_point": pi,
+        "aromaticity": aromaticity,
+        "frac_charged": frac_charged,
+    }
+
+
+def compute_properties(seq: str) -> np.ndarray:
+    """Computes the six continuous properties in canonical order as ``float32``."""
+    values = compute_properties_dict(seq)
+    return np.array([values[name] for name in CONT_PROPERTY_NAMES], dtype=np.float32)
+
+
+class PropertyStats(pydantic.BaseModel):
+    """Per-property mean and standard deviation for z-score normalization."""
+
+    model_config = pydantic.ConfigDict(frozen=True, extra="forbid")
+
+    mean: tuple[float, ...]
+    std: tuple[float, ...]
+
+    @pydantic.model_validator(mode="after")
+    def _validate_stats(self) -> Self:
+        if len(self.mean) != NUM_CONT_PROPERTIES:
+            raise ValueError(f"Expected {NUM_CONT_PROPERTIES} mean values, got {len(self.mean)}.")
+        if len(self.std) != NUM_CONT_PROPERTIES:
+            raise ValueError(f"Expected {NUM_CONT_PROPERTIES} std values, got {len(self.std)}.")
+        if any(not math.isfinite(val) for val in self.mean):
+            raise ValueError("All property means must be finite.")
+        if any(not math.isfinite(val) or val <= 0.0 for val in self.std):
+            raise ValueError("All property standard deviations must be finite and strictly > 0.")
+        return self
+
+    def normalize(
+        self,
+        values: np.ndarray,
+        mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Z-scores ``values`` along the last axis and zeroes masked entries.
+
+        Args:
+            values: Array of shape ``(..., 6)``.
+            mask: Optional boolean mask broadcastable to ``values`` where
+                ``True`` marks observed entries and ``False`` zeroes the output.
+
+        Returns:
+            Normalized ``float32`` array with the same shape as ``values``.
+        """
+        arr = np.asarray(values, dtype=np.float32)
+        if arr.ndim == 0 or arr.shape[-1] != NUM_CONT_PROPERTIES:
+            raise ValueError(
+                f"Expected trailing dimension {NUM_CONT_PROPERTIES}, got shape {arr.shape}."
+            )
+        mean = np.asarray(self.mean, dtype=np.float32)
+        std = np.asarray(self.std, dtype=np.float32)
+        normalized = (arr - mean) / std
+        if mask is not None:
+            mask_arr = np.asarray(mask, dtype=bool)
+            normalized = np.where(mask_arr, normalized, np.float32(0.0))
+        return normalized.astype(np.float32, copy=False)
+
+    def denormalize(self, values: np.ndarray) -> np.ndarray:
+        """Inverts z-score normalization along the last axis."""
+        arr = np.asarray(values, dtype=np.float32)
+        if arr.ndim == 0 or arr.shape[-1] != NUM_CONT_PROPERTIES:
+            raise ValueError(
+                f"Expected trailing dimension {NUM_CONT_PROPERTIES}, got shape {arr.shape}."
+            )
+        mean = np.asarray(self.mean, dtype=np.float32)
+        std = np.asarray(self.std, dtype=np.float32)
+        return (arr * std + mean).astype(np.float32, copy=False)
