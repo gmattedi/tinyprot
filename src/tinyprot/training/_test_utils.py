@@ -2,14 +2,17 @@
 
 from collections.abc import Sequence
 import pathlib
-from typing import Final
+from typing import Any, Final
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 import pandas as pd
 
 from tinyprot import config as config_lib
 from tinyprot.data import batch as batch_lib
 from tinyprot.data import data_source, properties, vocab
+from tinyprot.model import denoiser as denoiser_lib
 
 DEFAULT_FOLD_FAMILIES: Final[tuple[str, ...]] = ("PF00001", "PF00002")
 
@@ -39,20 +42,10 @@ _NUM_NON_NULL_SUPERKINGDOMS: Final[int] = 3
 
 
 def micro_model_config(*, max_seq_len: int = 32) -> config_lib.ModelConfig:
-    """Builds a minimal fast ``ModelConfig`` suitable for CPU unit/integration tests.
-
-    Args:
-        max_seq_len: Maximum padded sequence length supported by the trunk.
-
-    Returns:
-        Compact single-layer float32 ``ModelConfig``.
-    """
+    """Builds a minimal fast float32 ``ModelConfig`` for CPU tests."""
     return config_lib.ModelConfig(
         featurizer=config_lib.FeaturizerConfig(
-            hidden_dim=32,
-            time_embed_dim=16,
-            num_superkingdoms=5,
-            num_fold_families=8,
+            hidden_dim=32, time_embed_dim=16, num_superkingdoms=5, num_fold_families=8
         ),
         trunk=config_lib.TrunkConfig(
             hidden_dim=32,
@@ -73,17 +66,7 @@ def micro_train_config(
     decay_steps: int = 10,
     ema_decay: float = 0.8,
 ) -> config_lib.TrainConfig:
-    """Builds a minimal ``TrainConfig`` paired with ``micro_model_config``.
-
-    Args:
-        max_seq_len: Maximum padded sequence length for the model trunk.
-        warmup_steps: Linear warmup step count.
-        decay_steps: Total cosine decay step horizon.
-        ema_decay: Exponential moving average decay factor.
-
-    Returns:
-        Compact ``TrainConfig`` for fast unit tests.
-    """
+    """Builds a minimal ``TrainConfig`` paired with ``micro_model_config``."""
     return config_lib.TrainConfig(
         model=micro_model_config(max_seq_len=max_seq_len),
         learning_rate=1e-3,
@@ -97,14 +80,7 @@ def micro_train_config(
 
 
 def make_sample_batch(pad_len: int = 16) -> batch_lib.ProteinBatch:
-    """Builds a deterministic two-example ``ProteinBatch`` padded to ``pad_len``.
-
-    Args:
-        pad_len: Target static padded sequence length.
-
-    Returns:
-        Collated ``ProteinBatch`` with mixed observed/masked conditioning.
-    """
+    """Builds a deterministic two-example ``ProteinBatch`` padded to ``pad_len``."""
     seq_short = "MKTLLVAGK"
     seq_long = "MKTLLVAGKDEFWYHR" if pad_len >= _LONG_BATCH_PAD_THRESHOLD else "ACDEFGHIKL"
     examples = [
@@ -124,6 +100,29 @@ def make_sample_batch(pad_len: int = 16) -> batch_lib.ProteinBatch:
     return batch_lib.collate_examples(examples, pad_len=pad_len)
 
 
+def init_denoiser_variables(
+    denoiser: denoiser_lib.ProteinDenoiser,
+    dataset: data_source.ProteinDataset,
+    *,
+    pad_len: int = 64,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Initializes ``denoiser`` variable dict from the first example of ``dataset``."""
+    sample_batch = batch_lib.collate_examples([dataset[0]], pad_len=pad_len)
+    variables = denoiser.init(
+        jax.random.key(seed),
+        tokens=sample_batch.tokens,
+        seq_mask=sample_batch.seq_mask,
+        lengths=sample_batch.lengths,
+        t=jnp.full((1,), 0.5, dtype=jnp.float32),
+        cond_cont=sample_batch.cond_cont,
+        cond_cont_mask=sample_batch.cond_cont_mask,
+        cond_cat=sample_batch.cond_cat,
+        training=False,
+    )
+    return dict(variables)
+
+
 def build_metadata(
     train_sequences: Sequence[str],
     *,
@@ -131,21 +130,8 @@ def build_metadata(
     num_test: int,
     fold_families: tuple[str, ...] = DEFAULT_FOLD_FAMILIES,
 ) -> data_source.DatasetMetadata:
-    """Computes ``DatasetMetadata`` with real property stats from ``train_sequences``.
-
-    Args:
-        train_sequences: Training split sequences used to compute mean/std stats.
-        num_val: Validation split size recorded in metadata.
-        num_test: Test split size recorded in metadata.
-        fold_families: Ordered Pfam accession vocabulary.
-
-    Returns:
-        Populated ``DatasetMetadata`` instance.
-    """
-    prop_matrix = np.stack(
-        [properties.compute_properties(seq) for seq in train_sequences],
-        axis=0,
-    )
+    """Computes ``DatasetMetadata`` with real property stats from ``train_sequences``."""
+    prop_matrix = np.stack([properties.compute_properties(seq) for seq in train_sequences], axis=0)
     mean = tuple(float(x) for x in np.mean(prop_matrix, axis=0).tolist())
     std = tuple(max(float(x), _MIN_PROP_STD) for x in np.std(prop_matrix, axis=0).tolist())
     return data_source.DatasetMetadata(
@@ -164,32 +150,19 @@ def write_parquet_split(
     fold_families: Sequence[str] = DEFAULT_FOLD_FAMILIES,
     prefix: str = "S",
 ) -> pathlib.Path:
-    """Writes a synthetic protein split Parquet file matching ``ProteinDataset`` schema.
-
-    Args:
-        path: Destination Parquet file path.
-        sequences: Canonical amino acid sequences to write.
-        fold_families: Pfam vocabulary assigned round-robin across examples.
-        prefix: Accession and cluster ID prefix.
-
-    Returns:
-        The written Parquet file ``path``.
-    """
-    rows = []
-    for idx, seq in enumerate(sequences):
-        fam_idx = idx % len(fold_families)
-        pfam = fold_families[fam_idx]
-        rows.append(
-            {
-                "accession": f"{prefix}{idx:04d}",
-                "sequence": seq,
-                "superkingdom_id": (idx % _NUM_NON_NULL_SUPERKINGDOMS) + 1,
-                "fold_family_id": data_source.FOLD_FAMILY_OFFSET + fam_idx,
-                "cluster_id": f"{prefix}_C{idx}",
-                "cluster_size": 1,
-                "all_pfam_ids": [pfam],
-            }
-        )
+    """Writes a synthetic protein split Parquet file matching ``ProteinDataset`` schema."""
+    rows = [
+        {
+            "accession": f"{prefix}{idx:04d}",
+            "sequence": seq,
+            "superkingdom_id": (idx % _NUM_NON_NULL_SUPERKINGDOMS) + 1,
+            "fold_family_id": data_source.FOLD_FAMILY_OFFSET + (idx % len(fold_families)),
+            "cluster_id": f"{prefix}_C{idx}",
+            "cluster_size": 1,
+            "all_pfam_ids": [fold_families[idx % len(fold_families)]],
+        }
+        for idx, seq in enumerate(sequences)
+    ]
     path.parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(rows).to_parquet(path, index=False)
     return path
@@ -202,40 +175,22 @@ def create_synthetic_data_dir(
     eval_seqs: Sequence[str] = EVAL_SEQUENCES,
     buckets: tuple[int, ...] = (64,),
 ) -> tuple[config_lib.DataConfig, data_source.DatasetMetadata]:
-    """Writes synthetic train/val/test Parquet splits and ``metadata.json`` under ``tmp_path``.
-
-    Args:
-        tmp_path: Base temporary directory under which ``data/`` is created.
-        train_seqs: Sequences for ``train.parquet`` and property normalization stats.
-        eval_seqs: Sequences for ``val.parquet`` and ``test.parquet``.
-        buckets: Static length buckets configured in the returned ``DataConfig``.
-
-    Returns:
-        Tuple of ``(DataConfig, DatasetMetadata)`` pointing at the written files.
-    """
+    """Writes synthetic train/val/test Parquet splits and ``metadata.json`` under ``tmp_path``."""
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     metadata = build_metadata(train_seqs, num_val=len(eval_seqs), num_test=len(eval_seqs))
     metadata_path = data_dir / "metadata.json"
     metadata.save_json(metadata_path)
 
+    fams = metadata.fold_families
     train_path = write_parquet_split(
-        data_dir / "train.parquet",
-        train_seqs,
-        fold_families=metadata.fold_families,
-        prefix="TR",
+        data_dir / "train.parquet", train_seqs, fold_families=fams, prefix="TR"
     )
     val_path = write_parquet_split(
-        data_dir / "val.parquet",
-        eval_seqs,
-        fold_families=metadata.fold_families,
-        prefix="VA",
+        data_dir / "val.parquet", eval_seqs, fold_families=fams, prefix="VA"
     )
     test_path = write_parquet_split(
-        data_dir / "test.parquet",
-        eval_seqs,
-        fold_families=metadata.fold_families,
-        prefix="TE",
+        data_dir / "test.parquet", eval_seqs, fold_families=fams, prefix="TE"
     )
     data_cfg = config_lib.DataConfig(
         train_path=train_path,
@@ -259,20 +214,9 @@ def make_synthetic_splits(
     data_source.ProteinDataset,
     data_source.ProteinDataset,
 ]:
-    """Creates synthetic ``(metadata, train_dataset, eval_dataset)`` backed by Parquet files.
-
-    Args:
-        tmp_path: Base temporary directory for Parquet and metadata files.
-        train_seqs: Training split sequences.
-        eval_seqs: Validation/test split sequences.
-
-    Returns:
-        Tuple of ``(metadata, train_dataset, eval_dataset)``.
-    """
+    """Creates synthetic ``(metadata, train_dataset, eval_dataset)`` backed by Parquet files."""
     data_cfg, metadata = create_synthetic_data_dir(
-        tmp_path,
-        train_seqs=train_seqs,
-        eval_seqs=eval_seqs,
+        tmp_path, train_seqs=train_seqs, eval_seqs=eval_seqs
     )
     return (
         metadata,

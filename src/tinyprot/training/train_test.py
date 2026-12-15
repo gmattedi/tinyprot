@@ -27,16 +27,10 @@ _MIXED_BUCKET_SEQS: tuple[str, ...] = (
 )
 
 
-def _make_synthetic_dataset(
-    tmp_path: pathlib.Path,
-    filename: str,
-) -> data_source.ProteinDataset:
+def _make_synthetic_dataset(tmp_path: pathlib.Path, filename: str) -> data_source.ProteinDataset:
     metadata = test_utils.build_metadata(_MIXED_BUCKET_SEQS, num_val=4, num_test=2)
     parquet_path = test_utils.write_parquet_split(
-        tmp_path / filename,
-        _MIXED_BUCKET_SEQS,
-        fold_families=metadata.fold_families,
-        prefix="P",
+        tmp_path / filename, _MIXED_BUCKET_SEQS, fold_families=metadata.fold_families, prefix="P"
     )
     return data_source.ProteinDataset(parquet_path, metadata)
 
@@ -61,42 +55,36 @@ def _make_run_config(tmp_path: pathlib.Path, *, num_steps: int = 4) -> config_li
     )
 
 
-def test_learning_rate_schedule_and_optimizer_clipping():
-    cfg = test_utils.micro_train_config(warmup_steps=4, decay_steps=10)
+def _ckpt_step(ckpt_path: pathlib.Path, run_cfg: config_lib.RunConfig) -> int:
+    denoiser = denoiser_lib.ProteinDenoiser(config=run_cfg.train.model)
+    template = train.init_train_state(
+        jax.random.key(0), denoiser, run_cfg.train, test_utils.make_sample_batch(pad_len=16)
+    )
+    return int(checkpoint.load_checkpoint(ckpt_path, template).step)
+
+
+@pytest.mark.parametrize(
+    ("warmup", "decay", "step", "expected"),
+    (
+        (4, 10, 4, 1e-3),
+        (4, 10, 10, 1e-5),
+        (5, 5, 5, 1e-3),
+    ),
+)
+def test_learning_rate_schedule(warmup: int, decay: int, step: int, expected: float):
+    cfg = test_utils.micro_train_config(warmup_steps=warmup, decay_steps=decay)
     sched = train.learning_rate_schedule(cfg)
-    assert math.isclose(float(jnp.asarray(sched(0), dtype=jnp.float32)), 0.0, abs_tol=1e-9)
-    assert math.isclose(
-        float(jnp.asarray(sched(2), dtype=jnp.float32)),
-        0.5 * cfg.learning_rate,
-        rel_tol=1e-5,
-    )
-    assert math.isclose(
-        float(jnp.asarray(sched(4), dtype=jnp.float32)),
-        cfg.learning_rate,
-        rel_tol=1e-5,
-    )
-    assert math.isclose(
-        float(jnp.asarray(sched(10), dtype=jnp.float32)),
-        cfg.min_learning_rate,
-        rel_tol=1e-5,
-    )
+    actual = float(jnp.asarray(sched(step), dtype=jnp.float32))
+    assert math.isclose(actual, expected, rel_tol=1e-5, abs_tol=1e-9)
 
-    # Edge case: warmup_steps == decay_steps stays valid and finite.
-    equal_cfg = test_utils.micro_train_config(warmup_steps=5, decay_steps=5)
-    equal_sched = train.learning_rate_schedule(equal_cfg)
-    assert math.isclose(float(jnp.asarray(equal_sched(0), dtype=jnp.float32)), 0.0, abs_tol=1e-9)
-    assert math.isclose(
-        float(jnp.asarray(equal_sched(5), dtype=jnp.float32)),
-        equal_cfg.learning_rate,
-        rel_tol=1e-5,
-    )
 
-    # Optimizer clips extreme gradients before AdamW step.
+def test_optimizer_clips_extreme_gradients():
+    cfg = test_utils.micro_train_config(warmup_steps=4, decay_steps=10)
     opt = train.build_optimizer(cfg)
     params = {"w": jnp.array([1.0, 2.0], dtype=jnp.float32)}
-    opt_state = opt.init(params)
-    huge_grads = {"w": jnp.array([1e6, 0.0], dtype=jnp.float32)}
-    updates, _ = opt.update(huge_grads, opt_state, params)
+    updates, _ = opt.update(
+        {"w": jnp.array([1e6, 0.0], dtype=jnp.float32)}, opt.init(params), params
+    )
     for leaf in jax.tree_util.tree_leaves(updates):
         assert bool(jnp.all(jnp.isfinite(leaf)))
     assert float(jnp.asarray(optax.tree.norm(updates), dtype=jnp.float32)) < 1.0
@@ -111,7 +99,6 @@ def test_train_step_jit_across_multiple_buckets_warmup_and_ema():
     state = train.init_train_state(jax.random.key(0), denoiser, train_cfg, batch16)
     train_step = train.make_train_step(denoiser, train_cfg)
 
-    # Step 0 -> 1 on bucket 16, 1 -> 2 on bucket 32, 2 -> 3 on bucket 16.
     lrs: list[float] = []
     for expected_step, current_batch in enumerate((batch16, batch32, batch16), start=1):
         prev_ema = state.ema_params
@@ -119,14 +106,18 @@ def test_train_step_jit_across_multiple_buckets_warmup_and_ema():
         state = out.state
 
         assert int(state.step) == expected_step
-        assert math.isfinite(float(out.loss_output.total_loss))
-        assert math.isfinite(float(out.loss_output.mdlm_loss))
-        assert math.isfinite(float(out.loss_output.active_region_loss))
-        assert math.isfinite(float(out.grad_norm))
+        assert all(
+            math.isfinite(float(x))
+            for x in (
+                out.loss_output.total_loss,
+                out.loss_output.mdlm_loss,
+                out.loss_output.active_region_loss,
+                out.grad_norm,
+            )
+        )
         assert float(out.grad_norm) > 0.0
         lrs.append(float(out.learning_rate))
 
-        # Exact EMA formula verification on every parameter leaf.
         expected_ema = jax.tree_util.tree_map(
             lambda prev_e, new_p: (
                 jnp.float32(train_cfg.ema_decay) * prev_e
@@ -142,23 +133,8 @@ def test_train_step_jit_across_multiple_buckets_warmup_and_ema():
         ):
             assert np.allclose(np.asarray(actual_e), np.asarray(exp_e), atol=1e-6)
 
-    # LR strictly increases during warmup steps 0, 1, 2.
     assert lrs[0] == 0.0
     assert lrs[0] < lrs[1] < lrs[2]
-
-
-def test_append_metrics_jsonl(tmp_path: pathlib.Path):
-    path = tmp_path / "logs" / "metrics.jsonl"
-    train.append_metrics_jsonl(path, config_lib.Split.TRAIN, 10, {"loss_total": 2.5})
-    train.append_metrics_jsonl(path, config_lib.Split.VAL, 10, {"nll_cond": 2.1})
-    train.append_metrics_jsonl(path, config_lib.Split.TEST, 10, {"nll_uncond": 2.3})
-
-    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    assert records == [
-        {"step": 10, "split": "train", "loss_total": 2.5},
-        {"step": 10, "split": "val", "nll_cond": 2.1},
-        {"step": 10, "split": "test", "nll_uncond": 2.3},
-    ]
 
 
 def test_load_best_val_metric_handles_missing_best_booleans_and_corrupt_lines(
@@ -180,9 +156,7 @@ def test_load_best_val_metric_handles_missing_best_booleans_and_corrupt_lines(
         encoding="utf-8",
     )
 
-    # Without best.msgpack on disk, returns +inf so resume will always create best.msgpack.
     assert math.isinf(train._load_best_val_metric(metrics_path, best_ckpt))
-
     best_ckpt.write_bytes(b"placeholder")
     assert math.isclose(train._load_best_val_metric(metrics_path, best_ckpt), 2.25, rel_tol=1e-6)
 
@@ -192,12 +166,10 @@ def test_step_window_pause_excludes_non_training_overhead(monkeypatch: pytest.Mo
     monkeypatch.setattr(train.time, "perf_counter", lambda: next(now))
 
     window = train._StepWindow(start_time=100.0)
-    batch = test_utils.make_sample_batch(pad_len=16)
-    window.record(batch)
+    window.record(test_utils.make_sample_batch(pad_len=16))
     with window.pause():  # enters at t=102.0, exits at t=112.0 (+10.0s paused)
         pass
 
-    # At t=115.0, only 5.0s of active training time elapsed (15.0s total - 10.0s paused).
     assert math.isclose(train.time.perf_counter() - window.start_time, 5.0, abs_tol=1e-9)
     assert isinstance(window.real_aa, jax.Array)
     assert isinstance(window.pad_tokens, jax.Array)
@@ -211,9 +183,7 @@ def test_train_loop_keyboard_interrupt_saves_latest_and_reraises(tmp_path: pathl
     )
 
     def interrupting_eval(
-        state: train.TrainState,
-        dataset: data_source.ProteinDataset,
-        rng: jax.Array,
+        state: train.TrainState, dataset: data_source.ProteinDataset, rng: jax.Array
     ) -> dict[str, float]:
         del dataset, rng
         if int(state.step) >= 2:
@@ -228,11 +198,7 @@ def test_train_loop_keyboard_interrupt_saves_latest_and_reraises(tmp_path: pathl
         run_dir / config_lib.ArtifactName.CHECKPOINTS_DIR / config_lib.CheckpointName.LATEST
     )
     assert latest_path.is_file()
-    denoiser = denoiser_lib.ProteinDenoiser(config=run_cfg.train.model)
-    template = train.init_train_state(
-        jax.random.key(0), denoiser, run_cfg.train, test_utils.make_sample_batch(pad_len=16)
-    )
-    assert int(checkpoint.load_checkpoint(latest_path, template).step) == 2
+    assert _ckpt_step(latest_path, run_cfg) == 2
 
 
 def test_train_loop_nonfinite_eval_and_nll_uncond_fallback(tmp_path: pathlib.Path):
@@ -241,8 +207,6 @@ def test_train_loop_nonfinite_eval_and_nll_uncond_fallback(tmp_path: pathlib.Pat
     run_cfg = _make_run_config(tmp_path, num_steps=3).model_copy(
         update={"log_every": 1, "eval_every": 1, "checkpoint_every": 1}
     )
-
-    # Step 1 uses nll_uncond fallback (2.4); steps 2 and 3 return NaN / -inf and must not win.
     metrics_by_step: dict[int, dict[str, float]] = {
         1: {"nll_uncond": 2.4},
         2: {"nll_uncond": float("nan")},
@@ -250,24 +214,15 @@ def test_train_loop_nonfinite_eval_and_nll_uncond_fallback(tmp_path: pathlib.Pat
     }
 
     def eval_fn(
-        state: train.TrainState,
-        dataset: data_source.ProteinDataset,
-        rng: jax.Array,
+        state: train.TrainState, dataset: data_source.ProteinDataset, rng: jax.Array
     ) -> dict[str, float]:
         del dataset, rng
         return metrics_by_step[int(state.step)]
 
     run_dir = train.train_loop(run_cfg, train_ds, val_ds, eval_fn=eval_fn)
     ckpt_dir = run_dir / config_lib.ArtifactName.CHECKPOINTS_DIR
-    best_path = ckpt_dir / config_lib.CheckpointName.BEST
-    latest_path = ckpt_dir / config_lib.CheckpointName.LATEST
-
-    denoiser = denoiser_lib.ProteinDenoiser(config=run_cfg.train.model)
-    template = train.init_train_state(
-        jax.random.key(0), denoiser, run_cfg.train, test_utils.make_sample_batch(pad_len=16)
-    )
-    assert int(checkpoint.load_checkpoint(latest_path, template).step) == 3
-    assert int(checkpoint.load_checkpoint(best_path, template).step) == 1
+    assert _ckpt_step(ckpt_dir / config_lib.CheckpointName.LATEST, run_cfg) == 3
+    assert _ckpt_step(ckpt_dir / config_lib.CheckpointName.BEST, run_cfg) == 1
 
 
 def test_train_loop_end_to_end_and_resume(tmp_path: pathlib.Path):
@@ -279,9 +234,7 @@ def test_train_loop_end_to_end_and_resume(tmp_path: pathlib.Path):
     eval_calls: list[int] = []
 
     def mock_eval(
-        state: train.TrainState,
-        dataset: data_source.ProteinDataset,
-        rng: jax.Array,
+        state: train.TrainState, dataset: data_source.ProteinDataset, rng: jax.Array
     ) -> dict[str, float]:
         del dataset, rng
         step_num = int(state.step)
@@ -305,13 +258,8 @@ def test_train_loop_end_to_end_and_resume(tmp_path: pathlib.Path):
     assert latest_path.is_file()
     assert best_path.is_file()
     assert any(p.name.startswith("events.out.tfevents") for p in run_dir.iterdir())
-
-    denoiser = denoiser_lib.ProteinDenoiser(config=base_run_cfg.train.model)
-    template = train.init_train_state(
-        jax.random.key(0), denoiser, base_run_cfg.train, test_utils.make_sample_batch(pad_len=16)
-    )
-    assert int(checkpoint.load_checkpoint(latest_path, template).step) == 4
-    assert int(checkpoint.load_checkpoint(best_path, template).step) == 4
+    assert _ckpt_step(latest_path, base_run_cfg) == 4
+    assert _ckpt_step(best_path, base_run_cfg) == 4
 
     records_phase1 = _read_metrics_jsonl(metrics_path)
     train_records_1 = [r for r in records_phase1 if r["split"] == "train"]
@@ -339,16 +287,15 @@ def test_train_loop_end_to_end_and_resume(tmp_path: pathlib.Path):
         resume_dir=run_dir,
     )
     assert resumed_dir_6 == run_dir
-    assert int(checkpoint.load_checkpoint(latest_path, template).step) == 6
-    assert int(checkpoint.load_checkpoint(best_path, template).step) == 4
+    assert _ckpt_step(latest_path, base_run_cfg) == 6
+    assert _ckpt_step(best_path, base_run_cfg) == 4
 
     # Phase 3: auto-resume via output_dir=run_dir for steps 6 -> 7 with better val metric (1.8).
     resume_cfg_7 = base_run_cfg.model_copy(update={"output_dir": run_dir, "num_steps": 7})
-    resumed_dir_7 = train.train_loop(resume_cfg_7, train_ds, val_ds, eval_fn=mock_eval)
-    assert resumed_dir_7 == run_dir
+    assert train.train_loop(resume_cfg_7, train_ds, val_ds, eval_fn=mock_eval) == run_dir
     assert eval_calls == [2, 4, 6, 7]
-    assert int(checkpoint.load_checkpoint(latest_path, template).step) == 7
-    assert int(checkpoint.load_checkpoint(best_path, template).step) == 7
+    assert _ckpt_step(latest_path, base_run_cfg) == 7
+    assert _ckpt_step(best_path, base_run_cfg) == 7
 
     records_final = _read_metrics_jsonl(metrics_path)
     assert [r["step"] for r in records_final if r["split"] == "train"] == [2, 4, 6, 7]

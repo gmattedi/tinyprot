@@ -29,6 +29,20 @@ def _encode_leaf(leaf: object) -> object:
     return leaf
 
 
+def _flatten_encoded(
+    tree: object,
+) -> tuple[list[str], list[object], jax.tree_util.PyTreeDef, dict[str, list[object]]]:
+    """Flattens ``tree`` into key paths, raw leaves, treedef, and MessagePack payload."""
+    entries, treedef = jax.tree_util.tree_flatten_with_path(tree)
+    paths = [jax.tree_util.keystr(key_path) for key_path, _ in entries]
+    leaves = [leaf for _, leaf in entries]
+    payload: dict[str, list[object]] = {
+        "paths": list(paths),
+        "leaves": [_encode_leaf(leaf) for leaf in leaves],
+    }
+    return paths, leaves, treedef, payload
+
+
 def _validate_array_leaf(
     path_str: str,
     kind: str,
@@ -66,21 +80,13 @@ def _decode_leaf(path_str: str, template_leaf: object, restored_leaf: object) ->
 
     if isinstance(template_leaf, jax.Array):
         raw_arr = _validate_array_leaf(
-            path_str,
-            "Array",
-            restored_leaf,
-            np.dtype(template_leaf.dtype),
-            template_leaf.shape,
+            path_str, "Array", restored_leaf, np.dtype(template_leaf.dtype), template_leaf.shape
         )
         return jnp.asarray(raw_arr, dtype=template_leaf.dtype)
 
     if isinstance(template_leaf, np.ndarray):
         return _validate_array_leaf(
-            path_str,
-            "NumPy array",
-            restored_leaf,
-            template_leaf.dtype,
-            template_leaf.shape,
+            path_str, "NumPy array", restored_leaf, template_leaf.dtype, template_leaf.shape
         )
 
     return restored_leaf
@@ -93,21 +99,8 @@ def save_checkpoint[T](path: pathlib.Path, state: T) -> pathlib.Path:
     flushes and fsyncs it, and atomically replaces ``path`` via ``os.replace``.
     If serialization or disk I/O fails, the temporary file is removed so any
     previously saved checkpoint at ``path`` remains intact.
-
-    Args:
-        path: Destination MessagePack checkpoint path.
-        state: Arbitrary JAX PyTree (e.g. ``TrainState`` or parameter dict).
-            Both typed ``jax.random.key`` and legacy ``jax.random.PRNGKey``
-            leaves are supported.
-
-    Returns:
-        The destination ``path``.
     """
-    entries, _ = jax.tree_util.tree_flatten_with_path(state)
-    payload = {
-        "paths": [jax.tree_util.keystr(key_path) for key_path, _ in entries],
-        "leaves": [_encode_leaf(leaf) for _, leaf in entries],
-    }
+    _, _, _, payload = _flatten_encoded(state)
     encoded = serialization.to_bytes(payload)
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -136,32 +129,15 @@ def save_checkpoint[T](path: pathlib.Path, state: T) -> pathlib.Path:
 def load_checkpoint[T](path: pathlib.Path, template: T) -> T:
     """Restores a JAX PyTree checkpoint from a MessagePack file into ``template``.
 
-    Args:
-        path: Source MessagePack checkpoint path.
-        template: PyTree providing the expected structure, dtypes, shapes, and
-            PRNG key implementation.
-
-    Returns:
-        Restored PyTree matching ``template``.
-
     Raises:
         FileNotFoundError: If ``path`` does not exist.
-        ValueError: If the checkpoint structure or any leaf shape does not
+        ValueError: If the checkpoint structure or any leaf shape/dtype does not
             match ``template``.
     """
     raw_bytes = path.read_bytes()
-    entries, treedef = jax.tree_util.tree_flatten_with_path(template)
-    template_paths = [jax.tree_util.keystr(key_path) for key_path, _ in entries]
-    template_leaves = [leaf for _, leaf in entries]
-    template_payload = {
-        "paths": template_paths,
-        "leaves": [_encode_leaf(leaf) for leaf in template_leaves],
-    }
+    template_paths, template_leaves, treedef, template_payload = _flatten_encoded(template)
 
-    restored = cast(
-        "dict[str, object]",
-        serialization.from_bytes(template_payload, raw_bytes),
-    )
+    restored = cast("dict[str, object]", serialization.from_bytes(template_payload, raw_bytes))
     restored_paths = cast("list[str]", restored["paths"])
     if restored_paths != template_paths:
         raise ValueError(
@@ -179,10 +155,7 @@ def load_checkpoint[T](path: pathlib.Path, template: T) -> T:
     decoded_leaves = [
         _decode_leaf(path_str, tmpl_leaf, rest_leaf)
         for path_str, tmpl_leaf, rest_leaf in zip(
-            template_paths,
-            template_leaves,
-            restored_leaves,
-            strict=True,
+            template_paths, template_leaves, restored_leaves, strict=True
         )
     ]
     return cast("T", jax.tree_util.tree_unflatten(treedef, decoded_leaves))
@@ -190,14 +163,6 @@ def load_checkpoint[T](path: pathlib.Path, template: T) -> T:
 
 def resolve_run_dir(run_dir: pathlib.Path) -> pathlib.Path:
     """Resolves a direct run directory or experiment parent to the latest run.
-
-    Args:
-        run_dir: Either a run directory containing a ``checkpoints/``
-            subdirectory, or a parent directory containing timestamped run
-            subdirectories.
-
-    Returns:
-        Resolved run directory containing ``checkpoints/``.
 
     Raises:
         FileNotFoundError: If neither ``run_dir`` nor any immediate child

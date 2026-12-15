@@ -43,15 +43,12 @@ def test_prng_keys_and_mixed_dtypes_round_trip(tmp_path: pathlib.Path):
         np.asarray(jax.random.key_data(restored["typed_key"])),
         np.asarray(jax.random.key_data(state["typed_key"])),
     )
-    assert np.array_equal(
-        np.asarray(jax.random.uniform(restored["typed_key"], (4,))),
-        np.asarray(jax.random.uniform(state["typed_key"], (4,))),
-    )
+    for key_name in ("typed_key", "legacy_key"):
+        assert np.array_equal(
+            np.asarray(jax.random.uniform(restored[key_name], (4,))),
+            np.asarray(jax.random.uniform(state[key_name], (4,))),
+        )
     assert np.array_equal(np.asarray(restored["legacy_key"]), np.asarray(state["legacy_key"]))
-    assert np.array_equal(
-        np.asarray(jax.random.uniform(restored["legacy_key"], (4,))),
-        np.asarray(jax.random.uniform(state["legacy_key"], (4,))),
-    )
     assert isinstance(restored["f32"], jax.Array)
     assert restored["bf16"].dtype == jnp.bfloat16
     assert np.array_equal(np.asarray(restored["f32"]), np.asarray(state["f32"]))
@@ -66,19 +63,14 @@ def test_prng_keys_and_mixed_dtypes_round_trip(tmp_path: pathlib.Path):
 
 
 @pytest.mark.parametrize("use_typed_key", (True, False))
-def test_train_state_round_trip_and_exact_resume(
-    tmp_path: pathlib.Path,
-    *,
-    use_typed_key: bool,
-):
+def test_train_state_round_trip_and_exact_resume(tmp_path: pathlib.Path, *, use_typed_key: bool):
     train_cfg = test_utils.micro_train_config(warmup_steps=2, decay_steps=10, ema_decay=0.9)
     denoiser = denoiser_lib.ProteinDenoiser(config=train_cfg.model)
     batch = test_utils.make_sample_batch(pad_len=16)
 
-    init_rng = jax.random.key(7) if use_typed_key else jax.random.PRNGKey(7)
-    template_rng = jax.random.key(0) if use_typed_key else jax.random.PRNGKey(0)
-    state = train.init_train_state(init_rng, denoiser, train_cfg, batch)
-    template = train.init_train_state(template_rng, denoiser, train_cfg, batch)
+    key_fn = jax.random.key if use_typed_key else jax.random.PRNGKey
+    state = train.init_train_state(key_fn(7), denoiser, train_cfg, batch)
+    template = train.init_train_state(key_fn(0), denoiser, train_cfg, batch)
     train_step = train.make_train_step(denoiser, train_cfg)
 
     for _ in range(2):
@@ -90,9 +82,7 @@ def test_train_state_round_trip_and_exact_resume(
 
     assert int(restored.step) == int(state.step) == 2
     for orig_leaf, rest_leaf in zip(
-        jax.tree_util.tree_leaves(state),
-        jax.tree_util.tree_leaves(restored),
-        strict=True,
+        jax.tree_util.tree_leaves(state), jax.tree_util.tree_leaves(restored), strict=True
     ):
         if isinstance(orig_leaf, jax.Array) and jax.dtypes.issubdtype(
             orig_leaf.dtype, jax.dtypes.prng_key
@@ -137,90 +127,70 @@ def test_atomic_save_preserves_existing_file_and_cleans_tmp_on_error(
     with pytest.raises(OSError, match="Simulated preemption"):
         checkpoint.save_checkpoint(ckpt_path, replacement)
 
-    # No leftover temporary files, and original checkpoint remains intact.
     assert list(tmp_path.iterdir()) == [ckpt_path]
     restored = checkpoint.load_checkpoint(ckpt_path, template)
     assert int(restored["step"]) == 3
     assert np.array_equal(np.asarray(restored["w"]), np.asarray(original["w"]))
 
 
-def test_load_checkpoint_rejects_mismatched_template(tmp_path: pathlib.Path):
+@pytest.mark.parametrize(
+    ("bad_template", "match"),
+    (
+        (
+            {"b": jnp.zeros((2,), dtype=jnp.float32), "n": np.zeros((2,), dtype=np.int64)},
+            "paths do not match",
+        ),
+        (
+            {"a": jnp.zeros((3,), dtype=jnp.float32), "n": np.zeros((2,), dtype=np.int64)},
+            "shape mismatch",
+        ),
+        (
+            {"a": jnp.zeros((2,), dtype=jnp.int32), "n": np.zeros((2,), dtype=np.int64)},
+            "Array dtype mismatch",
+        ),
+        (
+            {"a": jax.random.key(0), "n": np.zeros((2,), dtype=np.int64)},
+            "PRNG key dtype mismatch",
+        ),
+        (
+            {"a": jnp.zeros((2,), dtype=jnp.float32), "n": np.zeros((2,), dtype=np.float32)},
+            "NumPy array dtype mismatch",
+        ),
+    ),
+)
+def test_load_checkpoint_rejects_mismatched_template(
+    tmp_path: pathlib.Path,
+    bad_template: dict[str, object],
+    match: str,
+):
     ckpt_path = tmp_path / "state.msgpack"
     checkpoint.save_checkpoint(
         ckpt_path,
-        {
-            "a": jnp.array([1.5, 2.5], dtype=jnp.float32),
-            "n": np.array([1, 2], dtype=np.int64),
-        },
+        {"a": jnp.array([1.5, 2.5], dtype=jnp.float32), "n": np.array([1, 2], dtype=np.int64)},
     )
-
-    with pytest.raises(ValueError, match="paths do not match"):
-        checkpoint.load_checkpoint(
-            ckpt_path,
-            {
-                "b": jnp.zeros((2,), dtype=jnp.float32),
-                "n": np.zeros((2,), dtype=np.int64),
-            },
-        )
-
-    with pytest.raises(ValueError, match="shape mismatch"):
-        checkpoint.load_checkpoint(
-            ckpt_path,
-            {
-                "a": jnp.zeros((3,), dtype=jnp.float32),
-                "n": np.zeros((2,), dtype=np.int64),
-            },
-        )
-
-    # Dtype mismatch on JAX Array, typed PRNG key, and NumPy array must raise ValueError.
-    with pytest.raises(ValueError, match="Array dtype mismatch"):
-        checkpoint.load_checkpoint(
-            ckpt_path,
-            {
-                "a": jnp.zeros((2,), dtype=jnp.int32),
-                "n": np.zeros((2,), dtype=np.int64),
-            },
-        )
-
-    with pytest.raises(ValueError, match="PRNG key dtype mismatch"):
-        checkpoint.load_checkpoint(
-            ckpt_path,
-            {
-                "a": jax.random.key(0),
-                "n": np.zeros((2,), dtype=np.int64),
-            },
-        )
-
-    with pytest.raises(ValueError, match="NumPy array dtype mismatch"):
-        checkpoint.load_checkpoint(
-            ckpt_path,
-            {
-                "a": jnp.zeros((2,), dtype=jnp.float32),
-                "n": np.zeros((2,), dtype=np.float32),
-            },
-        )
+    with pytest.raises(ValueError, match=match):
+        checkpoint.load_checkpoint(ckpt_path, bad_template)
 
 
 def test_resolve_run_dir(tmp_path: pathlib.Path):
-    # Direct run dir containing checkpoints/.
+    ckpts = config_lib.ArtifactName.CHECKPOINTS_DIR
     direct = tmp_path / "direct_run"
-    (direct / config_lib.ArtifactName.CHECKPOINTS_DIR).mkdir(parents=True)
+    (direct / ckpts).mkdir(parents=True)
     assert checkpoint.resolve_run_dir(direct) == direct
 
-    # Parent dir with multiple timestamped runs + an unrelated dir without checkpoints/.
     parent = tmp_path / "experiment"
-    older = parent / "20260101_000000"
-    newer = parent / "20260202_123456"
-    unrelated = parent / "99999999_999999"
-    (older / config_lib.ArtifactName.CHECKPOINTS_DIR).mkdir(parents=True)
-    (newer / config_lib.ArtifactName.CHECKPOINTS_DIR).mkdir(parents=True)
+    older, newer, unrelated = (
+        parent / "20260101_000000",
+        parent / "20260202_123456",
+        parent / "99999999_999999",
+    )
+    (older / ckpts).mkdir(parents=True)
+    (newer / ckpts).mkdir(parents=True)
     unrelated.mkdir(parents=True)
     assert checkpoint.resolve_run_dir(parent) == newer
 
-    # Missing or empty directory raises FileNotFoundError.
     empty = tmp_path / "empty"
     empty.mkdir()
-    with pytest.raises(FileNotFoundError, match="checkpoints"):
-        checkpoint.resolve_run_dir(empty)
-    with pytest.raises(FileNotFoundError, match="checkpoints"):
-        checkpoint.resolve_run_dir(tmp_path / "does_not_exist")
+    for invalid in (empty, tmp_path / "does_not_exist"):
+        with pytest.raises(FileNotFoundError, match="checkpoints"):
+            checkpoint.resolve_run_dir(invalid)
