@@ -114,21 +114,26 @@ def test_uniform_model_monte_carlo_nelbo_equals_log20(sched_type: config_lib.Sch
     b = batch_lib.collate_examples(examples, pad_len=44)
     logits = jnp.zeros((512, 44, vocab.NUM_AA), dtype=jnp.float32)
 
-    corrupted = masking.corrupt_batch(
-        jax.random.PRNGKey(123), b, cfg, mask_cfg, use_active_region=False
-    )
-    out = losses.mdlm_nelbo_loss(
-        logits,
-        b.tokens,
-        corrupted.masked_positions,
-        corrupted.active_mask,
-        corrupted.t,
-        cfg,
-        clip_weight=False,
-    )
+    # Average 8 stratified draws (4,096 examples) to keep unclipped 1/t Monte Carlo SE tight.
+    losses_draws: list[float] = []
+    for draw_idx in range(8):
+        corrupted = masking.corrupt_batch(
+            jax.random.PRNGKey(123 + draw_idx), b, cfg, mask_cfg, use_active_region=False
+        )
+        out = losses.mdlm_nelbo_loss(
+            logits,
+            b.tokens,
+            corrupted.masked_positions,
+            corrupted.active_mask,
+            corrupted.t,
+            cfg,
+            clip_weight=False,
+        )
+        losses_draws.append(float(out.total_loss))
+    mean_loss = float(np.mean(losses_draws))
     expected = (float(schedule.alpha(cfg.t_min, cfg)) - cfg.eps) * math.log(vocab.NUM_AA)
-    assert abs(float(out.total_loss) - expected) < 0.08
-    assert abs(math.exp(float(out.total_loss)) - float(vocab.NUM_AA)) < 1.5
+    assert abs(mean_loss - expected) < 0.06
+    assert abs(math.exp(mean_loss) - float(vocab.NUM_AA)) < 1.2
 
 
 def test_special_tokens_zero_masked_and_split_edge_cases_are_nan_free():

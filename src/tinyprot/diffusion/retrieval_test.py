@@ -23,12 +23,12 @@ _FAM_C = (
 )
 
 
-def _mutate_preserving_fraction(seq: str, keep_every: int, seed: int) -> str:
-    """Mutates residues outside every ``keep_every``-th position with conservative substitutions."""
+def _mutate_every_nth(seq: str, mutate_every: int, seed: int) -> str:
+    """Mutates every ``mutate_every``-th residue to a distinct canonical amino acid."""
     rng = np.random.default_rng(seed)
     chars = list(seq)
     for idx, ch in enumerate(chars):
-        if idx % keep_every == 0:
+        if idx % mutate_every != 0:
             continue
         candidates = [aa for aa in vocab.AMINO_ACIDS if aa != ch]
         chars[idx] = candidates[int(rng.integers(0, len(candidates)))]
@@ -158,6 +158,38 @@ def test_phmmer_empty_and_validation():
         retrieval.phmmer_novelty_and_retrieval([_FAM_A], ref_db, cpus=0)
 
 
+def test_phmmer_handles_empty_query_strings_without_crashing():
+    ref_db = _make_ref_db()
+
+    only_empty = retrieval.phmmer_novelty_and_retrieval(
+        [""],
+        ref_db,
+        target_pfams=["PF00001"],
+        target_superkingdoms=[1],
+        evalue_threshold=1e-3,
+        cpus=1,
+    )
+    assert only_empty["exact_match_rate"] == 0.0
+    assert only_empty["max_nn_id"] == 0.0
+    assert only_empty["hit_rate_e1e3"] == 0.0
+    assert only_empty["family_top1_acc"] == 0.0
+    assert only_empty["superkingdom_top1_acc"] == 0.0
+
+    mixed = retrieval.phmmer_novelty_and_retrieval(
+        ["", _FAM_A],
+        ref_db,
+        target_pfams=["PF00001", "PF00001"],
+        target_superkingdoms=[1, 1],
+        evalue_threshold=1e-3,
+        cpus=1,
+    )
+    assert math.isclose(mixed["exact_match_rate"], 0.5)
+    assert math.isclose(mixed["max_nn_id"], 1.0, abs_tol=1e-6)
+    assert math.isclose(mixed["hit_rate_e1e3"], 0.5)
+    assert math.isclose(mixed["family_top1_acc"], 0.5)
+    assert math.isclose(mixed["superkingdom_top1_acc"], 0.5)
+
+
 def test_pairwise_identity_diversity_identical_diverse_and_clustered():
     # Identical sequences => pw_id == 1.0, 1 cluster out of 4.
     ident = retrieval.pairwise_identity_diversity([_FAM_A] * 4)
@@ -179,8 +211,9 @@ def test_pairwise_identity_diversity_identical_diverse_and_clustered():
 
     # Two tight clusters of 3 sequences each (~90% intra-cluster id, low inter-cluster id),
     # interleaved so pairwise indexing is verified across non-contiguous offsets.
-    cluster_a = [_FAM_A, _mutate_preserving_fraction(_FAM_A, keep_every=1, seed=1)]
-    cluster_a.append(_FAM_A[:90] + "A" * 10)
+    mutated_a = _mutate_every_nth(_FAM_A, mutate_every=10, seed=1)
+    assert mutated_a != _FAM_A
+    cluster_a = [_FAM_A, mutated_a, _FAM_A[:90] + "A" * 10]
     cluster_b = [_FAM_B, _FAM_B[:92] + "G" * 8, _FAM_B[:88] + "L" * 12]
     interleaved = [
         cluster_a[0],

@@ -140,17 +140,19 @@ def _run_phmmer_search(
     nn_ids = np.where(exact_matches, 1.0, 0.0).astype(np.float64)
     has_sig_hit = np.zeros(n_queries, dtype=bool)
     sig_hit_ref_indices: list[list[int]] = [[] for _ in range(n_queries)]
-    if len(ref_db) == 0:
+    non_empty_queries = [(idx, seq) for idx, seq in enumerate(generated_seqs) if seq]
+    non_empty_targets = [(idx, seq) for idx, seq in enumerate(ref_db.sequences) if seq]
+    if not non_empty_queries or not non_empty_targets:
         return nn_ids, has_sig_hit, sig_hit_ref_indices
 
     alphabet = pyhmmer.easel.Alphabet.amino()
     queries = [
         pyhmmer.easel.TextSequence(name=f"q_{idx}", sequence=seq).digitize(alphabet)
-        for idx, seq in enumerate(generated_seqs)
+        for idx, seq in non_empty_queries
     ]
     targets = [
         pyhmmer.easel.TextSequence(name=f"ref_{idx}", sequence=seq).digitize(alphabet)
-        for idx, seq in enumerate(ref_db.sequences)
+        for idx, seq in non_empty_targets
     ]
     target_block = pyhmmer.easel.DigitalSequenceBlock(alphabet, targets)
     search_e = max(evalue_threshold, 10.0)
@@ -160,10 +162,11 @@ def _run_phmmer_search(
             target_block,  # ty: ignore[invalid-argument-type]
             cpus=cpus,
             E=search_e,
+            domE=search_e,
         )
     )
 
-    for q_idx, top_hits in enumerate(all_top_hits):
+    for (q_idx, _), top_hits in zip(non_empty_queries, all_top_hits, strict=True):
         max_id = float(nn_ids[q_idx])
         sig_candidates: list[tuple[float, float, int]] = []
         for hit in top_hits:
@@ -316,8 +319,10 @@ def phmmer_novelty_and_retrieval(
             include_superkingdom=target_superkingdoms is not None,
         )
 
-    ref_seq_set = frozenset(ref_db.sequences)
-    exact_matches = np.array([seq in ref_seq_set for seq in generated_seqs], dtype=bool)
+    ref_seq_set = frozenset(seq for seq in ref_db.sequences if seq)
+    exact_matches = np.array(
+        [bool(seq) and seq in ref_seq_set for seq in generated_seqs], dtype=bool
+    )
     nn_ids, has_sig_hit, sig_hit_ref_indices = _run_phmmer_search(
         generated_seqs, ref_db, exact_matches, evalue_threshold, cpus
     )

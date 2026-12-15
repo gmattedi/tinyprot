@@ -85,6 +85,27 @@ def test_initiator_met_homopolymer_and_low_complexity():
         expected,
         abs_tol=1e-12,
     )
+
+    # Regression: exact 2.0-bit window ("AAACCCDDDEEE") must never drift below 2.0 after prefixes.
+    exact_2bit_window = "AAACCCDDDEEE"
+    for prefix in (
+        "",
+        "MKTLLVAGKLPA",
+        "WWWWWWWWWWWW",
+        "ACDEFGHIKLMNPQRSTVWY" * 3,
+    ):
+        seq = prefix + exact_2bit_window
+        windows = [seq[i : i + 12] for i in range(len(seq) - 11)]
+        expected_rate = sum(1 for w in windows if metrics._window_entropy_bits(w) < 2.0) / float(
+            len(windows)
+        )
+        assert math.isclose(
+            metrics.low_complexity_rate([seq], window=12, entropy_threshold=2.0),
+            expected_rate,
+            abs_tol=1e-12,
+        )
+    assert metrics.low_complexity_rate([exact_2bit_window], window=12, entropy_threshold=2.0) == 0.0
+
     with pytest.raises(ValueError, match="window"):
         metrics.low_complexity_rate(["ACDE"], window=0)
 
@@ -173,6 +194,9 @@ def test_kmer_jaccard_diversity_positional_entropy_and_junction_jsd():
         1.0,
         abs_tol=1e-12,
     )
+    # Empty or boundary-only splice positions yield 0.0 (consistent with empty completed_seqs).
+    assert metrics.junction_2mer_jsd(["ACDE"], ["CD"], splice_positions=[]) == 0.0
+    assert metrics.junction_2mer_jsd(["ACDE"], ["CD"], splice_positions=[0, 4]) == 0.0
 
 
 def test_summarize_generation_metrics_keys():

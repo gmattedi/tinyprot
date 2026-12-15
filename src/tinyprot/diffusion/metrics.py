@@ -24,6 +24,7 @@ def _build_aa_lut() -> np.ndarray:
     lut = np.full(_ASCII_LUT_SIZE, -1, dtype=np.int16)
     for aa, idx in vocab.AA_TO_ID.items():
         lut[ord(aa)] = idx
+    lut.setflags(write=False)
     return lut
 
 
@@ -35,9 +36,7 @@ def _encode_ascii_aa(seq: str) -> np.ndarray:
     if not seq:
         return np.empty(0, dtype=np.int16)
     raw = np.frombuffer(seq.encode("ascii", errors="replace"), dtype=np.uint8)
-    clipped = np.where(raw < _ASCII_LUT_SIZE, raw, np.uint8(0))
-    ids = _AA_ASCII_LUT[clipped]
-    return np.where(raw < _ASCII_LUT_SIZE, ids, np.int16(-1))
+    return _AA_ASCII_LUT[raw]
 
 
 def aa_frequencies_1mer(seqs: Sequence[str]) -> np.ndarray:
@@ -210,31 +209,27 @@ def _count_low_complexity_windows(
     if n < window:
         return int(_window_entropy_bits(seq) < entropy_threshold), 1
 
-    counts: dict[str, int] = {}
-    sum_c_log_c = 0.0
-    for ch in seq[:window]:
-        old = counts.get(ch, 0)
-        new = old + 1
-        counts[ch] = new
-        sum_c_log_c += c_log2_c[new] - c_log2_c[old]
-
-    low_windows = int(log2_w - (sum_c_log_c / float(window)) < entropy_threshold)
+    inv_window = 1.0 / float(window)
+    counts = collections.Counter(seq[:window])
+    sum_c_log_c = sum(c_log2_c[count] for count in counts.values())
+    low_windows = int(log2_w - (sum_c_log_c * inv_window) < entropy_threshold)
     total_windows = 1
 
     for idx in range(window, n):
         leaving = seq[idx - window]
         entering = seq[idx]
         if leaving != entering:
-            old_leave = counts[leaving]
-            counts[leaving] = old_leave - 1
-            sum_c_log_c += c_log2_c[old_leave - 1] - c_log2_c[old_leave]
+            new_leave = counts[leaving] - 1
+            if new_leave == 0:
+                del counts[leaving]
+            else:
+                counts[leaving] = new_leave
+            counts[entering] = counts.get(entering, 0) + 1
 
-            old_enter = counts.get(entering, 0)
-            counts[entering] = old_enter + 1
-            sum_c_log_c += c_log2_c[old_enter + 1] - c_log2_c[old_enter]
-
+        # Recompute directly from active counts to avoid cumulative float drift.
+        sum_c_log_c = sum(c_log2_c[count] for count in counts.values())
         total_windows += 1
-        if log2_w - (sum_c_log_c / float(window)) < entropy_threshold:
+        if log2_w - (sum_c_log_c * inv_window) < entropy_threshold:
             low_windows += 1
 
     return low_windows, total_windows
@@ -563,6 +558,9 @@ def junction_2mer_jsd(
     for seq, positions in zip(completed_seqs, per_seq_positions, strict=True):
         seq_len = len(seq)
         junction_dipeptides.extend(seq[pos - 1 : pos + 1] for pos in positions if 0 < pos < seq_len)
+
+    if not junction_dipeptides:
+        return 0.0
 
     junction_freq = aa_frequencies_2mer(junction_dipeptides)
     ref_freq = aa_frequencies_2mer(reference_seqs)

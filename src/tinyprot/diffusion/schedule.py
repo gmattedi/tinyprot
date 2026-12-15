@@ -92,7 +92,7 @@ def dalpha_dt(
         return jnp.full_like(t_arr, -one_minus_eps, dtype=jnp.float32)
     if noise_config.schedule is config_lib.ScheduleType.COSINE:
         coeff = jnp.float32(-0.5 * math.pi) * one_minus_eps
-        return coeff * jnp.sin(jnp.float32(math.pi) * t_arr)
+        return jnp.minimum(coeff * jnp.sin(jnp.float32(math.pi) * t_arr), jnp.float32(0.0))
     raise ValueError(f"Unsupported noise schedule: {noise_config.schedule!r}.")
 
 
@@ -115,7 +115,7 @@ def loss_weight(
     """
     numer = -dalpha_dt(t, noise_config)
     denom = jnp.maximum(mask_prob(t, noise_config), jnp.float32(_WEIGHT_DENOM_EPS))
-    weight = numer / denom
+    weight = jnp.maximum(numer / denom, jnp.float32(0.0))
     if clip:
         weight = jnp.minimum(weight, jnp.float32(noise_config.max_loss_weight))
     return weight
@@ -126,10 +126,12 @@ def sample_stratified_t(
     batch_size: int,
     noise_config: config_lib.NoiseConfig,
 ) -> jt.Float[jt.Array, "batch"]:  # noqa: F821
-    """Samples antithetic stratified noise levels across ``[t_min, 1.0]``.
+    """Samples stratified noise levels across ``[t_min, 1.0]`` and permutes the batch.
 
-    Draws ``u_b ~ U(0, 1)`` independently for ``b = 0, ..., B - 1`` and returns
-    ``t_b = clip((b + u_b) / B, t_min, 1.0)`` to reduce gradient variance.
+    Draws ``u_b ~ U(0, 1)`` independently for ``b = 0, ..., B - 1``, computes
+    ``t_b = clip((b + u_b) / B, t_min, 1.0)`` to reduce gradient variance, and
+    randomly permutes the resulting vector so ordered batches do not correlate
+    example index with noise level.
 
     Args:
         rng: JAX PRNG key.
@@ -144,9 +146,11 @@ def sample_stratified_t(
     """
     if batch_size <= 0:
         raise ValueError(f"batch_size must be positive, got {batch_size}.")
-    u = jax.random.uniform(rng, shape=(batch_size,), dtype=jnp.float32)
+    k_u, k_perm = jax.random.split(rng)
+    u = jax.random.uniform(k_u, shape=(batch_size,), dtype=jnp.float32)
     strata = (jnp.arange(batch_size, dtype=jnp.float32) + u) / jnp.float32(batch_size)
-    return jnp.clip(strata, jnp.float32(noise_config.t_min), jnp.float32(1.0))
+    clipped = jnp.clip(strata, jnp.float32(noise_config.t_min), jnp.float32(1.0))
+    return jax.random.permutation(k_perm, clipped)
 
 
 def sampling_timesteps(

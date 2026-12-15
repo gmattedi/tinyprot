@@ -83,6 +83,20 @@ def test_loss_weight_exact_formulas_and_clipping():
     assert math.isclose(float(cos_clipped[0]), 50.0, rel_tol=1e-6)
 
 
+@pytest.mark.parametrize(
+    "sched_type",
+    (config_lib.ScheduleType.LOG_LINEAR, config_lib.ScheduleType.COSINE),
+)
+def test_endpoint_t1_non_positive_derivative_and_non_negative_weight(
+    sched_type: config_lib.ScheduleType,
+):
+    cfg = config_lib.NoiseConfig(schedule=sched_type, t_min=1e-3, eps=1e-3)
+    t_one = jnp.float32(1.0)
+    assert float(schedule.dalpha_dt(t_one, cfg)) <= 0.0
+    assert float(schedule.loss_weight(t_one, cfg, clip=False)) >= 0.0
+    assert float(schedule.loss_weight(t_one, cfg, clip=True)) >= 0.0
+
+
 def test_sample_stratified_t_strata_bounds_and_jit():
     cfg = config_lib.NoiseConfig(t_min=1e-3, eps=1e-3)
     batch_size = 32
@@ -97,10 +111,13 @@ def test_sample_stratified_t_strata_bounds_and_jit():
     assert np.all(t_vals >= cfg.t_min)
     assert np.all(t_vals <= 1.0)
 
+    # Stratified samples are randomly permuted across batch slots, so sorting recovers strata.
+    assert not np.all(np.diff(t_vals) >= 0.0)
+    sorted_t = np.sort(t_vals)
     lows = np.maximum(np.arange(batch_size) / batch_size, cfg.t_min)
     highs = (np.arange(batch_size) + 1) / batch_size
-    assert np.all(t_vals >= lows - 1e-7)
-    assert np.all(t_vals <= highs + 1e-7)
+    assert np.all(sorted_t >= lows - 1e-7)
+    assert np.all(sorted_t <= highs + 1e-7)
 
     with pytest.raises(ValueError, match="batch_size must be positive"):
         schedule.sample_stratified_t(jax.random.PRNGKey(0), 0, cfg)
