@@ -299,7 +299,7 @@ class SampleConfig(_FrozenConfig):
     """Inference and sequence sampling CLI configuration."""
 
     checkpoint_dir: pathlib.Path = pathlib.Path("runs/default")
-    metadata_path: pathlib.Path = pathlib.Path("data/metadata.json")
+    metadata_path: pathlib.Path | None = None
     checkpoint_name: CheckpointName = CheckpointName.BEST
     use_ema: bool = True
     sampling: SamplingConfig = pydantic.Field(default_factory=SamplingConfig)

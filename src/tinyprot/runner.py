@@ -104,6 +104,17 @@ def _resolve_split_path(
     raise ValueError(f"Unsupported dataset split: {split!r}.")
 
 
+def _default_eval_output_path(
+    run_dir: pathlib.Path,
+    eval_config: config_lib.EvalConfig,
+) -> pathlib.Path:
+    """Returns a split- and mode-aware default metrics output filename."""
+    if eval_config.split is config_lib.Split.TEST and not eval_config.fast:
+        return run_dir / config_lib.ArtifactName.TEST_METRICS
+    suffix = "_fast" if eval_config.fast else ""
+    return run_dir / f"{eval_config.split}_metrics{suffix}.json"
+
+
 def _print_eval_table(
     metrics_dict: dict[str, float],
     *,
@@ -313,11 +324,7 @@ def run_eval(eval_config: config_lib.EvalConfig) -> dict[str, float]:
     )
 
     data_cfg = eval_config.data
-    if (
-        data_cfg == config_lib.DEFAULT_DATA_CONFIG
-        and not data_cfg.metadata_path.is_file()
-        and saved_run_config.data.metadata_path.is_file()
-    ):
+    if data_cfg == config_lib.DEFAULT_DATA_CONFIG and saved_run_config.data.metadata_path.is_file():
         data_cfg = saved_run_config.data
 
     metadata = data_source.DatasetMetadata.load_json(data_cfg.metadata_path)
@@ -369,7 +376,7 @@ def run_eval(eval_config: config_lib.EvalConfig) -> dict[str, float]:
             retrieval_cpus=eval_config.retrieval_cpus,
         )
 
-    output_path = eval_config.output_path or (run_dir / config_lib.ArtifactName.TEST_METRICS)
+    output_path = eval_config.output_path or _default_eval_output_path(run_dir, eval_config)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
         json.dumps(metrics_dict, indent=2, sort_keys=True) + "\n",
@@ -397,12 +404,12 @@ def run_sample(sample_config: config_lib.SampleConfig) -> tuple[str, ...]:
         use_ema=sample_config.use_ema,
     )
     metadata_path = sample_config.metadata_path
-    if (
-        metadata_path == config_lib.DEFAULT_SAMPLE_CONFIG.metadata_path
-        and not metadata_path.is_file()
-        and saved_run_config.data.metadata_path.is_file()
-    ):
-        metadata_path = saved_run_config.data.metadata_path
+    if metadata_path is None:
+        metadata_path = (
+            saved_run_config.data.metadata_path
+            if saved_run_config.data.metadata_path.is_file()
+            else config_lib.DEFAULT_DATA_CONFIG.metadata_path
+        )
 
     metadata = data_source.DatasetMetadata.load_json(metadata_path)
     max_aa_len = denoiser.config.trunk.max_seq_len - 2

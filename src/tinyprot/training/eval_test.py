@@ -10,7 +10,7 @@ import pytest
 
 from tinyprot import config as config_lib
 from tinyprot.data import batch as batch_lib
-from tinyprot.data import data_source, properties
+from tinyprot.data import data_source, properties, vocab
 from tinyprot.model import denoiser as denoiser_lib
 from tinyprot.training import eval as eval_lib
 from tinyprot.training import train as train_lib
@@ -417,3 +417,182 @@ def test_evaluate_validation_invalid_args(tmp_path: pathlib.Path):
             batch_size=2,
             num_t_draws=0,
         )
+
+
+def test_outpaint_n_init_met_acc_excludes_non_met_first_residues(tmp_path: pathlib.Path):
+    metadata, _, _ = _write_synthetic_splits(tmp_path)
+    denoiser = denoiser_lib.ProteinDenoiser(config=config_lib.tiny_model_config())
+
+    def _build_ds(filename: str, seqs: tuple[str, ...]) -> data_source.ProteinDataset:
+        rows = [
+            {
+                "accession": f"S{idx:03d}",
+                "sequence": seq,
+                "superkingdom_id": 1,
+                "fold_family_id": data_source.FOLD_FAMILY_OFFSET,
+                "cluster_id": f"C{idx}",
+                "cluster_size": 1,
+                "all_pfam_ids": ["PF00001"],
+            }
+            for idx, seq in enumerate(seqs)
+        ]
+        path = tmp_path / filename
+        pd.DataFrame(rows).to_parquet(path, index=False)
+        return data_source.ProteinDataset(path, metadata)
+
+    met_seqs = ("MKTLLVAGKDEFWYHRACDEFGH", "MKLMNPQRSTVWYACDEFGHIKL")
+    non_met_seqs = ("AKTLLVAGKDEFWYHRACDEFGH", "GGLMNPQRSTVWYACDEFGHIKL")
+    ds_non_met = _build_ds("non_met.parquet", non_met_seqs)
+    ds_mixed = _build_ds("mixed.parquet", met_seqs + non_met_seqs)
+
+    variables = _init_tiny_variables(denoiser, ds_mixed, pad_len=64, seed=5)
+    # Force logits to strongly favor 'A' (index 0) at every position so non-M sequences
+    # get pos-1 right while M-starting sequences get pos-1 wrong (0.0 vs 0.5 if unfiltered).
+    bias_to_a = jax.tree_util.tree_map(jnp.zeros_like, variables)
+    head_params = bias_to_a["params"]["head"]
+    head_params["logits_proj"]["bias"] = jnp.array([10.0, *([0.0] * 19)], dtype=jnp.float32)
+
+    # Also force logits to favor 'M' (index 10) to verify mixed == 1.0 while non-M == 0.0.
+    bias_to_m = jax.tree_util.tree_map(jnp.zeros_like, variables)
+    m_bias = [0.0] * vocab.NUM_AA
+    m_bias[vocab.AA_TO_ID["M"]] = 10.0
+    bias_to_m["params"]["head"]["logits_proj"]["bias"] = jnp.array(m_bias, dtype=jnp.float32)
+
+    sampling_cfg = config_lib.SamplingConfig(num_steps=2)
+    non_met_res = eval_lib.evaluate_validation(
+        bias_to_a,
+        denoiser,
+        ds_non_met,
+        metadata,
+        config_lib.DEFAULT_NOISE_CONFIG,
+        sampling_cfg,
+        jax.random.key(0),
+        buckets=(64,),
+        batch_size=4,
+        num_t_draws=1,
+        num_cond_samples=0,
+        num_uncond_samples=0,
+    )
+    assert non_met_res["outpaint_n_init_M_acc"] == 0.0
+
+    mixed_a_res = eval_lib.evaluate_validation(
+        bias_to_a,
+        denoiser,
+        ds_mixed,
+        metadata,
+        config_lib.DEFAULT_NOISE_CONFIG,
+        sampling_cfg,
+        jax.random.key(0),
+        buckets=(64,),
+        batch_size=4,
+        num_t_draws=1,
+        num_cond_samples=0,
+        num_uncond_samples=0,
+    )
+    mixed_m_res = eval_lib.evaluate_validation(
+        bias_to_m,
+        denoiser,
+        ds_mixed,
+        metadata,
+        config_lib.DEFAULT_NOISE_CONFIG,
+        sampling_cfg,
+        jax.random.key(0),
+        buckets=(64,),
+        batch_size=4,
+        num_t_draws=1,
+        num_cond_samples=0,
+        num_uncond_samples=0,
+    )
+    assert mixed_a_res["outpaint_n_init_M_acc"] == 0.0
+    assert mixed_m_res["outpaint_n_init_M_acc"] == 1.0
+
+
+def test_evaluate_test_retrieval_errors_decoupled_inpaint_and_bucket_cap(
+    tmp_path: pathlib.Path,
+):
+    metadata, _, test_ds = _write_synthetic_splits(tmp_path)
+    denoiser = denoiser_lib.ProteinDenoiser(config=config_lib.tiny_model_config())
+    variables = _init_tiny_variables(denoiser, test_ds, pad_len=32, seed=9)
+    sampling_cfg = config_lib.SamplingConfig(num_steps=2)
+
+    # 1. run_retrieval=True without train_dataset raises explicit ValueError.
+    with pytest.raises(ValueError, match="train_dataset must be provided"):
+        eval_lib.evaluate_test(
+            variables,
+            denoiser,
+            test_ds,
+            metadata,
+            config_lib.DEFAULT_NOISE_CONFIG,
+            sampling_cfg,
+            jax.random.key(0),
+            buckets=(32,),
+            batch_size=4,
+            train_dataset=None,
+            run_retrieval=True,
+        )
+
+    # 2. run_retrieval=False still computes inpaint_sample continuity without family_retention_acc.
+    no_ret = eval_lib.evaluate_test(
+        variables,
+        denoiser,
+        test_ds,
+        metadata,
+        config_lib.DEFAULT_NOISE_CONFIG,
+        sampling_cfg,
+        jax.random.key(1),
+        buckets=(32,),
+        batch_size=4,
+        train_dataset=None,
+        num_t_draws=1,
+        num_cond_samples=2,
+        num_uncond_samples=2,
+        inpaint_fracs=(0.30,),
+        run_retrieval=False,
+        run_diversity=False,
+        num_inpaint_samples=2,
+    )
+    assert no_ret["inpaint_sample/clamp_integrity"] == 1.0
+    assert "inpaint_sample/span_recovery_id" in no_ret
+    assert "inpaint_sample/junction_2mer_jsd" in no_ret
+    assert "inpaint_sample/family_retention_acc" not in no_ret
+    assert not any(k.startswith(("novelty/", "retrieval/")) for k in no_ret)
+
+    # 3. train_dataset sequences longer than buckets[-1] - 2 are safely capped in family retrieval.
+    long_train_rows = [
+        {
+            "accession": f"LT{idx:03d}",
+            "sequence": "MKTLLVAGKDEFWYHRACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQ",
+            "superkingdom_id": 1,
+            "fold_family_id": data_source.FOLD_FAMILY_OFFSET + (idx % 2),
+            "cluster_id": f"LC{idx}",
+            "cluster_size": 1,
+            "all_pfam_ids": [metadata.fold_families[idx % 2]],
+        }
+        for idx in range(4)
+    ]
+    long_train_path = tmp_path / "long_train.parquet"
+    pd.DataFrame(long_train_rows).to_parquet(long_train_path, index=False)
+    long_train_ds = data_source.ProteinDataset(long_train_path, metadata)
+
+    capped_res = eval_lib.evaluate_test(
+        variables,
+        denoiser,
+        test_ds,
+        metadata,
+        config_lib.DEFAULT_NOISE_CONFIG,
+        sampling_cfg,
+        jax.random.key(2),
+        buckets=(32,),
+        batch_size=4,
+        train_dataset=long_train_ds,
+        num_t_draws=1,
+        num_cond_samples=0,
+        num_uncond_samples=0,
+        inpaint_fracs=(0.30,),
+        run_retrieval=True,
+        run_diversity=False,
+        family_samples_per_family=1,
+        num_inpaint_samples=0,
+    )
+    assert "retrieval/family_top1_acc" in capped_res
+    assert math.isfinite(capped_res["retrieval/family_top1_acc"])

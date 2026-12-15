@@ -340,6 +340,87 @@ def test_run_sample_rejects_unknown_superkingdom(tmp_path: pathlib.Path):
         )
 
 
+def test_run_eval_and_sample_ignore_stale_cwd_metadata_and_preserve_test_metrics(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    custom_root = tmp_path / "custom_exp"
+    data_cfg = _create_synthetic_data_dir(custom_root)
+    sampling_cfg = config_lib.SamplingConfig(num_steps=2)
+    run_cfg = config_lib.RunConfig(
+        data=data_cfg,
+        train=config_lib.TrainConfig(model=_micro_model_config(), warmup_steps=1, decay_steps=2),
+        sampling=sampling_cfg,
+        output_dir=custom_root / "runs",
+        batch_size=2,
+        eval_batch_size=4,
+        num_steps=1,
+        eval_every=1,
+        val_num_t_draws=1,
+        val_num_samples=0,
+    )
+    run_dir = runner.run_train(run_cfg)
+
+    # Plant an unrelated/corrupt default data/metadata.json in CWD; both run_eval and
+    # run_sample must prefer saved_run_config.data instead of silently loading CWD data.
+    cwd_dir = tmp_path / "workdir"
+    (cwd_dir / "data").mkdir(parents=True)
+    (cwd_dir / "data" / "metadata.json").write_text("{not valid json", encoding="utf-8")
+    monkeypatch.chdir(cwd_dir)
+
+    test_metrics = runner.run_eval(
+        config_lib.EvalConfig(
+            checkpoint_dir=run_dir,
+            sampling=sampling_cfg,
+            split=config_lib.Split.TEST,
+            fast=False,
+            batch_size=4,
+            num_t_draws=1,
+            num_cond_samples=0,
+            num_uncond_samples=0,
+            num_inpaint_samples=0,
+            run_retrieval=False,
+            run_diversity=False,
+        )
+    )
+    test_metrics_path = run_dir / config_lib.ArtifactName.TEST_METRICS
+    assert test_metrics_path.is_file()
+    original_test_text = test_metrics_path.read_text(encoding="utf-8")
+    assert "nll_full_cond" in test_metrics
+
+    # Running --split VAL --fast without --output-path writes val_metrics_fast.json
+    # and does NOT clobber test_metrics.json.
+    fast_metrics = runner.run_eval(
+        config_lib.EvalConfig(
+            checkpoint_dir=run_dir,
+            sampling=sampling_cfg,
+            split=config_lib.Split.VAL,
+            fast=True,
+            batch_size=4,
+            num_t_draws=1,
+            num_cond_samples=0,
+            num_uncond_samples=0,
+        )
+    )
+    assert "nll_cond" in fast_metrics
+    assert (run_dir / "val_metrics_fast.json").is_file()
+    assert test_metrics_path.read_text(encoding="utf-8") == original_test_text
+
+    # Sampling without explicit --metadata-path inherits custom metadata from config.json.
+    sampled = runner.run_sample(
+        config_lib.SampleConfig(
+            checkpoint_dir=run_dir,
+            sampling=sampling_cfg,
+            length=16,
+            num_samples=1,
+            fold_family="PF00001",
+        )
+    )
+    assert len(sampled) == 1
+    assert len(sampled[0]) == 16
+    assert vocab.is_canonical_sequence(sampled[0])
+
+
 @pytest.mark.parametrize(
     "script_name",
     ("tinyprot-train", "tinyprot-eval", "tinyprot-sample"),

@@ -437,6 +437,48 @@ def _prepare_conditioning(
     return cont, cont_mask, cat
 
 
+def collate_prompts(
+    prompts: Sequence[prompts_lib.PromptSpec],
+    pad_len: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pads ``prompts`` into ``(tokens, clamp_mask, seq_mask, residue_mask, lengths)``.
+
+    Non-residue positions (``[BOS]``, ``[EOS]``, and ``[PAD]``) are always forced
+    to ``clamp_mask = True`` so reverse diffusion never alters boundary or padding tokens.
+
+    Args:
+        prompts: Non-empty sequence of ``PromptSpec`` objects.
+        pad_len: Target static padded sequence length.
+
+    Returns:
+        Tuple of host NumPy arrays ``(initial_tokens, clamp_mask, seq_mask,
+        residue_mask, lengths)``.
+    """
+    batch_size = len(prompts)
+    initial_tokens = np.full((batch_size, pad_len), vocab.PAD_ID, dtype=np.int32)
+    clamp_mask = np.ones((batch_size, pad_len), dtype=bool)
+    seq_mask = np.zeros((batch_size, pad_len), dtype=bool)
+    lengths = np.empty(batch_size, dtype=np.int32)
+
+    for idx, prompt in enumerate(prompts):
+        tok = np.asarray(prompt.tokens, dtype=np.int32)
+        cmask = np.asarray(prompt.clamp_mask, dtype=bool)
+        length = int(tok.shape[0])
+        initial_tokens[idx, :length] = tok
+        clamp_mask[idx, :length] = cmask
+        seq_mask[idx, :length] = True
+        lengths[idx] = length
+
+    residue_mask = (
+        seq_mask
+        & (initial_tokens != vocab.BOS_ID)
+        & (initial_tokens != vocab.EOS_ID)
+        & (initial_tokens != vocab.PAD_ID)
+    )
+    clamp_mask = clamp_mask | (~residue_mask)
+    return initial_tokens, clamp_mask, seq_mask, residue_mask, lengths
+
+
 def sample_prompts(
     params: Mapping[str, Any],
     denoiser: denoiser_lib.ProteinDenoiser,
@@ -519,27 +561,10 @@ def sample_prompts(
         )
 
     batch_size = len(prompts)
-    initial_tokens = np.full((batch_size, resolved_pad_len), vocab.PAD_ID, dtype=np.int32)
-    clamp_mask = np.ones((batch_size, resolved_pad_len), dtype=bool)
-    seq_mask = np.zeros((batch_size, resolved_pad_len), dtype=bool)
-    lengths = np.empty(batch_size, dtype=np.int32)
-
-    for idx, prompt in enumerate(prompts):
-        tok = np.asarray(prompt.tokens, dtype=np.int32)
-        cmask = np.asarray(prompt.clamp_mask, dtype=bool)
-        length = int(tok.shape[0])
-        initial_tokens[idx, :length] = tok
-        clamp_mask[idx, :length] = cmask
-        seq_mask[idx, :length] = True
-        lengths[idx] = length
-
-    residue_mask = (
-        seq_mask
-        & (initial_tokens != vocab.BOS_ID)
-        & (initial_tokens != vocab.EOS_ID)
-        & (initial_tokens != vocab.PAD_ID)
+    initial_tokens, clamp_mask, seq_mask, residue_mask, lengths = collate_prompts(
+        prompts,
+        resolved_pad_len,
     )
-    clamp_mask = clamp_mask | (~residue_mask)
 
     cont, cont_mask, cat = _prepare_conditioning(
         prompts,
