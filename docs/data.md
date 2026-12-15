@@ -25,10 +25,10 @@ The preparation pipeline guarantees clean sequence boundaries and homology-free 
    - `val.parquet`: 4,000 clusters (**1 representative per cluster**, `cluster_size = 1`).
    - `test.parquet`: 4,000 clusters (**1 representative per cluster**, `cluster_size = 1`).
    - `train.parquet`: all remaining clusters (**all members retained**, with `cluster_id` and `cluster_size` stored for inverse-cluster-size weighting).
-4. **Post-Split `pyhmmer` Leakage Audit:**
-   Enabled by default (`--run-leakage-audit`), `pyhmmer.hmmer.phmmer` searches `val` and `test` against `train` and drops any held-out sequence with an exact match or local alignment satisfying $\text{identity} \ge 0.30$ and $\text{aligned\_len} / \min(L_q, L_t) \ge 0.80$.
+4. **Post-Split Leakage Audit (`--leakage-audit-backend {auto,mmseqs,pyhmmer}`):**
+   Enabled by default (`--run-leakage-audit`), `auto` runs fast `mmseqs easy-search -s 7.5` when `mmseqs` is on `PATH` and falls back to `pyhmmer.hmmer.phmmer` otherwise. It drops any `val` or `test` sequence with an exact match in `train` or a local hit satisfying $\text{identity} \ge 0.30$ and shorter-sequence coverage $\ge 0.80$ ($\max(\text{qcov}, \text{tcov}) \ge 0.80$ for MMseqs2; $\text{aligned\_len} / \min(L_q, L_t) \ge 0.80$ for `pyhmmer`).
 5. **Train-Only Metadata (`metadata.json`):**
-   Fits both the Top-256 Pfam family vocabulary and the z-score `PropertyStats` (`mean`, `std`) strictly on `train` so held-out statistics never leak into normalization.
+   Fits both the cluster-ranked Top-256 Pfam family vocabulary (ranked strictly by distinct `train` `cluster_id` count, tie-breaking by Pfam ID ascending) and the z-score `PropertyStats` (`mean`, `std`) strictly on `train` so held-out statistics never leak into normalization. Each sequence's primary `fold_family_id` picks the **rarest (highest-rank)** Top-256 Pfam in `all_pfam_ids` so common ubiquitous domains do not shadow rarer Top-256 families.
 
 ## Tokenization & Static Length Buckets
 
@@ -68,7 +68,7 @@ Each value is paired with a boolean `cond_cont_mask` bit so unobserved or CFG-dr
 ### Categorical Taxonomy & Fold Family (`cond_cat`)
 
 - **`superkingdom_id` (`5` IDs):** `0 = NULL`, `1 = Bacteria`, `2 = Archaea`, `3 = Eukaryota`, `4 = Viruses`.
-- **`fold_family_id` (`258` IDs):** `0 = NULL`, `1 = OTHER` (annotated Pfam outside Top-256), `2..257` = Top-256 training Pfam families (`PFxxxxx`). Full multi-domain `all_pfam_ids` lists are also retained in Parquet for `pyhmmer` retrieval evaluation.
+- **`fold_family_id` (`258` IDs):** `0 = NULL`, `1 = OTHER` (annotated Pfam outside Top-256), `2..257` = Top-256 training Pfam families (`PFxxxxx`), ranked by distinct `train` `cluster_id` count and assigned to each sequence's rarest matching Top-256 Pfam. Full multi-domain `all_pfam_ids` lists are also retained in Parquet for `pyhmmer` retrieval evaluation.
 
 ## Prompt DSL
 
