@@ -64,31 +64,19 @@ def test_apply_cfg_dropout_boundary_rates():
     assert float(d_cont[0, 1]) == 0.0
     assert np.allclose(np.asarray(d_cont[1]), np.asarray(cond_cont[1]))
 
-    # p_uncond=1.0 jointly drops all continuous and categorical conditions.
-    d_cont, d_mask, d_cat = featurizer.apply_cfg_dropout(
-        cond_cont,
-        cond_cont_mask,
-        cond_cat,
-        rng=rng,
-        p_uncond=1.0,
-        p_prop_drop=0.0,
-    )
-    assert not np.any(np.asarray(d_mask))
-    assert np.all(np.asarray(d_cont) == 0.0)
-    assert np.all(np.asarray(d_cat) == 0)
-
-    # p_prop_drop=1.0 independently drops all continuous and categorical conditions.
-    d_cont, d_mask, d_cat = featurizer.apply_cfg_dropout(
-        cond_cont,
-        cond_cont_mask,
-        cond_cat,
-        rng=rng,
-        p_uncond=0.0,
-        p_prop_drop=1.0,
-    )
-    assert not np.any(np.asarray(d_mask))
-    assert np.all(np.asarray(d_cont) == 0.0)
-    assert np.all(np.asarray(d_cat) == 0)
+    # p_uncond=1.0 or p_prop_drop=1.0 drops all continuous and categorical conditions.
+    for p_uncond, p_prop_drop in ((1.0, 0.0), (0.0, 1.0)):
+        d_cont, d_mask, d_cat = featurizer.apply_cfg_dropout(
+            cond_cont,
+            cond_cont_mask,
+            cond_cat,
+            rng=rng,
+            p_uncond=p_uncond,
+            p_prop_drop=p_prop_drop,
+        )
+        assert not np.any(np.asarray(d_mask))
+        assert np.all(np.asarray(d_cont) == 0.0)
+        assert np.all(np.asarray(d_cat) == 0)
 
 
 def test_apply_cfg_dropout_empirical_rates():
@@ -134,26 +122,9 @@ def test_featurizer_shapes_dtypes_and_pad_zeroing():
     cond_cont_mask = jnp.ones((2, cfg.num_cont_props), dtype=bool)
     cond_cat = jnp.array([[1, 5], [2, 0]], dtype=jnp.int32)
 
-    variables = module.init(
-        jax.random.PRNGKey(0),
-        tokens=tokens,
-        seq_mask=seq_mask,
-        lengths=lengths,
-        t=t,
-        cond_cont=cond_cont,
-        cond_cont_mask=cond_cont_mask,
-        cond_cat=cond_cat,
-    )
-    out = module.apply(
-        variables,
-        tokens=tokens,
-        seq_mask=seq_mask,
-        lengths=lengths,
-        t=t,
-        cond_cont=cond_cont,
-        cond_cont_mask=cond_cont_mask,
-        cond_cat=cond_cat,
-    )
+    args = (tokens, seq_mask, lengths, t, cond_cont, cond_cont_mask, cond_cat)
+    variables = module.init(jax.random.PRNGKey(0), *args)
+    out = module.apply(variables, *args)
     assert isinstance(out, featurizer.TrunkInputs)
     assert out.x.shape == (2, 8, cfg.hidden_dim)
     assert out.c.shape == (2, cfg.hidden_dim)
@@ -164,16 +135,7 @@ def test_featurizer_shapes_dtypes_and_pad_zeroing():
 
     # Mutating token IDs at PAD positions must leave x bit-identical.
     mutated_tokens = tokens.at[0, 5:].set(jnp.array([0, 5, 19], dtype=jnp.int32))
-    out_mutated = module.apply(
-        variables,
-        tokens=mutated_tokens,
-        seq_mask=seq_mask,
-        lengths=lengths,
-        t=t,
-        cond_cont=cond_cont,
-        cond_cont_mask=cond_cont_mask,
-        cond_cat=cond_cat,
-    )
+    out_mutated = module.apply(variables, mutated_tokens, *args[1:])
     assert isinstance(out_mutated, featurizer.TrunkInputs)
     assert np.array_equal(np.asarray(out.x), np.asarray(out_mutated.x))
 
@@ -192,35 +154,12 @@ def test_featurizer_distinguishes_cfg_null_from_zero_value():
     cond_cat = jnp.array([[0, 0]], dtype=jnp.int32)
 
     variables = module.init(
-        jax.random.PRNGKey(1),
-        tokens=tokens,
-        seq_mask=seq_mask,
-        lengths=lengths,
-        t=t,
-        cond_cont=zero_cont,
-        cond_cont_mask=mask_observed,
-        cond_cat=cond_cat,
+        jax.random.PRNGKey(1), tokens, seq_mask, lengths, t, zero_cont, mask_observed, cond_cat
     )
     out_observed_zero = module.apply(
-        variables,
-        tokens=tokens,
-        seq_mask=seq_mask,
-        lengths=lengths,
-        t=t,
-        cond_cont=zero_cont,
-        cond_cont_mask=mask_observed,
-        cond_cat=cond_cat,
+        variables, tokens, seq_mask, lengths, t, zero_cont, mask_observed, cond_cat
     )
-    out_null = module.apply(
-        variables,
-        tokens=tokens,
-        seq_mask=seq_mask,
-        lengths=lengths,
-        t=t,
-        cond_cont=zero_cont,
-        cond_cont_mask=mask_null,
-        cond_cat=cond_cat,
-    )
+    out_null = module.apply(variables, tokens, seq_mask, lengths, t, zero_cont, mask_null, cond_cat)
     assert isinstance(out_observed_zero, featurizer.TrunkInputs)
     assert isinstance(out_null, featurizer.TrunkInputs)
     max_diff = float(jnp.max(jnp.abs(out_observed_zero.c - out_null.c)))

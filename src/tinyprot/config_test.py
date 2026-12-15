@@ -61,6 +61,7 @@ def test_masking_config_validation():
     ("kwargs", "match"),
     (
         ({"buckets": ()}, "non-empty"),
+        ({"buckets": (0, 128)}, "must be positive"),
         ({"buckets": (128, 128, 512)}, "strictly sorted"),
         ({"buckets": (512, 256)}, "strictly sorted"),
         ({"buckets": (128, 256), "max_seq_len": 255}, "max_seq_len \\+ 2"),
@@ -70,6 +71,10 @@ def test_masking_config_validation():
 def test_data_config_validation(kwargs: dict[str, object], match: str):
     with pytest.raises(pydantic.ValidationError, match=match):
         config.DataConfig.model_validate(kwargs)
+
+
+def test_validate_buckets_returns_tuple():
+    assert config.validate_buckets([64, 128, 256]) == (64, 128, 256)
 
 
 def test_train_and_run_config_cross_validations():

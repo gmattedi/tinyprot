@@ -52,6 +52,32 @@ def _span_lengths_from_frac(
     )
 
 
+def _inpaint_span_length(
+    num_residues: jt.Int[jt.Array, "batch"],  # noqa: F821
+    span_len: jt.Int[jt.Array, "batch"],  # noqa: F821
+) -> tuple[jt.Bool[jt.Array, "batch"], jt.Int[jt.Array, "batch"]]:  # noqa: F821
+    """Computes ``(has_flanks, inpaint_len)`` preserving flanking residues if ``L_aa >= 3``."""
+    has_flanks = num_residues >= jnp.int32(3)
+    inpaint_max_len = jnp.maximum(num_residues - jnp.int32(2), jnp.int32(1))
+    inpaint_len = jnp.where(
+        has_flanks,
+        jnp.clip(span_len, jnp.int32(1), inpaint_max_len),
+        span_len,
+    )
+    return has_flanks, inpaint_len
+
+
+def _span_mask(
+    residue_mask: jt.Bool[jt.Array, "batch seq"],
+    start: jt.Int[jt.Array, "batch"] | jt.Int[jt.Array, ""],  # noqa: F821
+    end: jt.Int[jt.Array, "batch"],  # noqa: F821
+) -> jt.Bool[jt.Array, "batch seq"]:
+    """Builds a half-open ``[start, end)`` boolean mask intersected with ``residue_mask``."""
+    positions = jnp.arange(residue_mask.shape[1], dtype=jnp.int32)[None, :]
+    start_col = start[:, None] if start.ndim > 0 else start
+    return (positions >= start_col) & (positions < end[:, None]) & residue_mask
+
+
 def _validate_eval_frac(frac: float) -> None:
     if not 0.0 < frac <= 1.0:
         raise ValueError(f"frac must lie in (0, 1], got {frac}.")
@@ -84,7 +110,7 @@ def sample_active_region(
     Returns:
         Tuple ``(active_mask, is_active_region)``.
     """
-    batch_size, seq_len = residue_mask.shape
+    batch_size = residue_mask.shape[0]
     k_use, k_kind, k_frac, k_start = jax.random.split(rng, 4)
 
     is_active_region = jax.random.uniform(
@@ -102,39 +128,23 @@ def sample_active_region(
 
     num_residues = _residue_counts(lengths)
     span_len = _span_lengths_from_frac(num_residues, frac)
-    positions = jnp.arange(seq_len, dtype=jnp.int32)[None, :]
 
     # Internal span leaves >= 1 N-term and >= 1 C-term residue when L_aa >= 3.
-    has_flanks = num_residues >= jnp.int32(3)
-    inpaint_max_len = jnp.maximum(num_residues - jnp.int32(2), jnp.int32(1))
-    inpaint_len = jnp.where(
-        has_flanks,
-        jnp.clip(span_len, jnp.int32(1), inpaint_max_len),
-        span_len,
-    )
+    has_flanks, inpaint_len = _inpaint_span_length(num_residues, span_len)
     num_valid_starts = jnp.maximum(num_residues - inpaint_len - jnp.int32(1), jnp.int32(1))
     start_offset = jnp.minimum(
         jnp.floor(u_start * num_valid_starts.astype(jnp.float32)).astype(jnp.int32),
         num_valid_starts - jnp.int32(1),
     )
     inpaint_start = jnp.where(has_flanks, jnp.int32(2) + start_offset, jnp.int32(1))
-    inpaint_mask = (
-        (positions >= inpaint_start[:, None])
-        & (positions < (inpaint_start + inpaint_len)[:, None])
-        & residue_mask
-    )
+    inpaint_mask = _span_mask(residue_mask, inpaint_start, inpaint_start + inpaint_len)
 
     # N-terminal prefix covers token indices [1, 1 + span_len).
-    outpaint_n_mask = (
-        (positions >= jnp.int32(1))
-        & (positions < (jnp.int32(1) + span_len)[:, None])
-        & residue_mask
-    )
+    outpaint_n_mask = _span_mask(residue_mask, jnp.int32(1), jnp.int32(1) + span_len)
 
     # C-terminal suffix covers token indices [1 + L_aa - span_len, 1 + L_aa).
     c_end = jnp.int32(1) + num_residues
-    c_start = c_end - span_len
-    outpaint_c_mask = (positions >= c_start[:, None]) & (positions < c_end[:, None]) & residue_mask
+    outpaint_c_mask = _span_mask(residue_mask, c_end - span_len, c_end)
 
     is_inpaint = u_kind < jnp.float32(masking_config.p_inpaint)
     is_outpaint_n = (~is_inpaint) & (
@@ -229,26 +239,15 @@ def make_inpaint_span_mask(
         Boolean active mask of shape ``(batch, seq)``.
     """
     _validate_eval_frac(frac)
-    seq_len = residue_mask.shape[1]
     num_residues = _residue_counts(lengths)
     span_len = _span_lengths_from_frac(num_residues, frac)
-
-    has_flanks = num_residues >= jnp.int32(3)
-    inpaint_max_len = jnp.maximum(num_residues - jnp.int32(2), jnp.int32(1))
-    inpaint_len = jnp.where(
-        has_flanks,
-        jnp.clip(span_len, jnp.int32(1), inpaint_max_len),
-        span_len,
-    )
+    has_flanks, inpaint_len = _inpaint_span_length(num_residues, span_len)
     start = jnp.where(
         has_flanks,
         jnp.int32(1) + (num_residues - inpaint_len) // jnp.int32(2),
         jnp.int32(1),
     )
-    positions = jnp.arange(seq_len, dtype=jnp.int32)[None, :]
-    return (
-        (positions >= start[:, None]) & (positions < (start + inpaint_len)[:, None]) & residue_mask
-    )
+    return _span_mask(residue_mask, start, start + inpaint_len)
 
 
 @jt.typed
@@ -268,15 +267,9 @@ def make_outpaint_prefix_mask(
         Boolean active mask of shape ``(batch, seq)``.
     """
     _validate_eval_frac(frac)
-    seq_len = residue_mask.shape[1]
     num_residues = _residue_counts(lengths)
     span_len = _span_lengths_from_frac(num_residues, frac)
-    positions = jnp.arange(seq_len, dtype=jnp.int32)[None, :]
-    return (
-        (positions >= jnp.int32(1))
-        & (positions < (jnp.int32(1) + span_len)[:, None])
-        & residue_mask
-    )
+    return _span_mask(residue_mask, jnp.int32(1), jnp.int32(1) + span_len)
 
 
 @jt.typed
@@ -296,10 +289,7 @@ def make_outpaint_suffix_mask(
         Boolean active mask of shape ``(batch, seq)``.
     """
     _validate_eval_frac(frac)
-    seq_len = residue_mask.shape[1]
     num_residues = _residue_counts(lengths)
     span_len = _span_lengths_from_frac(num_residues, frac)
     c_end = jnp.int32(1) + num_residues
-    c_start = c_end - span_len
-    positions = jnp.arange(seq_len, dtype=jnp.int32)[None, :]
-    return (positions >= c_start[:, None]) & (positions < c_end[:, None]) & residue_mask
+    return _span_mask(residue_mask, c_end - span_len, c_end)

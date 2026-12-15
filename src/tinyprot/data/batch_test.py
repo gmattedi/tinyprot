@@ -43,7 +43,8 @@ def test_select_bucket(token_len: int, expected: int):
     ("token_len", "buckets", "match"),
     (
         (10, (), "non-empty"),
-        (10, (256, 128), "strictly ascending"),
+        (10, (0, 128), "must be positive"),
+        (10, (256, 128), "strictly sorted"),
         (0, (128, 256), "must be positive"),
         (513, (128, 256, 384, 512), "exceeds largest bucket"),
     ),

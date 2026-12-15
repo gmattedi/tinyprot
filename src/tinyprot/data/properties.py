@@ -21,7 +21,7 @@ CONT_PROPERTY_NAMES: Final[tuple[str, ...]] = (
 )
 NUM_CONT_PROPERTIES: Final[int] = len(CONT_PROPERTY_NAMES)
 
-# EMBOSS / Biopython pKa constants for Henderson-Hasselbalch charge calculation.
+# Standard side-chain and terminal pKa constants for Henderson-Hasselbalch charge.
 N_TERM_PKA: Final[float] = 8.6
 C_TERM_PKA: Final[float] = 3.6
 ACIDIC_PKAS: Final[immutabledict.immutabledict[str, float]] = immutabledict.immutabledict(
@@ -117,13 +117,13 @@ def _net_charge_from_counts(counts: collections.Counter[str], ph: float) -> floa
     positive = 1.0 / (1.0 + math.pow(10.0, ph - N_TERM_PKA))
     for aa, pka in BASIC_PKAS.items():
         count = counts[aa]
-        if count:
+        if count > 0:
             positive += count / (1.0 + math.pow(10.0, ph - pka))
 
     negative = 1.0 / (1.0 + math.pow(10.0, C_TERM_PKA - ph))
     for aa, pka in ACIDIC_PKAS.items():
         count = counts[aa]
-        if count:
+        if count > 0:
             negative += count / (1.0 + math.pow(10.0, pka - ph))
 
     return positive - negative
@@ -132,8 +132,8 @@ def _net_charge_from_counts(counts: collections.Counter[str], ph: float) -> floa
 def net_charge(seq: str, ph: float = PHYSIOLOGICAL_PH) -> float:
     """Computes total Henderson-Hasselbalch net charge of ``seq`` at ``ph``.
 
-    Uses EMBOSS / Biopython pKa values: N-term 8.6, C-term 3.6, D 3.9, E 4.1,
-    H 6.0, C 8.5, Y 10.1, K 10.8, and R 12.5.
+    Uses standard pKa values: N-term 8.6, C-term 3.6, D 3.9, E 4.1, H 6.0,
+    C 8.5, Y 10.1, K 10.8, and R 12.5.
 
     Args:
         seq: Canonical uppercase protein sequence.
@@ -194,6 +194,16 @@ def compute_properties(seq: str) -> np.ndarray:
     return np.array([values[name] for name in CONT_PROPERTY_NAMES], dtype=np.float32)
 
 
+def _as_property_array(values: np.ndarray) -> np.ndarray:
+    """Converts ``values`` to ``float32`` and checks the trailing property dim."""
+    arr = np.asarray(values, dtype=np.float32)
+    if arr.ndim == 0 or arr.shape[-1] != NUM_CONT_PROPERTIES:
+        raise ValueError(
+            f"Expected trailing dimension {NUM_CONT_PROPERTIES}, got shape {arr.shape}."
+        )
+    return arr
+
+
 class PropertyStats(pydantic.BaseModel):
     """Per-property mean and standard deviation for z-score normalization."""
 
@@ -229,11 +239,7 @@ class PropertyStats(pydantic.BaseModel):
         Returns:
             Normalized ``float32`` array with the same shape as ``values``.
         """
-        arr = np.asarray(values, dtype=np.float32)
-        if arr.ndim == 0 or arr.shape[-1] != NUM_CONT_PROPERTIES:
-            raise ValueError(
-                f"Expected trailing dimension {NUM_CONT_PROPERTIES}, got shape {arr.shape}."
-            )
+        arr = _as_property_array(values)
         mean = np.asarray(self.mean, dtype=np.float32)
         std = np.asarray(self.std, dtype=np.float32)
         normalized = (arr - mean) / std
@@ -244,11 +250,7 @@ class PropertyStats(pydantic.BaseModel):
 
     def denormalize(self, values: np.ndarray) -> np.ndarray:
         """Inverts z-score normalization along the last axis."""
-        arr = np.asarray(values, dtype=np.float32)
-        if arr.ndim == 0 or arr.shape[-1] != NUM_CONT_PROPERTIES:
-            raise ValueError(
-                f"Expected trailing dimension {NUM_CONT_PROPERTIES}, got shape {arr.shape}."
-            )
+        arr = _as_property_array(values)
         mean = np.asarray(self.mean, dtype=np.float32)
         std = np.asarray(self.std, dtype=np.float32)
         return (arr * std + mean).astype(np.float32, copy=False)

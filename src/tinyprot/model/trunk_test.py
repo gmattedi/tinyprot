@@ -1,7 +1,5 @@
 """Unit tests for the domain-agnostic DiT1DTrunk."""
 
-from collections.abc import Mapping
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -9,30 +7,12 @@ import pytest
 
 from tinyprot import config as config_lib
 from tinyprot import jaxtypes as jt
-from tinyprot.model import trunk
+from tinyprot.model import _test_utils, trunk
 
 
 def _tiny_trunk_config(*, use_bf16: bool = False) -> config_lib.TrunkConfig:
     base = config_lib.tiny_model_config().trunk
     return base.model_copy(update={"use_bf16": use_bf16, "attention_impl": "auto"})
-
-
-def _perturb_zero_leaves(
-    params: Mapping[str, object],
-    key: jax.Array,
-    scale: float = 0.05,
-) -> dict[str, object]:
-    leaves, treedef = jax.tree_util.tree_flatten(params)
-    keys = jax.random.split(key, len(leaves))
-    perturbed = [
-        leaf + scale * jax.random.normal(k, leaf.shape, dtype=leaf.dtype)
-        if bool(jnp.all(leaf == 0.0))
-        else leaf
-        for leaf, k in zip(leaves, keys, strict=True)
-    ]
-    result = jax.tree_util.tree_unflatten(treedef, perturbed)
-    assert isinstance(result, Mapping)
-    return {str(k): v for k, v in result.items()}
 
 
 def test_resolve_attention_impl(monkeypatch: pytest.MonkeyPatch):
@@ -120,7 +100,9 @@ def test_trunk_pad_invariance_with_active_blocks():
     lengths = jnp.array([5, 9], dtype=jnp.int32)
 
     variables = module.init(jax.random.PRNGKey(12), x16, c, lengths)
-    active_vars = {"params": _perturb_zero_leaves(variables["params"], jax.random.PRNGKey(13))}
+    active_vars = {
+        "params": _test_utils.perturb_zero_leaves(variables["params"], jax.random.PRNGKey(13))
+    }
 
     out16 = module.apply(active_vars, x16, c, lengths)
     assert isinstance(out16, jax.Array)
