@@ -1,0 +1,119 @@
+"""Top-level ProteinDenoiser composing featurizer, 1D DiT trunk, and SUBS head."""
+
+from collections.abc import Mapping
+from typing import Any, override
+
+import flax.linen as nn
+import jax
+import jax.numpy as jnp
+
+from tinyprot import config as config_lib
+from tinyprot import jaxtypes as jt
+from tinyprot.data import batch
+from tinyprot.model import featurizer, head, trunk
+
+
+class ProteinDenoiser(nn.Module):
+    """Full discrete diffusion denoiser mapping noised tokens and conditions to AA logits.
+
+    Attributes:
+        config: Frozen model configuration for featurizer and trunk.
+    """
+
+    config: config_lib.ModelConfig = config_lib.DEFAULT_MODEL_CONFIG
+
+    @override
+    @nn.compact
+    @jt.typed
+    def __call__(
+        self,
+        tokens: jt.Int[jt.Array, "batch seq"],
+        seq_mask: jt.Bool[jt.Array, "batch seq"],
+        lengths: jt.Int[jt.Array, "batch"],
+        t: jt.Float[jt.Array, "batch"],
+        cond_cont: jt.Float[jt.Array, "batch num_cont"],
+        cond_cont_mask: jt.Bool[jt.Array, "batch num_cont"],
+        cond_cat: jt.Int[jt.Array, "batch 2"],
+        *,
+        training: bool = False,
+        cfg_rng: jax.Array | None = None,
+    ) -> jt.Float[jt.Array, "batch seq 20"]:
+        """Runs optional CFG dropout, featurization, trunk, and diffusion head."""
+        if training and cfg_rng is not None:
+            cond_cont, cond_cont_mask, cond_cat = featurizer.apply_cfg_dropout(
+                cond_cont,
+                cond_cont_mask,
+                cond_cat,
+                rng=cfg_rng,
+                p_uncond=self.config.featurizer.p_uncond,
+                p_prop_drop=self.config.featurizer.p_prop_drop,
+            )
+
+        trunk_inputs = featurizer.ProteinFeaturizer(
+            config=self.config.featurizer,
+            name="featurizer",
+        )(
+            tokens=tokens,
+            seq_mask=seq_mask,
+            lengths=lengths,
+            t=t,
+            cond_cont=cond_cont,
+            cond_cont_mask=cond_cont_mask,
+            cond_cat=cond_cat,
+        )
+        hidden = trunk.DiT1DTrunk(
+            config=self.config.trunk,
+            name="trunk",
+        )(
+            x=trunk_inputs.x,
+            c=trunk_inputs.c,
+            lengths=trunk_inputs.lengths,
+            seq_mask=trunk_inputs.seq_mask,
+        )
+        return head.ProteinDiffusionHead(
+            hidden_dim=self.config.trunk.hidden_dim,
+            name="head",
+        )(hidden, trunk_inputs.c)
+
+
+@jt.typed
+def forward_batch(
+    denoiser: ProteinDenoiser,
+    variables: Mapping[str, Any],
+    protein_batch: batch.ProteinBatch,
+    t: jt.Float[jt.Array, "batch"],
+    *,
+    tokens: jt.Int[jt.Array, "batch seq"] | None = None,
+    training: bool = False,
+    cfg_rng: jax.Array | None = None,
+) -> jt.Float[jt.Array, "batch seq 20"]:
+    """Applies ``denoiser`` to a ``ProteinBatch`` with optional noised token override.
+
+    Args:
+        denoiser: Configured ``ProteinDenoiser`` module.
+        variables: Flax variable dictionary (e.g. ``{"params": params}``).
+        protein_batch: Collated protein batch providing masks and conditioning.
+        t: Continuous diffusion timesteps in ``[0, 1]`` per batch example.
+        tokens: Optional noised token array overriding ``protein_batch.tokens``.
+        training: Whether to enable CFG dropout when ``cfg_rng`` is provided.
+        cfg_rng: Optional PRNG key for CFG dropout during training.
+
+    Returns:
+        Per-position canonical 20-AA logits in ``float32``.
+    """
+    input_tokens = protein_batch.tokens if tokens is None else tokens
+    logits = denoiser.apply(
+        variables,
+        tokens=input_tokens,
+        seq_mask=protein_batch.seq_mask,
+        lengths=protein_batch.lengths,
+        t=t,
+        cond_cont=protein_batch.cond_cont,
+        cond_cont_mask=protein_batch.cond_cont_mask,
+        cond_cat=protein_batch.cond_cat,
+        training=training,
+        cfg_rng=cfg_rng,
+    )
+    if not isinstance(logits, jax.Array):
+        raise TypeError(f"Expected Array logits from denoiser.apply, got {type(logits).__name__}.")
+    return jnp.asarray(logits, dtype=jnp.float32)
