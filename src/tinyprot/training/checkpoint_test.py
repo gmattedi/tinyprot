@@ -8,56 +8,9 @@ import numpy as np
 import pytest
 
 from tinyprot import config as config_lib
-from tinyprot.data import batch as batch_lib
-from tinyprot.data import vocab
 from tinyprot.model import denoiser as denoiser_lib
+from tinyprot.training import _test_utils as test_utils
 from tinyprot.training import checkpoint, train
-
-
-def _micro_train_config() -> config_lib.TrainConfig:
-    model_cfg = config_lib.ModelConfig(
-        featurizer=config_lib.FeaturizerConfig(
-            hidden_dim=32,
-            time_embed_dim=16,
-            num_superkingdoms=5,
-            num_fold_families=8,
-        ),
-        trunk=config_lib.TrunkConfig(
-            hidden_dim=32,
-            num_layers=1,
-            num_heads=2,
-            mlp_dim=64,
-            max_seq_len=32,
-            use_bf16=False,
-            attention_impl="xla",
-        ),
-    )
-    return config_lib.TrainConfig(
-        model=model_cfg,
-        learning_rate=1e-3,
-        warmup_steps=2,
-        decay_steps=10,
-        min_learning_rate=1e-5,
-        ema_decay=0.9,
-    )
-
-
-def _sample_batch(pad_len: int = 16) -> batch_lib.ProteinBatch:
-    examples = [
-        batch_lib.ProteinExample(
-            tokens=vocab.encode_sequence("MKTLLVAGK"),
-            cond_cont=np.array([0.1, -0.2, 0.3, 0.4, -0.5, 0.6], dtype=np.float32),
-            cond_cont_mask=np.ones(6, dtype=bool),
-            cond_cat=np.array([1, 2], dtype=np.int32),
-        ),
-        batch_lib.ProteinExample(
-            tokens=vocab.encode_sequence("ACDEFGHIKL"),
-            cond_cont=np.array([-0.3, 0.5, -0.1, 0.2, 0.0, -0.4], dtype=np.float32),
-            cond_cont_mask=np.array([True, False, True, True, True, True], dtype=bool),
-            cond_cat=np.array([2, 0], dtype=np.int32),
-        ),
-    ]
-    return batch_lib.collate_examples(examples, pad_len=pad_len)
 
 
 def test_prng_keys_and_mixed_dtypes_round_trip(tmp_path: pathlib.Path):
@@ -118,9 +71,9 @@ def test_train_state_round_trip_and_exact_resume(
     *,
     use_typed_key: bool,
 ):
-    train_cfg = _micro_train_config()
+    train_cfg = test_utils.micro_train_config(warmup_steps=2, decay_steps=10, ema_decay=0.9)
     denoiser = denoiser_lib.ProteinDenoiser(config=train_cfg.model)
-    batch = _sample_batch(pad_len=16)
+    batch = test_utils.make_sample_batch(pad_len=16)
 
     init_rng = jax.random.key(7) if use_typed_key else jax.random.PRNGKey(7)
     template_rng = jax.random.key(0) if use_typed_key else jax.random.PRNGKey(0)

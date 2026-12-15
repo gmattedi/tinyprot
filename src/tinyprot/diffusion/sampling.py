@@ -112,8 +112,8 @@ def guided_log_probs(  # noqa: PLR0917
 
     inv_temp = jnp.float32(1.0 / temperature)
 
-    if cfg_scale == 0.0:
-        logits_uncond = _forward_logits(
+    def forward_uncond() -> jt.Float[jt.Array, "batch seq 20"]:
+        return _forward_logits(
             params,
             denoiser,
             tokens,
@@ -124,7 +124,9 @@ def guided_log_probs(  # noqa: PLR0917
             jnp.zeros_like(cond_cont_mask),
             jnp.zeros_like(cond_cat),
         )
-        return jax.nn.log_softmax(logits_uncond * inv_temp, axis=-1)
+
+    if cfg_scale == 0.0:
+        return jax.nn.log_softmax(forward_uncond() * inv_temp, axis=-1)
 
     logits_cond = _forward_logits(
         params,
@@ -140,19 +142,8 @@ def guided_log_probs(  # noqa: PLR0917
     if cfg_scale == 1.0:
         return jax.nn.log_softmax(logits_cond * inv_temp, axis=-1)
 
-    logits_uncond = _forward_logits(
-        params,
-        denoiser,
-        tokens,
-        seq_mask,
-        lengths,
-        t,
-        jnp.zeros_like(cond_cont),
-        jnp.zeros_like(cond_cont_mask),
-        jnp.zeros_like(cond_cat),
-    )
     log_p_cond = jax.nn.log_softmax(logits_cond, axis=-1)
-    log_p_uncond = jax.nn.log_softmax(logits_uncond, axis=-1)
+    log_p_uncond = jax.nn.log_softmax(forward_uncond(), axis=-1)
     guided = log_p_uncond + jnp.float32(cfg_scale) * (log_p_cond - log_p_uncond)
     return jax.nn.log_softmax(guided * inv_temp, axis=-1)
 
@@ -437,32 +428,35 @@ def _prepare_conditioning(
     return cont, cont_mask, cat
 
 
-def collate_prompts(
+def _normalize_prompts(
     prompts: Sequence[prompts_lib.PromptSpec],
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Validates prompt shapes and converts ``tokens``/``clamp_mask`` once to host arrays."""
+    normalized: list[tuple[np.ndarray, np.ndarray]] = []
+    for idx, prompt in enumerate(prompts):
+        tok = np.asarray(prompt.tokens, dtype=np.int32)
+        cmask = np.asarray(prompt.clamp_mask, dtype=bool)
+        if tok.ndim != 1 or cmask.shape != tok.shape:
+            raise ValueError(
+                f"Prompt {idx} must have matching 1D tokens and clamp_mask, "
+                f"got {tok.shape} and {cmask.shape}."
+            )
+        normalized.append((tok, cmask))
+    return normalized
+
+
+def _collate_normalized_prompts(
+    normalized: Sequence[tuple[np.ndarray, np.ndarray]],
     pad_len: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Pads ``prompts`` into ``(tokens, clamp_mask, seq_mask, residue_mask, lengths)``.
-
-    Non-residue positions (``[BOS]``, ``[EOS]``, and ``[PAD]``) are always forced
-    to ``clamp_mask = True`` so reverse diffusion never alters boundary or padding tokens.
-
-    Args:
-        prompts: Non-empty sequence of ``PromptSpec`` objects.
-        pad_len: Target static padded sequence length.
-
-    Returns:
-        Tuple of host NumPy arrays ``(initial_tokens, clamp_mask, seq_mask,
-        residue_mask, lengths)``.
-    """
-    batch_size = len(prompts)
+    """Pads pre-validated ``(tokens, clamp_mask)`` pairs to ``pad_len``."""
+    batch_size = len(normalized)
     initial_tokens = np.full((batch_size, pad_len), vocab.PAD_ID, dtype=np.int32)
     clamp_mask = np.ones((batch_size, pad_len), dtype=bool)
     seq_mask = np.zeros((batch_size, pad_len), dtype=bool)
     lengths = np.empty(batch_size, dtype=np.int32)
 
-    for idx, prompt in enumerate(prompts):
-        tok = np.asarray(prompt.tokens, dtype=np.int32)
-        cmask = np.asarray(prompt.clamp_mask, dtype=bool)
+    for idx, (tok, cmask) in enumerate(normalized):
         length = int(tok.shape[0])
         initial_tokens[idx, :length] = tok
         clamp_mask[idx, :length] = cmask
@@ -477,6 +471,26 @@ def collate_prompts(
     )
     clamp_mask = clamp_mask | (~residue_mask)
     return initial_tokens, clamp_mask, seq_mask, residue_mask, lengths
+
+
+def collate_prompts(
+    prompts: Sequence[prompts_lib.PromptSpec],
+    pad_len: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pads ``prompts`` into ``(tokens, clamp_mask, seq_mask, residue_mask, lengths)``.
+
+    Non-residue positions (``[BOS]``, ``[EOS]``, and ``[PAD]``) are always forced
+    to ``clamp_mask = True`` so reverse diffusion never alters boundary or padding tokens.
+
+    Args:
+        prompts: Sequence of ``PromptSpec`` objects.
+        pad_len: Target static padded sequence length.
+
+    Returns:
+        Tuple of host NumPy arrays ``(initial_tokens, clamp_mask, seq_mask,
+        residue_mask, lengths)``.
+    """
+    return _collate_normalized_prompts(_normalize_prompts(prompts), pad_len)
 
 
 def sample_prompts(
@@ -531,18 +545,8 @@ def sample_prompts(
     if buckets is not None and pad_len is not None:
         raise ValueError("Specify at most one of buckets or pad_len.")
 
-    token_lengths: list[int] = []
-    for idx, prompt in enumerate(prompts):
-        tok = np.asarray(prompt.tokens, dtype=np.int32)
-        cmask = np.asarray(prompt.clamp_mask, dtype=bool)
-        if tok.ndim != 1 or cmask.shape != tok.shape:
-            raise ValueError(
-                f"Prompt {idx} must have matching 1D tokens and clamp_mask, "
-                f"got {tok.shape} and {cmask.shape}."
-            )
-        token_lengths.append(int(tok.shape[0]))
-
-    max_token_len = max(token_lengths)
+    normalized = _normalize_prompts(prompts)
+    max_token_len = max(int(tok.shape[0]) for tok, _ in normalized)
     if pad_len is not None:
         if pad_len < max_token_len:
             raise ValueError(
@@ -561,8 +565,8 @@ def sample_prompts(
         )
 
     batch_size = len(prompts)
-    initial_tokens, clamp_mask, seq_mask, residue_mask, lengths = collate_prompts(
-        prompts,
+    initial_tokens, clamp_mask, seq_mask, residue_mask, lengths = _collate_normalized_prompts(
+        normalized,
         resolved_pad_len,
     )
 

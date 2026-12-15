@@ -6,89 +6,12 @@ import pathlib
 import subprocess
 import sys
 
-import pandas as pd
 import pytest
 
 from tinyprot import config as config_lib
 from tinyprot import runner
-from tinyprot.data import data_source, properties, vocab
-
-_TRAIN_SEQS: tuple[str, ...] = (
-    "MKTLLVAGKDEFWYHRACDEFGHIKLMNPQ",
-    "MKVAGKLMNPQRSTVWYACDEFGHIKLM",
-    "MDEFGHIKLMNPQRSTVWYACDEFGHIKL",
-    "MKKKKRRRRDDDDEEEEAAAALLLLVVVV",
-    "MFFFWWWYYYGGGSSSTTTNNNQQAALL",
-    "MIIILLLVVVAAACCCMMMFFFGGGSSS",
-)
-
-_EVAL_SEQS: tuple[str, ...] = (
-    "MKTLLVAGKDEFWYHRACDEFGH",
-    "MKLMNPQRSTVWYACDEFGHIKLMN",
-    "MKKKKRRRRAAAAVVVVLLLLIIII",
-    "MDDDDEEEEFFFFWWWWYYYYGGGG",
-)
-
-
-def _create_synthetic_data_dir(tmp_path: pathlib.Path) -> config_lib.DataConfig:
-    data_dir = tmp_path / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
-
-    train_props = [properties.compute_properties(seq) for seq in _TRAIN_SEQS]
-    mean = tuple(
-        float(sum(row[col] for row in train_props) / len(train_props))
-        for col in range(properties.NUM_CONT_PROPERTIES)
-    )
-    std = tuple(
-        max(
-            math.sqrt(sum((row[col] - mean[col]) ** 2 for row in train_props) / len(train_props)),
-            1e-3,
-        )
-        for col in range(properties.NUM_CONT_PROPERTIES)
-    )
-    metadata = data_source.DatasetMetadata(
-        property_stats=properties.PropertyStats(mean=mean, std=std),
-        fold_families=("PF00001", "PF00002"),
-        num_train=len(_TRAIN_SEQS),
-        num_val=len(_EVAL_SEQS),
-        num_test=len(_EVAL_SEQS),
-    )
-    metadata_path = data_dir / "metadata.json"
-    metadata.save_json(metadata_path)
-
-    def _write_split(name: str, seqs: tuple[str, ...], prefix: str) -> pathlib.Path:
-        rows = []
-        for idx, seq in enumerate(seqs):
-            fam_idx = idx % len(metadata.fold_families)
-            pfam = metadata.fold_families[fam_idx]
-            rows.append(
-                {
-                    "accession": f"{prefix}{idx:04d}",
-                    "sequence": seq,
-                    "superkingdom_id": (idx % 3) + 1,
-                    "fold_family_id": data_source.FOLD_FAMILY_OFFSET + fam_idx,
-                    "cluster_id": f"{prefix}_C{idx}",
-                    "cluster_size": 1,
-                    "all_pfam_ids": [pfam],
-                }
-            )
-        path = data_dir / f"{name}.parquet"
-        pd.DataFrame(rows).to_parquet(path, index=False)
-        return path
-
-    train_path = _write_split("train", _TRAIN_SEQS, "TR")
-    val_path = _write_split("val", _EVAL_SEQS, "VA")
-    test_path = _write_split("test", _EVAL_SEQS, "TE")
-
-    return config_lib.DataConfig(
-        train_path=train_path,
-        val_path=val_path,
-        test_path=test_path,
-        metadata_path=metadata_path,
-        buckets=(64,),
-        min_seq_len=4,
-        max_seq_len=62,
-    )
+from tinyprot.data import vocab
+from tinyprot.training import _test_utils as test_utils
 
 
 def _read_fasta(path: pathlib.Path) -> list[tuple[str, str]]:
@@ -109,26 +32,6 @@ def _read_fasta(path: pathlib.Path) -> list[tuple[str, str]]:
     if header is not None:
         records.append((header, "".join(chunks)))
     return records
-
-
-def _micro_model_config() -> config_lib.ModelConfig:
-    return config_lib.ModelConfig(
-        featurizer=config_lib.FeaturizerConfig(
-            hidden_dim=32,
-            time_embed_dim=16,
-            num_superkingdoms=5,
-            num_fold_families=8,
-        ),
-        trunk=config_lib.TrunkConfig(
-            hidden_dim=32,
-            num_layers=1,
-            num_heads=2,
-            mlp_dim=64,
-            max_seq_len=64,
-            use_bf16=False,
-            attention_impl="xla",
-        ),
-    )
 
 
 def _verify_sample_modes(
@@ -199,8 +102,8 @@ def _verify_sample_modes(
 
 
 def test_end_to_end_train_resume_eval_and_sample(tmp_path: pathlib.Path):
-    data_cfg = _create_synthetic_data_dir(tmp_path)
-    model_cfg = _micro_model_config()
+    data_cfg, _ = test_utils.create_synthetic_data_dir(tmp_path)
+    model_cfg = test_utils.micro_model_config(max_seq_len=64)
     sampling_cfg = config_lib.SamplingConfig(
         sampler=config_lib.SamplerType.REMDM,
         num_steps=3,
@@ -315,10 +218,14 @@ def test_end_to_end_train_resume_eval_and_sample(tmp_path: pathlib.Path):
 
 
 def test_run_sample_rejects_unknown_superkingdom(tmp_path: pathlib.Path):
-    data_cfg = _create_synthetic_data_dir(tmp_path)
+    data_cfg, _ = test_utils.create_synthetic_data_dir(tmp_path)
     run_cfg = config_lib.RunConfig(
         data=data_cfg,
-        train=config_lib.TrainConfig(model=_micro_model_config(), warmup_steps=1, decay_steps=2),
+        train=config_lib.TrainConfig(
+            model=test_utils.micro_model_config(max_seq_len=64),
+            warmup_steps=1,
+            decay_steps=2,
+        ),
         sampling=config_lib.SamplingConfig(num_steps=2),
         output_dir=tmp_path / "runs",
         batch_size=2,
@@ -345,11 +252,15 @@ def test_run_eval_and_sample_ignore_stale_cwd_metadata_and_preserve_test_metrics
     monkeypatch: pytest.MonkeyPatch,
 ):
     custom_root = tmp_path / "custom_exp"
-    data_cfg = _create_synthetic_data_dir(custom_root)
+    data_cfg, _ = test_utils.create_synthetic_data_dir(custom_root)
     sampling_cfg = config_lib.SamplingConfig(num_steps=2)
     run_cfg = config_lib.RunConfig(
         data=data_cfg,
-        train=config_lib.TrainConfig(model=_micro_model_config(), warmup_steps=1, decay_steps=2),
+        train=config_lib.TrainConfig(
+            model=test_utils.micro_model_config(max_seq_len=64),
+            warmup_steps=1,
+            decay_steps=2,
+        ),
         sampling=sampling_cfg,
         output_dir=custom_root / "runs",
         batch_size=2,
