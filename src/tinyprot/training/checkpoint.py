@@ -3,7 +3,7 @@
 import os
 import pathlib
 import tempfile
-from typing import cast
+from typing import Any, cast
 
 from flax import serialization
 import jax
@@ -29,54 +29,59 @@ def _encode_leaf(leaf: object) -> object:
     return leaf
 
 
+def _validate_array_leaf(
+    path_str: str,
+    kind: str,
+    restored_leaf: object,
+    expected_dtype: np.dtype[Any],
+    expected_shape: tuple[int, ...],
+) -> np.ndarray:
+    """Converts ``restored_leaf`` to a NumPy array and validates dtype and shape."""
+    raw_arr = np.asarray(restored_leaf)
+    if raw_arr.dtype != expected_dtype:
+        raise ValueError(
+            f"{kind} dtype mismatch at {path_str}: expected {expected_dtype}, got {raw_arr.dtype}."
+        )
+    if raw_arr.shape != expected_shape:
+        raise ValueError(
+            f"{kind} shape mismatch at {path_str}: expected {expected_shape}, got {raw_arr.shape}."
+        )
+    return raw_arr
+
+
 def _decode_leaf(path_str: str, template_leaf: object, restored_leaf: object) -> object:
     """Restores a deserialized leaf to match ``template_leaf`` type, dtype, and shape."""
     if _is_typed_prng_key(template_leaf):
         template_key = cast("jax.Array", template_leaf)
         expected_data = jax.random.key_data(template_key)
-        expected_dtype = np.dtype(expected_data.dtype)
-        raw_arr = np.asarray(restored_leaf)
-        if raw_arr.dtype != expected_dtype:
-            raise ValueError(
-                f"PRNG key dtype mismatch at {path_str}: expected {expected_dtype}, "
-                f"got {raw_arr.dtype}."
-            )
-        if raw_arr.shape != expected_data.shape:
-            raise ValueError(
-                f"PRNG key shape mismatch at {path_str}: expected {expected_data.shape}, "
-                f"got {raw_arr.shape}."
-            )
+        raw_arr = _validate_array_leaf(
+            path_str,
+            "PRNG key",
+            restored_leaf,
+            np.dtype(expected_data.dtype),
+            expected_data.shape,
+        )
         key_data = jnp.asarray(raw_arr, dtype=expected_data.dtype)
         return jax.random.wrap_key_data(key_data, impl=jax.random.key_impl(template_key))
 
     if isinstance(template_leaf, jax.Array):
-        expected_dtype = np.dtype(template_leaf.dtype)
-        raw_arr = np.asarray(restored_leaf)
-        if raw_arr.dtype != expected_dtype:
-            raise ValueError(
-                f"Array dtype mismatch at {path_str}: expected {expected_dtype}, "
-                f"got {raw_arr.dtype}."
-            )
-        if raw_arr.shape != template_leaf.shape:
-            raise ValueError(
-                f"Array shape mismatch at {path_str}: expected {template_leaf.shape}, "
-                f"got {raw_arr.shape}."
-            )
+        raw_arr = _validate_array_leaf(
+            path_str,
+            "Array",
+            restored_leaf,
+            np.dtype(template_leaf.dtype),
+            template_leaf.shape,
+        )
         return jnp.asarray(raw_arr, dtype=template_leaf.dtype)
 
     if isinstance(template_leaf, np.ndarray):
-        raw_arr = np.asarray(restored_leaf)
-        if raw_arr.dtype != template_leaf.dtype:
-            raise ValueError(
-                f"NumPy array dtype mismatch at {path_str}: expected {template_leaf.dtype}, "
-                f"got {raw_arr.dtype}."
-            )
-        if raw_arr.shape != template_leaf.shape:
-            raise ValueError(
-                f"NumPy array shape mismatch at {path_str}: expected {template_leaf.shape}, "
-                f"got {raw_arr.shape}."
-            )
-        return raw_arr
+        return _validate_array_leaf(
+            path_str,
+            "NumPy array",
+            restored_leaf,
+            template_leaf.dtype,
+            template_leaf.shape,
+        )
 
     return restored_leaf
 

@@ -1,6 +1,6 @@
 """Unit and integration tests for reverse discrete diffusion samplers and CFG."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import math
 from typing import Any
 
@@ -15,6 +15,7 @@ from tinyprot.data import batch as batch_lib
 from tinyprot.data import prompts as prompts_lib
 from tinyprot.data import properties, vocab
 from tinyprot.diffusion import losses, masking, sampling
+from tinyprot.model import _test_utils as model_test_utils
 from tinyprot.model import denoiser as denoiser_lib
 
 
@@ -32,24 +33,6 @@ def _tiny_denoiser(
         }
     )
     return denoiser_lib.ProteinDenoiser(config=cfg)
-
-
-def _perturb_zero_leaves(
-    params: Mapping[str, Any],
-    key: jax.Array,
-    scale: float = 0.1,
-) -> dict[str, Any]:
-    leaves, treedef = jax.tree_util.tree_flatten(params)
-    keys = jax.random.split(key, len(leaves))
-    perturbed = [
-        leaf + scale * jax.random.normal(k, leaf.shape, dtype=leaf.dtype)
-        if bool(jnp.all(leaf == 0.0))
-        else leaf
-        for leaf, k in zip(leaves, keys, strict=True)
-    ]
-    result = jax.tree_util.tree_unflatten(treedef, perturbed)
-    assert isinstance(result, Mapping)
-    return {str(k): v for k, v in result.items()}
 
 
 def _init_tiny_params(
@@ -79,7 +62,11 @@ def _init_tiny_params(
     )
     params = variables["params"]
     if perturb_zeros:
-        return _perturb_zero_leaves(params, jax.random.PRNGKey(seed + 100))
+        return model_test_utils.perturb_zero_leaves(
+            params,
+            jax.random.PRNGKey(seed + 100),
+            scale=0.1,
+        )
     return params
 
 
@@ -129,54 +116,32 @@ def test_guided_log_probs_exact_cfg_formula_temperature_and_pass_counts(
     log_p_cond = jax.nn.log_softmax(raw_cond, axis=-1)
     log_p_uncond = jax.nn.log_softmax(raw_uncond, axis=-1)
 
-    # cfg_scale == 0.0 -> unconditional.
-    out_w0 = sampling.guided_log_probs(
-        params,
-        model,
-        tokens,
-        seq_mask,
-        lengths,
-        t,
-        cond_cont,
-        cond_cont_mask,
-        cond_cat,
-        cfg_scale=0.0,
-        temperature=1.0,
-    )
+    def call_guided(cfg_scale: float, temperature: float = 1.0) -> jax.Array:
+        return sampling.guided_log_probs(
+            params,
+            model,
+            tokens,
+            seq_mask,
+            lengths,
+            t,
+            cond_cont,
+            cond_cont_mask,
+            cond_cat,
+            cfg_scale=cfg_scale,
+            temperature=temperature,
+        )
+
+    # cfg_scale == 0.0 -> unconditional; cfg_scale == 1.0 -> conditional.
+    out_w0 = call_guided(cfg_scale=0.0)
     assert np.allclose(np.asarray(out_w0), np.asarray(log_p_uncond), atol=1e-5)
 
-    # cfg_scale == 1.0 -> conditional.
-    out_w1 = sampling.guided_log_probs(
-        params,
-        model,
-        tokens,
-        seq_mask,
-        lengths,
-        t,
-        cond_cont,
-        cond_cont_mask,
-        cond_cat,
-        cfg_scale=1.0,
-        temperature=1.0,
-    )
+    out_w1 = call_guided(cfg_scale=1.0)
     assert np.allclose(np.asarray(out_w1), np.asarray(log_p_cond), atol=1e-5)
 
     # cfg_scale == 1.5 with temperature == 0.8 -> exact log-prob interpolation + temperature.
     temperature = 0.8
     cfg_scale = 1.5
-    out_guided = sampling.guided_log_probs(
-        params,
-        model,
-        tokens,
-        seq_mask,
-        lengths,
-        t,
-        cond_cont,
-        cond_cont_mask,
-        cond_cat,
-        cfg_scale=cfg_scale,
-        temperature=temperature,
-    )
+    out_guided = call_guided(cfg_scale=cfg_scale, temperature=temperature)
     expected = jax.nn.log_softmax(
         (log_p_uncond + cfg_scale * (log_p_cond - log_p_uncond)) / temperature,
         axis=-1,
@@ -186,32 +151,8 @@ def test_guided_log_probs_exact_cfg_formula_temperature_and_pass_counts(
     assert np.allclose(np.asarray(jnp.sum(jnp.exp(out_guided), axis=-1)), 1.0, atol=1e-5)
 
     # Temperature scaling on 1-pass cases sharpens for tau < 1 and flattens for tau > 1.
-    out_cold = sampling.guided_log_probs(
-        params,
-        model,
-        tokens,
-        seq_mask,
-        lengths,
-        t,
-        cond_cont,
-        cond_cont_mask,
-        cond_cat,
-        cfg_scale=1.0,
-        temperature=0.5,
-    )
-    out_hot = sampling.guided_log_probs(
-        params,
-        model,
-        tokens,
-        seq_mask,
-        lengths,
-        t,
-        cond_cont,
-        cond_cont_mask,
-        cond_cat,
-        cfg_scale=1.0,
-        temperature=2.0,
-    )
+    out_cold = call_guided(cfg_scale=1.0, temperature=0.5)
+    out_hot = call_guided(cfg_scale=1.0, temperature=2.0)
     assert np.allclose(
         np.asarray(out_cold),
         np.asarray(jax.nn.log_softmax(raw_cond / 0.5, axis=-1)),
@@ -242,47 +183,10 @@ def test_guided_log_probs_exact_cfg_formula_temperature_and_pass_counts(
 
     monkeypatch.setattr(sampling, "_forward_logits", _counting_forward)
 
-    sampling.guided_log_probs(
-        params,
-        model,
-        tokens,
-        seq_mask,
-        lengths,
-        t,
-        cond_cont,
-        cond_cont_mask,
-        cond_cat,
-        cfg_scale=0.0,
-    )
-    assert call_count == 1
-    call_count = 0
-    sampling.guided_log_probs(
-        params,
-        model,
-        tokens,
-        seq_mask,
-        lengths,
-        t,
-        cond_cont,
-        cond_cont_mask,
-        cond_cat,
-        cfg_scale=1.0,
-    )
-    assert call_count == 1
-    call_count = 0
-    sampling.guided_log_probs(
-        params,
-        model,
-        tokens,
-        seq_mask,
-        lengths,
-        t,
-        cond_cont,
-        cond_cont_mask,
-        cond_cat,
-        cfg_scale=1.5,
-    )
-    assert call_count == 2
+    for scale, expected_passes in ((0.0, 1), (1.0, 1), (1.5, 2)):
+        call_count = 0
+        call_guided(cfg_scale=scale)
+        assert call_count == expected_passes
 
 
 @pytest.mark.parametrize(
@@ -505,21 +409,10 @@ def test_jit_determinism_and_stochastic_diversity(sampler_type: config_lib.Sampl
     model = _tiny_denoiser()
     params = _init_tiny_params(model, pad_len=20, seed=31)
     prompt = prompts_lib.de_novo_prompt(16)
-    pad_len = 20
-
-    initial_tokens = np.full((2, pad_len), vocab.PAD_ID, dtype=np.int32)
-    initial_tokens[:, : prompt.tokens.shape[0]] = prompt.tokens
-    clamp_mask = np.ones((2, pad_len), dtype=bool)
-    clamp_mask[:, : prompt.clamp_mask.shape[0]] = prompt.clamp_mask
-    seq_mask = np.zeros((2, pad_len), dtype=bool)
-    seq_mask[:, : prompt.tokens.shape[0]] = True
-    residue_mask = (
-        seq_mask
-        & (initial_tokens != vocab.BOS_ID)
-        & (initial_tokens != vocab.EOS_ID)
-        & (initial_tokens != vocab.PAD_ID)
+    initial_tokens, clamp_mask, seq_mask, residue_mask, lengths = sampling.collate_prompts(
+        [prompt, prompt],
+        pad_len=20,
     )
-    lengths = jnp.array([18, 18], dtype=jnp.int32)
     cond_cont = jnp.zeros((2, 6), dtype=jnp.float32)
     cond_cont_mask = jnp.zeros((2, 6), dtype=bool)
     cond_cat = jnp.zeros((2, 2), dtype=jnp.int32)
@@ -532,72 +425,32 @@ def test_jit_determinism_and_stochastic_diversity(sampler_type: config_lib.Sampl
         cfg_scale=0.0,
         remask_rate=0.2,
     )
-
     jitted = jax.jit(
         sampling.sample_tokens,
         static_argnames=("denoiser", "noise_config", "sampling_config"),
     )
 
-    eager_out = sampling.sample_tokens(
-        params,
-        model,
-        jax.random.PRNGKey(77),
-        jnp.asarray(initial_tokens),
-        jnp.asarray(clamp_mask),
-        jnp.asarray(seq_mask),
-        jnp.asarray(residue_mask),
-        lengths,
-        cond_cont,
-        cond_cont_mask,
-        cond_cat,
-        noise_cfg,
-        sampling_cfg,
-    )
-    jit_out_1 = jitted(
-        params,
-        model,
-        jax.random.PRNGKey(77),
-        jnp.asarray(initial_tokens),
-        jnp.asarray(clamp_mask),
-        jnp.asarray(seq_mask),
-        jnp.asarray(residue_mask),
-        lengths,
-        cond_cont,
-        cond_cont_mask,
-        cond_cat,
-        noise_cfg,
-        sampling_cfg,
-    )
-    jit_out_2 = jitted(
-        params,
-        model,
-        jax.random.PRNGKey(77),
-        jnp.asarray(initial_tokens),
-        jnp.asarray(clamp_mask),
-        jnp.asarray(seq_mask),
-        jnp.asarray(residue_mask),
-        lengths,
-        cond_cont,
-        cond_cont_mask,
-        cond_cat,
-        noise_cfg,
-        sampling_cfg,
-    )
-    diff_key_out = jitted(
-        params,
-        model,
-        jax.random.PRNGKey(78),
-        jnp.asarray(initial_tokens),
-        jnp.asarray(clamp_mask),
-        jnp.asarray(seq_mask),
-        jnp.asarray(residue_mask),
-        lengths,
-        cond_cont,
-        cond_cont_mask,
-        cond_cat,
-        noise_cfg,
-        sampling_cfg,
-    )
+    def run_sampler(fn: Callable[..., jax.Array], seed: int) -> jax.Array:
+        return fn(
+            params,
+            model,
+            jax.random.PRNGKey(seed),
+            jnp.asarray(initial_tokens),
+            jnp.asarray(clamp_mask),
+            jnp.asarray(seq_mask),
+            jnp.asarray(residue_mask),
+            jnp.asarray(lengths),
+            cond_cont,
+            cond_cont_mask,
+            cond_cat,
+            noise_cfg,
+            sampling_cfg,
+        )
+
+    eager_out = run_sampler(sampling.sample_tokens, 77)
+    jit_out_1 = run_sampler(jitted, 77)
+    jit_out_2 = run_sampler(jitted, 77)
+    diff_key_out = run_sampler(jitted, 78)
 
     assert np.array_equal(np.asarray(eager_out), np.asarray(jit_out_1))
     assert np.array_equal(np.asarray(jit_out_1), np.asarray(jit_out_2))

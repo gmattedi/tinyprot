@@ -57,13 +57,43 @@ class _EvalKernels:
     uncond_sampler: Callable[..., jt.Int[jt.Array, "batch seq"]]
 
 
-def _split_variables_and_params(
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class _EvalContext:
+    """Shared parameters, compiled kernels, and batching config for one eval run."""
+
+    denoiser: denoiser_lib.ProteinDenoiser
+    variables: Mapping[str, Any]
+    raw_params: Mapping[str, Any]
+    kernels: _EvalKernels
+    buckets: tuple[int, ...]
+    batch_size: int
+
+    @property
+    def max_aa_len(self) -> int:
+        """Maximum canonical AA sequence length fitting both ``denoiser`` and ``buckets``."""
+        return min(self.denoiser.config.trunk.max_seq_len, self.buckets[-1]) - 2
+
+
+def _make_eval_context(
     params: Mapping[str, Any],
-) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
-    """Normalizes either a Flax VariableDict ``{"params": ...}`` or raw params dict."""
+    denoiser: denoiser_lib.ProteinDenoiser,
+    kernels: _EvalKernels,
+    buckets: Sequence[int],
+    batch_size: int,
+) -> _EvalContext:
+    """Normalizes ``params``/``buckets`` into a reusable ``_EvalContext``."""
     if "params" in params and isinstance(params["params"], Mapping):
-        return params, params["params"]
-    return {"params": params}, params
+        variables, raw_params = params, params["params"]
+    else:
+        variables, raw_params = {"params": params}, params
+    return _EvalContext(
+        denoiser=denoiser,
+        variables=variables,
+        raw_params=raw_params,
+        kernels=kernels,
+        buckets=config_lib.validate_buckets(buckets),
+        batch_size=batch_size,
+    )
 
 
 def _safe_exp(value: float) -> float:
@@ -73,14 +103,6 @@ def _safe_exp(value: float) -> float:
     if value > _MAX_EXP_NLL:
         return float("inf")
     return math.exp(value)
-
-
-def _max_aa_len(
-    denoiser: denoiser_lib.ProteinDenoiser,
-    buckets: Sequence[int],
-) -> int:
-    """Returns the max AA sequence length fitting both ``denoiser`` and ``buckets``."""
-    return min(denoiser.config.trunk.max_seq_len, max(buckets)) - 2
 
 
 def _apply_cond_mode(
@@ -272,8 +294,38 @@ def _draw_dataset_indices(rng: jt.Array, dataset_len: int, count: int) -> np.nda
     return np_rng.choice(dataset_len, size=count, replace=count > dataset_len)
 
 
+def _iter_eval_batches(
+    ctx: _EvalContext,
+    dataset: data_source.ProteinDataset,
+) -> list[batch_lib.ProteinBatch]:
+    """Materializes deterministic non-shuffled bucketed evaluation batches."""
+    return list(
+        data_source.BucketBatchIterator(
+            dataset,
+            batch_size=ctx.batch_size,
+            buckets=ctx.buckets,
+            shuffle=False,
+        )
+    )
+
+
+def _de_novo_prompts_for_indices(
+    dataset: data_source.ProteinDataset,
+    indices: Sequence[int] | np.ndarray,
+    max_aa_len: int,
+) -> list[prompts_lib.PromptSpec]:
+    """Builds length-capped de novo prompts matching ``dataset`` lengths at ``indices``."""
+    return [
+        prompts_lib.de_novo_prompt(
+            min(len(dataset.sequences[int(idx)]), max_aa_len),
+            max_seq_len=max_aa_len,
+        )
+        for idx in indices
+    ]
+
+
 def _sample_prompts_batched(
-    raw_params: Mapping[str, Any],
+    ctx: _EvalContext,
     jit_sampler: Callable[..., jt.Int[jt.Array, "batch seq"]],
     rng: jt.Array,
     prompts: Sequence[prompts_lib.PromptSpec],
@@ -281,29 +333,26 @@ def _sample_prompts_batched(
     cond_cont: np.ndarray,
     cond_cont_mask: np.ndarray,
     cond_cat: np.ndarray,
-    buckets: Sequence[int],
-    batch_size: int,
 ) -> list[str]:
     """Samples prompts in bucketed batches and returns decoded sequences in input order."""
     if not prompts:
         return []
 
-    validated_buckets = config_lib.validate_buckets(buckets)
-    grouped: dict[int, list[int]] = {bucket: [] for bucket in validated_buckets}
+    grouped: dict[int, list[int]] = {bucket: [] for bucket in ctx.buckets}
     for idx, prompt in enumerate(prompts):
-        bucket_len = batch_lib.select_bucket(int(prompt.tokens.shape[0]), validated_buckets)
+        bucket_len = batch_lib.select_bucket(int(prompt.tokens.shape[0]), ctx.buckets)
         grouped[bucket_len].append(idx)
 
     decoded: list[str] = [""] * len(prompts)
     chunk_counter = 0
     for bucket_len, indices in grouped.items():
-        pad_remainder = len(indices) > batch_size
-        for start in range(0, len(indices), batch_size):
-            chunk_indices = indices[start : start + batch_size]
+        pad_remainder = len(indices) > ctx.batch_size
+        for start in range(0, len(indices), ctx.batch_size):
+            chunk_indices = indices[start : start + ctx.batch_size]
             real_count = len(chunk_indices)
             padded_indices = (
-                chunk_indices + [chunk_indices[-1]] * (batch_size - real_count)
-                if pad_remainder and real_count < batch_size
+                chunk_indices + [chunk_indices[-1]] * (ctx.batch_size - real_count)
+                if pad_remainder and real_count < ctx.batch_size
                 else chunk_indices
             )
             chunk_prompts = [prompts[idx] for idx in padded_indices]
@@ -316,7 +365,7 @@ def _sample_prompts_batched(
             chunk_rng = jax.random.fold_in(rng, chunk_counter)
             chunk_counter += 1
             final_tokens = jit_sampler(
-                raw_params,
+                ctx.raw_params,
                 chunk_rng,
                 jnp.asarray(initial_tokens, dtype=jnp.int32),
                 clamp_mask=jnp.asarray(clamp_mask, dtype=bool),
@@ -334,10 +383,29 @@ def _sample_prompts_batched(
     return decoded
 
 
+def _sample_from_dataset(
+    ctx: _EvalContext,
+    dataset: data_source.ProteinDataset,
+    indices: Sequence[int] | np.ndarray,
+    prompts: Sequence[prompts_lib.PromptSpec],
+    rng: jt.Array,
+) -> list[str]:
+    """Samples ``prompts`` conditioned on the ``dataset`` targets at ``indices``."""
+    idx_arr = np.asarray(indices, dtype=np.int64)
+    return _sample_prompts_batched(
+        ctx,
+        ctx.kernels.cond_sampler,
+        rng,
+        prompts,
+        cond_cont=dataset.cond_cont[idx_arr],
+        cond_cont_mask=dataset.cond_cont_mask[idx_arr],
+        cond_cat=dataset.cond_cat[idx_arr],
+    )
+
+
 def _evaluate_nelbo_modes(
-    variables: Mapping[str, Any],
+    ctx: _EvalContext,
     batches: Sequence[batch_lib.ProteinBatch],
-    kernels: _EvalKernels,
     rng: jt.Array,
     *,
     modes: Sequence[_CondMode],
@@ -352,7 +420,7 @@ def _evaluate_nelbo_modes(
             batch_rng = jax.random.fold_in(draw_rng, batch_idx)
             for mode in modes:
                 ablated = _apply_cond_mode(batch, mode)
-                nll_sum, count = kernels.nelbo_batch(variables, ablated, batch_rng)
+                nll_sum, count = ctx.kernels.nelbo_batch(ctx.variables, ablated, batch_rng)
                 nll_sums[mode] += float(nll_sum)
                 counts[mode] += int(count)
     return {
@@ -362,9 +430,8 @@ def _evaluate_nelbo_modes(
 
 
 def _evaluate_fixed_t_accuracy(
-    variables: Mapping[str, Any],
+    ctx: _EvalContext,
     batches: Sequence[batch_lib.ProteinBatch],
-    kernels: _EvalKernels,
     rng: jt.Array,
 ) -> dict[str, float]:
     """Computes masked recovery accuracy at fixed noise levels ``t in {0.15, 0.50, 0.85}``."""
@@ -376,7 +443,9 @@ def _evaluate_fixed_t_accuracy(
         total_masked = 0
         for batch_idx, batch in enumerate(batches):
             batch_rng = jax.random.fold_in(level_rng, batch_idx)
-            correct, masked = kernels.fixed_t_acc_batch(variables, batch, batch_rng, t_scalar)
+            correct, masked = ctx.kernels.fixed_t_acc_batch(
+                ctx.variables, batch, batch_rng, t_scalar
+            )
             total_correct += int(correct)
             total_masked += int(masked)
         results[metric_name] = total_correct / float(total_masked) if total_masked > 0 else 0.0
@@ -399,9 +468,8 @@ def _make_span_mask(
 
 
 def _evaluate_span_likelihoods(
-    variables: Mapping[str, Any],
+    ctx: _EvalContext,
     batches: Sequence[batch_lib.ProteinBatch],
-    kernels: _EvalKernels,
     frac: float,
     *,
     include_pct_suffix: bool = False,
@@ -417,8 +485,8 @@ def _evaluate_span_likelihoods(
         pos1_count_total = 0
         for batch in batches:
             active_mask = _make_span_mask(batch, mode, frac)
-            ce_sum, num_tok, num_correct, pos1_correct, pos1_count = kernels.span_eval_batch(
-                variables,
+            ce_sum, num_tok, num_correct, pos1_correct, pos1_count = ctx.kernels.span_eval_batch(
+                ctx.variables,
                 batch,
                 active_mask,
             )
@@ -438,20 +506,16 @@ def _evaluate_span_likelihoods(
 
 
 def _sample_cond_and_uncond(
-    raw_params: Mapping[str, Any],
-    denoiser: denoiser_lib.ProteinDenoiser,
+    ctx: _EvalContext,
     dataset: data_source.ProteinDataset,
-    *,
-    kernels: _EvalKernels,
     rng: jt.Array,
-    buckets: Sequence[int],
-    batch_size: int,
+    *,
     num_cond_samples: int,
     num_uncond_samples: int,
 ) -> tuple[list[str], list[str], dict[str, float]]:
     """Generates conditioned and unconditional de novo samples and computes metrics."""
-    max_aa_len = _max_aa_len(denoiser, buckets)
-    num_cont = denoiser.config.featurizer.num_cont_props
+    max_aa_len = ctx.max_aa_len
+    num_cont = ctx.denoiser.config.featurizer.num_cont_props
     rng_cond_idx, rng_cond_samp, rng_uncond_idx, rng_uncond_samp = jax.random.split(rng, 4)
 
     cond_seqs: list[str] = []
@@ -459,47 +523,23 @@ def _sample_cond_and_uncond(
     cond_target_mask: np.ndarray | None = None
     if num_cond_samples > 0:
         cond_indices = _draw_dataset_indices(rng_cond_idx, len(dataset), num_cond_samples)
-        cond_prompts = [
-            prompts_lib.de_novo_prompt(
-                min(len(dataset.sequences[int(idx)]), max_aa_len),
-                max_seq_len=max_aa_len,
-            )
-            for idx in cond_indices
-        ]
-        cond_seqs = _sample_prompts_batched(
-            raw_params,
-            kernels.cond_sampler,
-            rng_cond_samp,
-            cond_prompts,
-            cond_cont=dataset.cond_cont[cond_indices],
-            cond_cont_mask=dataset.cond_cont_mask[cond_indices],
-            cond_cat=dataset.cond_cat[cond_indices],
-            buckets=buckets,
-            batch_size=batch_size,
-        )
+        cond_prompts = _de_novo_prompts_for_indices(dataset, cond_indices, max_aa_len)
+        cond_seqs = _sample_from_dataset(ctx, dataset, cond_indices, cond_prompts, rng_cond_samp)
         cond_target_props = dataset.raw_properties[cond_indices]
         cond_target_mask = dataset.cond_cont_mask[cond_indices]
 
     uncond_seqs: list[str] = []
     if num_uncond_samples > 0:
         uncond_indices = _draw_dataset_indices(rng_uncond_idx, len(dataset), num_uncond_samples)
-        uncond_prompts = [
-            prompts_lib.de_novo_prompt(
-                min(len(dataset.sequences[int(idx)]), max_aa_len),
-                max_seq_len=max_aa_len,
-            )
-            for idx in uncond_indices
-        ]
+        uncond_prompts = _de_novo_prompts_for_indices(dataset, uncond_indices, max_aa_len)
         uncond_seqs = _sample_prompts_batched(
-            raw_params,
-            kernels.uncond_sampler,
+            ctx,
+            ctx.kernels.uncond_sampler,
             rng_uncond_samp,
             uncond_prompts,
             cond_cont=np.zeros((num_uncond_samples, num_cont), dtype=np.float32),
             cond_cont_mask=np.zeros((num_uncond_samples, num_cont), dtype=bool),
             cond_cat=np.zeros((num_uncond_samples, 2), dtype=np.int32),
-            buckets=buckets,
-            batch_size=batch_size,
         )
 
     gen_metrics: dict[str, float] = {}
@@ -517,10 +557,8 @@ def _sample_cond_and_uncond(
         )
         for key, value in cond_summary.items():
             is_fidelity = key == "r2_mean" or key.startswith(_FIDELITY_KEY_PREFIXES)
-            if not uncond_seqs or is_fidelity:
-                gen_metrics[f"gen/{key}"] = value
-            else:
-                gen_metrics[f"gen_cond/{key}"] = value
+            prefix = "gen" if not uncond_seqs or is_fidelity else "gen_cond"
+            gen_metrics[f"{prefix}/{key}"] = value
 
     return cond_seqs, uncond_seqs, gen_metrics
 
@@ -552,17 +590,13 @@ def _primary_pfam_for_example(
 
 
 def _evaluate_family_retrieval(
-    raw_params: Mapping[str, Any],
-    denoiser: denoiser_lib.ProteinDenoiser,
-    cond_sampler: Callable[..., jt.Int[jt.Array, "batch seq"]],
+    ctx: _EvalContext,
     *,
     train_dataset: data_source.ProteinDataset,
     test_dataset: data_source.ProteinDataset,
     metadata: data_source.DatasetMetadata,
     ref_db: retrieval.ReferenceDatabase,
     rng: jt.Array,
-    buckets: Sequence[int],
-    batch_size: int,
     samples_per_family: int,
     retrieval_cpus: int,
 ) -> dict[str, float]:
@@ -570,8 +604,8 @@ def _evaluate_family_retrieval(
     if samples_per_family <= 0 or not metadata.fold_families:
         return {}
 
-    max_aa_len = _max_aa_len(denoiser, buckets)
-    num_cont = denoiser.config.featurizer.num_cont_props
+    max_aa_len = ctx.max_aa_len
+    num_cont = ctx.denoiser.config.featurizer.num_cont_props
     seed = int(jax.random.bits(jax.random.fold_in(rng, 0), dtype=jnp.uint32))
     np_rng = np.random.default_rng(seed)
 
@@ -593,14 +627,11 @@ def _evaluate_family_retrieval(
         train_matches = np.flatnonzero(train_fam_ids == fam_id)
         test_matches = np.flatnonzero(test_fam_ids == fam_id)
         if train_matches.size > 0:
-            source_ds = train_dataset
-            pool = train_matches
+            source_ds, pool = train_dataset, train_matches
         elif test_matches.size > 0:
-            source_ds = test_dataset
-            pool = test_matches
+            source_ds, pool = test_dataset, test_matches
         else:
-            source_ds = test_dataset
-            pool = np.arange(len(test_dataset))
+            source_ds, pool = test_dataset, np.arange(len(test_dataset))
 
         chosen = np_rng.choice(
             pool,
@@ -623,15 +654,13 @@ def _evaluate_family_retrieval(
             target_superkingdoms.append(sk_id if sk_id > 0 else None)
 
     generated = _sample_prompts_batched(
-        raw_params,
-        cond_sampler,
+        ctx,
+        ctx.kernels.cond_sampler,
         jax.random.fold_in(rng, 1),
         family_prompts,
         cond_cont=np.stack(cond_cont_rows, axis=0),
         cond_cont_mask=np.stack(cond_mask_rows, axis=0),
         cond_cat=np.stack(cond_cat_rows, axis=0),
-        buckets=buckets,
-        batch_size=batch_size,
     )
     ret_metrics = retrieval.phmmer_novelty_and_retrieval(
         generated,
@@ -677,16 +706,38 @@ def _build_span_prompts(
     return prompt_specs, active_res_masks, splice_positions
 
 
+def _score_span_completions(
+    orig_seqs: Sequence[str],
+    completed: Sequence[str],
+    active_masks: Sequence[np.ndarray],
+) -> tuple[float, float]:
+    """Computes ``(clamp_integrity, span_recovery_id)`` over completed span samples."""
+    clamped_total = 0
+    clamped_matches = 0
+    active_total = 0
+    active_matches = 0
+    for orig, comp, active_res in zip(orig_seqs, completed, active_masks, strict=True):
+        same_len = len(comp) == len(orig)
+        for pos, is_active in enumerate(active_res.tolist()):
+            same = same_len and comp[pos] == orig[pos]
+            if is_active:
+                active_total += 1
+                active_matches += int(same)
+            else:
+                clamped_total += 1
+                clamped_matches += int(same)
+    clamp_integrity = clamped_matches / float(clamped_total) if clamped_total > 0 else 1.0
+    span_recovery_id = active_matches / float(active_total) if active_total > 0 else 0.0
+    return clamp_integrity, span_recovery_id
+
+
 def _evaluate_inpaint_outpaint_sampling(
-    raw_params: Mapping[str, Any],
-    cond_sampler: Callable[..., jt.Int[jt.Array, "batch seq"]],
+    ctx: _EvalContext,
     test_dataset: data_source.ProteinDataset,
     metadata: data_source.DatasetMetadata,
     *,
     ref_db: retrieval.ReferenceDatabase | None,
     rng: jt.Array,
-    buckets: Sequence[int],
-    batch_size: int,
     num_inpaint_samples: int,
     retrieval_cpus: int,
 ) -> dict[str, float]:
@@ -699,7 +750,6 @@ def _evaluate_inpaint_outpaint_sampling(
     indices = _draw_dataset_indices(rng_idx, len(test_dataset), n_eval).tolist()
     orig_seqs = [test_dataset.sequences[idx] for idx in indices]
     orig_pfams = [_primary_pfam_for_example(test_dataset, metadata, idx) for idx in indices]
-    idx_arr = np.asarray(indices, dtype=np.int64)
 
     results: dict[str, float] = {}
     agg_clamp: list[float] = []
@@ -714,35 +764,16 @@ def _evaluate_inpaint_outpaint_sampling(
             mode,
             _TEST_INPAINT_SAMPLE_FRAC,
         )
-        completed = _sample_prompts_batched(
-            raw_params,
-            cond_sampler,
-            jax.random.fold_in(rng_modes, mode_idx),
+        completed = _sample_from_dataset(
+            ctx,
+            test_dataset,
+            indices,
             span_prompts,
-            cond_cont=test_dataset.cond_cont[idx_arr],
-            cond_cont_mask=test_dataset.cond_cont_mask[idx_arr],
-            cond_cat=test_dataset.cond_cat[idx_arr],
-            buckets=buckets,
-            batch_size=batch_size,
+            jax.random.fold_in(rng_modes, mode_idx),
         )
-
-        clamped_total = 0
-        clamped_matches = 0
-        active_total = 0
-        active_matches = 0
-        for orig, comp, active_res in zip(orig_seqs, completed, active_masks, strict=True):
-            same_len = len(comp) == len(orig)
-            for pos, is_active in enumerate(active_res.tolist()):
-                same = same_len and comp[pos] == orig[pos]
-                if is_active:
-                    active_total += 1
-                    active_matches += int(same)
-                else:
-                    clamped_total += 1
-                    clamped_matches += int(same)
-
-        clamp_integrity = clamped_matches / float(clamped_total) if clamped_total > 0 else 1.0
-        span_recovery_id = active_matches / float(active_total) if active_total > 0 else 0.0
+        clamp_integrity, span_recovery_id = _score_span_completions(
+            orig_seqs, completed, active_masks
+        )
         seam_jsd = metrics.junction_2mer_jsd(completed, test_dataset.sequences, splice_positions)
 
         results[f"inpaint_sample/{mode}_clamp_integrity"] = clamp_integrity
@@ -772,15 +803,11 @@ def _evaluate_inpaint_outpaint_sampling(
 
 
 def _evaluate_diversity(
-    raw_params: Mapping[str, Any],
-    denoiser: denoiser_lib.ProteinDenoiser,
-    cond_sampler: Callable[..., jt.Int[jt.Array, "batch seq"]],
+    ctx: _EvalContext,
     test_dataset: data_source.ProteinDataset,
     uncond_seqs: Sequence[str],
     *,
     rng: jt.Array,
-    buckets: Sequence[int],
-    batch_size: int,
     num_within_cond_targets: int,
     within_cond_k: int,
 ) -> dict[str, float]:
@@ -801,29 +828,14 @@ def _evaluate_diversity(
     if n_targets <= 0 or within_cond_k < _MIN_WITHIN_COND_K:
         return results
 
-    max_aa_len = _max_aa_len(denoiser, buckets)
     rng_idx, rng_cond, rng_inpaint = jax.random.split(rng, 3)
     target_indices = _draw_dataset_indices(rng_idx, len(test_dataset), n_targets).tolist()
+    repeated_indices = np.repeat(np.asarray(target_indices, dtype=np.int64), within_cond_k)
 
     # Within-condition de novo diversity (n_targets * K).
-    repeated_indices = np.repeat(np.asarray(target_indices, dtype=np.int64), within_cond_k)
-    cond_prompts = [
-        prompts_lib.de_novo_prompt(
-            min(len(test_dataset.sequences[int(idx)]), max_aa_len),
-            max_seq_len=max_aa_len,
-        )
-        for idx in repeated_indices
-    ]
-    cond_group_seqs = _sample_prompts_batched(
-        raw_params,
-        cond_sampler,
-        rng_cond,
-        cond_prompts,
-        cond_cont=test_dataset.cond_cont[repeated_indices],
-        cond_cont_mask=test_dataset.cond_cont_mask[repeated_indices],
-        cond_cat=test_dataset.cond_cat[repeated_indices],
-        buckets=buckets,
-        batch_size=batch_size,
+    cond_prompts = _de_novo_prompts_for_indices(test_dataset, repeated_indices, ctx.max_aa_len)
+    cond_group_seqs = _sample_from_dataset(
+        ctx, test_dataset, repeated_indices, cond_prompts, rng_cond
     )
     within_pw_ids = [
         retrieval.pairwise_identity_diversity(
@@ -842,16 +854,8 @@ def _evaluate_diversity(
         _TEST_INPAINT_SAMPLE_FRAC,
     )
     repeated_span_prompts = [p for p in base_prompts for _ in range(within_cond_k)]
-    inpaint_group_seqs = _sample_prompts_batched(
-        raw_params,
-        cond_sampler,
-        rng_inpaint,
-        repeated_span_prompts,
-        cond_cont=test_dataset.cond_cont[repeated_indices],
-        cond_cont_mask=test_dataset.cond_cont_mask[repeated_indices],
-        cond_cat=test_dataset.cond_cat[repeated_indices],
-        buckets=buckets,
-        batch_size=batch_size,
+    inpaint_group_seqs = _sample_from_dataset(
+        ctx, test_dataset, repeated_indices, repeated_span_prompts, rng_inpaint
     )
     entropies = [
         metrics.positional_entropy(
@@ -883,21 +887,13 @@ def _evaluate_validation_with_kernels(
     if num_cond_samples < 0 or num_uncond_samples < 0:
         raise ValueError("num_cond_samples and num_uncond_samples must be non-negative.")
 
-    variables, raw_params = _split_variables_and_params(params)
-    batches = list(
-        data_source.BucketBatchIterator(
-            val_dataset,
-            batch_size=batch_size,
-            buckets=buckets,
-            shuffle=False,
-        )
-    )
+    ctx = _make_eval_context(params, denoiser, kernels, buckets, batch_size)
+    batches = _iter_eval_batches(ctx, val_dataset)
     rng_nelbo, rng_acc, rng_sample = jax.random.split(rng, 3)
 
     nelbo = _evaluate_nelbo_modes(
-        variables,
+        ctx,
         batches,
-        kernels,
         rng_nelbo,
         modes=("full", "uncond"),
         num_t_draws=num_t_draws,
@@ -911,12 +907,11 @@ def _evaluate_validation_with_kernels(
         "ppl_uncond": _safe_exp(nll_uncond),
         "delta_nll_cond": nll_uncond - nll_cond,
     }
-    results.update(_evaluate_fixed_t_accuracy(variables, batches, kernels, rng_acc))
+    results.update(_evaluate_fixed_t_accuracy(ctx, batches, rng_acc))
     results.update(
         _evaluate_span_likelihoods(
-            variables,
+            ctx,
             batches,
-            kernels,
             frac=_VAL_SPAN_FRAC,
             include_pct_suffix=False,
         )
@@ -924,13 +919,9 @@ def _evaluate_validation_with_kernels(
 
     if num_cond_samples > 0 or num_uncond_samples > 0:
         _, _, gen_metrics = _sample_cond_and_uncond(
-            raw_params,
-            denoiser,
+            ctx,
             val_dataset,
-            kernels=kernels,
-            rng=rng_sample,
-            buckets=buckets,
-            batch_size=batch_size,
+            rng_sample,
             num_cond_samples=num_cond_samples,
             num_uncond_samples=num_uncond_samples,
         )
@@ -1096,23 +1087,14 @@ def evaluate_test(  # noqa: PLR0917
     if run_retrieval and train_dataset is None:
         raise ValueError("train_dataset must be provided when run_retrieval=True.")
 
-    variables, raw_params = _split_variables_and_params(params)
     kernels = _build_eval_kernels(denoiser, noise_config, sampling_config)
-
-    batches = list(
-        data_source.BucketBatchIterator(
-            test_dataset,
-            batch_size=batch_size,
-            buckets=buckets,
-            shuffle=False,
-        )
-    )
+    ctx = _make_eval_context(params, denoiser, kernels, buckets, batch_size)
+    batches = _iter_eval_batches(ctx, test_dataset)
     rng_nelbo, rng_acc, rng_sample, rng_fam, rng_inpaint, rng_div = jax.random.split(rng, 6)
 
     nelbo = _evaluate_nelbo_modes(
-        variables,
+        ctx,
         batches,
-        kernels,
         rng_nelbo,
         modes=("uncond", "physchem_only", "family_only", "full"),
         num_t_draws=num_t_draws,
@@ -1135,35 +1117,29 @@ def evaluate_test(  # noqa: PLR0917
         "ppl_full_cond": _safe_exp(nll_full),
         "delta_nll_full_cond": nll_uncond - nll_full,
     }
-    results.update(_evaluate_fixed_t_accuracy(variables, batches, kernels, rng_acc))
+    results.update(_evaluate_fixed_t_accuracy(ctx, batches, rng_acc))
 
     for frac in inpaint_fracs:
         results.update(
             _evaluate_span_likelihoods(
-                variables,
+                ctx,
                 batches,
-                kernels,
                 frac=frac,
                 include_pct_suffix=True,
             )
         )
 
     cond_seqs, uncond_seqs, gen_metrics = _sample_cond_and_uncond(
-        raw_params,
-        denoiser,
+        ctx,
         test_dataset,
-        kernels=kernels,
-        rng=rng_sample,
-        buckets=buckets,
-        batch_size=batch_size,
+        rng_sample,
         num_cond_samples=num_cond_samples,
         num_uncond_samples=num_uncond_samples,
     )
     results.update(gen_metrics)
 
     ref_db: retrieval.ReferenceDatabase | None = None
-    if run_retrieval:
-        assert train_dataset is not None
+    if run_retrieval and train_dataset is not None:
         ref_db = _build_reference_database(train_dataset)
         novelty_seqs = [*uncond_seqs, *cond_seqs]
         if novelty_seqs:
@@ -1176,16 +1152,12 @@ def evaluate_test(  # noqa: PLR0917
 
         results.update(
             _evaluate_family_retrieval(
-                raw_params,
-                denoiser,
-                kernels.cond_sampler,
+                ctx,
                 train_dataset=train_dataset,
                 test_dataset=test_dataset,
                 metadata=metadata,
                 ref_db=ref_db,
                 rng=rng_fam,
-                buckets=buckets,
-                batch_size=batch_size,
                 samples_per_family=family_samples_per_family,
                 retrieval_cpus=retrieval_cpus,
             )
@@ -1193,14 +1165,11 @@ def evaluate_test(  # noqa: PLR0917
 
     results.update(
         _evaluate_inpaint_outpaint_sampling(
-            raw_params,
-            kernels.cond_sampler,
+            ctx,
             test_dataset,
             metadata,
             ref_db=ref_db,
             rng=rng_inpaint,
-            buckets=buckets,
-            batch_size=batch_size,
             num_inpaint_samples=num_inpaint_samples,
             retrieval_cpus=retrieval_cpus,
         )
@@ -1209,14 +1178,10 @@ def evaluate_test(  # noqa: PLR0917
     if run_diversity:
         results.update(
             _evaluate_diversity(
-                raw_params,
-                denoiser,
-                kernels.cond_sampler,
+                ctx,
                 test_dataset,
                 uncond_seqs,
                 rng=rng_div,
-                buckets=buckets,
-                batch_size=batch_size,
                 num_within_cond_targets=num_within_cond_targets,
                 within_cond_k=within_cond_k,
             )

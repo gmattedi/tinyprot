@@ -1,93 +1,21 @@
 """Unit and integration tests for Tier 2 validation and Tier 3 test evaluation."""
 
+from collections.abc import Mapping
 import math
 import pathlib
+from typing import Any
 
 import jax
 import jax.numpy as jnp
-import pandas as pd
 import pytest
 
 from tinyprot import config as config_lib
 from tinyprot.data import batch as batch_lib
-from tinyprot.data import data_source, properties, vocab
+from tinyprot.data import data_source, vocab
 from tinyprot.model import denoiser as denoiser_lib
+from tinyprot.training import _test_utils as test_utils
 from tinyprot.training import eval as eval_lib
 from tinyprot.training import train as train_lib
-
-_TRAIN_SEQUENCES: tuple[str, ...] = (
-    "MKTLLVAGKDEFWYHRACDEFGHIKLMNPQ",
-    "MKVAGKLMNPQRSTVWYACDEFGHIKLM",
-    "MDEFGHIKLMNPQRSTVWYACDEFGHIKL",
-    "MKKKKRRRRDDDDEEEEAAAALLLLVVVV",
-    "MFFFWWWYYYGGGSSSTTTNNNQQAALL",
-    "MIIILLLVVVAAACCCMMMFFFGGGSSS",
-    "MDDDDDEEEEGGGGSSSSNNNNQQQQTT",
-    "MKKKRRRHHHAAACCCGGGLLLIIIVVV",
-)
-
-_EVAL_SEQUENCES: tuple[str, ...] = (
-    "MKTLLVAGKDEFWYHRACDEFGH",
-    "MKLMNPQRSTVWYACDEFGHIKLMN",
-    "MKKKKRRRRAAAAVVVVLLLLIIII",
-    "MDDDDEEEEFFFFWWWWYYYYGGGG",
-    "MACDEFGHIKLMNPQRSTVWYACDE",
-    "MSSSSTTTTNNNNQQQQAAAALLLL",
-)
-
-
-def _write_synthetic_splits(
-    tmp_path: pathlib.Path,
-) -> tuple[
-    data_source.DatasetMetadata,
-    data_source.ProteinDataset,
-    data_source.ProteinDataset,
-]:
-    train_props = [properties.compute_properties(seq) for seq in _TRAIN_SEQUENCES]
-    mean = tuple(
-        float(sum(row[col] for row in train_props) / len(train_props))
-        for col in range(properties.NUM_CONT_PROPERTIES)
-    )
-    std = tuple(
-        max(
-            math.sqrt(sum((row[col] - mean[col]) ** 2 for row in train_props) / len(train_props)),
-            1e-3,
-        )
-        for col in range(properties.NUM_CONT_PROPERTIES)
-    )
-    metadata = data_source.DatasetMetadata(
-        property_stats=properties.PropertyStats(mean=mean, std=std),
-        fold_families=("PF00001", "PF00002"),
-        num_train=len(_TRAIN_SEQUENCES),
-        num_val=len(_EVAL_SEQUENCES),
-        num_test=len(_EVAL_SEQUENCES),
-    )
-
-    def _save_split(
-        filename: str, seqs: tuple[str, ...], prefix: str
-    ) -> data_source.ProteinDataset:
-        rows = []
-        for idx, seq in enumerate(seqs):
-            fam_idx = idx % len(metadata.fold_families)
-            pfam = metadata.fold_families[fam_idx]
-            rows.append(
-                {
-                    "accession": f"{prefix}{idx:04d}",
-                    "sequence": seq,
-                    "superkingdom_id": (idx % 3) + 1,
-                    "fold_family_id": data_source.FOLD_FAMILY_OFFSET + fam_idx,
-                    "cluster_id": f"{prefix}_C{idx}",
-                    "cluster_size": 1,
-                    "all_pfam_ids": [pfam],
-                }
-            )
-        path = tmp_path / filename
-        pd.DataFrame(rows).to_parquet(path, index=False)
-        return data_source.ProteinDataset(path, metadata)
-
-    train_ds = _save_split("train.parquet", _TRAIN_SEQUENCES, "TR")
-    eval_ds = _save_split("eval.parquet", _EVAL_SEQUENCES, "EV")
-    return metadata, train_ds, eval_ds
 
 
 def _init_tiny_variables(
@@ -96,7 +24,7 @@ def _init_tiny_variables(
     *,
     pad_len: int = 64,
     seed: int = 0,
-) -> dict[str, object]:
+) -> dict[str, Any]:
     sample_batch = batch_lib.collate_examples([dataset[0]], pad_len=pad_len)
     dummy_t = jnp.full((1,), 0.5, dtype=jnp.float32)
     variables = denoiser.init(
@@ -114,7 +42,7 @@ def _init_tiny_variables(
 
 
 def test_evaluate_validation_tier2_metrics_and_ppl_identity(tmp_path: pathlib.Path):
-    metadata, _, val_ds = _write_synthetic_splits(tmp_path)
+    metadata, _, val_ds = test_utils.make_synthetic_splits(tmp_path)
     denoiser = denoiser_lib.ProteinDenoiser(config=config_lib.tiny_model_config())
     variables = _init_tiny_variables(denoiser, val_ds, pad_len=64, seed=7)
 
@@ -201,7 +129,7 @@ def test_evaluate_validation_tier2_metrics_and_ppl_identity(tmp_path: pathlib.Pa
 
     # Also accepts raw params dict (without outer {"params": ...} wrapper).
     raw_metrics = eval_lib.evaluate_validation(
-        variables["params"],  # ty: ignore[invalid-argument-type]
+        variables["params"],
         denoiser,
         val_ds,
         metadata,
@@ -218,7 +146,7 @@ def test_evaluate_validation_tier2_metrics_and_ppl_identity(tmp_path: pathlib.Pa
 
 
 def test_make_val_eval_fn_evaluates_ema_params(tmp_path: pathlib.Path):
-    metadata, _, val_ds = _write_synthetic_splits(tmp_path)
+    metadata, _, val_ds = test_utils.make_synthetic_splits(tmp_path)
     model_cfg = config_lib.tiny_model_config()
     denoiser = denoiser_lib.ProteinDenoiser(config=model_cfg)
     run_cfg = config_lib.RunConfig(
@@ -281,7 +209,7 @@ def test_make_val_eval_fn_evaluates_ema_params(tmp_path: pathlib.Path):
 
 
 def test_evaluate_test_tier3_attribution_retrieval_and_diversity(tmp_path: pathlib.Path):
-    metadata, train_ds, test_ds = _write_synthetic_splits(tmp_path)
+    metadata, train_ds, test_ds = test_utils.make_synthetic_splits(tmp_path)
     denoiser = denoiser_lib.ProteinDenoiser(config=config_lib.tiny_model_config())
     variables = _init_tiny_variables(denoiser, test_ds, pad_len=64, seed=13)
 
@@ -400,7 +328,7 @@ def test_evaluate_test_tier3_attribution_retrieval_and_diversity(tmp_path: pathl
 
 
 def test_evaluate_validation_invalid_args(tmp_path: pathlib.Path):
-    metadata, _, val_ds = _write_synthetic_splits(tmp_path)
+    metadata, _, val_ds = test_utils.make_synthetic_splits(tmp_path)
     denoiser = denoiser_lib.ProteinDenoiser(config=config_lib.tiny_model_config())
     variables = _init_tiny_variables(denoiser, val_ds, pad_len=64, seed=1)
 
@@ -420,37 +348,28 @@ def test_evaluate_validation_invalid_args(tmp_path: pathlib.Path):
 
 
 def test_outpaint_n_init_met_acc_excludes_non_met_first_residues(tmp_path: pathlib.Path):
-    metadata, _, _ = _write_synthetic_splits(tmp_path)
+    metadata, _, _ = test_utils.make_synthetic_splits(tmp_path)
     denoiser = denoiser_lib.ProteinDenoiser(config=config_lib.tiny_model_config())
-
-    def _build_ds(filename: str, seqs: tuple[str, ...]) -> data_source.ProteinDataset:
-        rows = [
-            {
-                "accession": f"S{idx:03d}",
-                "sequence": seq,
-                "superkingdom_id": 1,
-                "fold_family_id": data_source.FOLD_FAMILY_OFFSET,
-                "cluster_id": f"C{idx}",
-                "cluster_size": 1,
-                "all_pfam_ids": ["PF00001"],
-            }
-            for idx, seq in enumerate(seqs)
-        ]
-        path = tmp_path / filename
-        pd.DataFrame(rows).to_parquet(path, index=False)
-        return data_source.ProteinDataset(path, metadata)
 
     met_seqs = ("MKTLLVAGKDEFWYHRACDEFGH", "MKLMNPQRSTVWYACDEFGHIKL")
     non_met_seqs = ("AKTLLVAGKDEFWYHRACDEFGH", "GGLMNPQRSTVWYACDEFGHIKL")
-    ds_non_met = _build_ds("non_met.parquet", non_met_seqs)
-    ds_mixed = _build_ds("mixed.parquet", met_seqs + non_met_seqs)
+    ds_non_met = data_source.ProteinDataset(
+        test_utils.write_parquet_split(tmp_path / "non_met.parquet", non_met_seqs),
+        metadata,
+    )
+    ds_mixed = data_source.ProteinDataset(
+        test_utils.write_parquet_split(tmp_path / "mixed.parquet", met_seqs + non_met_seqs),
+        metadata,
+    )
 
     variables = _init_tiny_variables(denoiser, ds_mixed, pad_len=64, seed=5)
     # Force logits to strongly favor 'A' (index 0) at every position so non-M sequences
     # get pos-1 right while M-starting sequences get pos-1 wrong (0.0 vs 0.5 if unfiltered).
     bias_to_a = jax.tree_util.tree_map(jnp.zeros_like, variables)
-    head_params = bias_to_a["params"]["head"]
-    head_params["logits_proj"]["bias"] = jnp.array([10.0, *([0.0] * 19)], dtype=jnp.float32)
+    bias_to_a["params"]["head"]["logits_proj"]["bias"] = jnp.array(
+        [10.0, *([0.0] * 19)],
+        dtype=jnp.float32,
+    )
 
     # Also force logits to favor 'M' (index 10) to verify mixed == 1.0 while non-M == 0.0.
     bias_to_m = jax.tree_util.tree_map(jnp.zeros_like, variables)
@@ -459,58 +378,32 @@ def test_outpaint_n_init_met_acc_excludes_non_met_first_residues(tmp_path: pathl
     bias_to_m["params"]["head"]["logits_proj"]["bias"] = jnp.array(m_bias, dtype=jnp.float32)
 
     sampling_cfg = config_lib.SamplingConfig(num_steps=2)
-    non_met_res = eval_lib.evaluate_validation(
-        bias_to_a,
-        denoiser,
-        ds_non_met,
-        metadata,
-        config_lib.DEFAULT_NOISE_CONFIG,
-        sampling_cfg,
-        jax.random.key(0),
-        buckets=(64,),
-        batch_size=4,
-        num_t_draws=1,
-        num_cond_samples=0,
-        num_uncond_samples=0,
-    )
-    assert non_met_res["outpaint_n_init_M_acc"] == 0.0
 
-    mixed_a_res = eval_lib.evaluate_validation(
-        bias_to_a,
-        denoiser,
-        ds_mixed,
-        metadata,
-        config_lib.DEFAULT_NOISE_CONFIG,
-        sampling_cfg,
-        jax.random.key(0),
-        buckets=(64,),
-        batch_size=4,
-        num_t_draws=1,
-        num_cond_samples=0,
-        num_uncond_samples=0,
-    )
-    mixed_m_res = eval_lib.evaluate_validation(
-        bias_to_m,
-        denoiser,
-        ds_mixed,
-        metadata,
-        config_lib.DEFAULT_NOISE_CONFIG,
-        sampling_cfg,
-        jax.random.key(0),
-        buckets=(64,),
-        batch_size=4,
-        num_t_draws=1,
-        num_cond_samples=0,
-        num_uncond_samples=0,
-    )
-    assert mixed_a_res["outpaint_n_init_M_acc"] == 0.0
-    assert mixed_m_res["outpaint_n_init_M_acc"] == 1.0
+    def run_val(params: Mapping[str, Any], ds: data_source.ProteinDataset) -> dict[str, float]:
+        return eval_lib.evaluate_validation(
+            params,
+            denoiser,
+            ds,
+            metadata,
+            config_lib.DEFAULT_NOISE_CONFIG,
+            sampling_cfg,
+            jax.random.key(0),
+            buckets=(64,),
+            batch_size=4,
+            num_t_draws=1,
+            num_cond_samples=0,
+            num_uncond_samples=0,
+        )
+
+    assert run_val(bias_to_a, ds_non_met)["outpaint_n_init_M_acc"] == 0.0
+    assert run_val(bias_to_a, ds_mixed)["outpaint_n_init_M_acc"] == 0.0
+    assert run_val(bias_to_m, ds_mixed)["outpaint_n_init_M_acc"] == 1.0
 
 
 def test_evaluate_test_retrieval_errors_decoupled_inpaint_and_bucket_cap(
     tmp_path: pathlib.Path,
 ):
-    metadata, _, test_ds = _write_synthetic_splits(tmp_path)
+    metadata, _, test_ds = test_utils.make_synthetic_splits(tmp_path)
     denoiser = denoiser_lib.ProteinDenoiser(config=config_lib.tiny_model_config())
     variables = _init_tiny_variables(denoiser, test_ds, pad_len=32, seed=9)
     sampling_cfg = config_lib.SamplingConfig(num_steps=2)
@@ -558,21 +451,15 @@ def test_evaluate_test_retrieval_errors_decoupled_inpaint_and_bucket_cap(
     assert not any(k.startswith(("novelty/", "retrieval/")) for k in no_ret)
 
     # 3. train_dataset sequences longer than buckets[-1] - 2 are safely capped in family retrieval.
-    long_train_rows = [
-        {
-            "accession": f"LT{idx:03d}",
-            "sequence": "MKTLLVAGKDEFWYHRACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQ",
-            "superkingdom_id": 1,
-            "fold_family_id": data_source.FOLD_FAMILY_OFFSET + (idx % 2),
-            "cluster_id": f"LC{idx}",
-            "cluster_size": 1,
-            "all_pfam_ids": [metadata.fold_families[idx % 2]],
-        }
-        for idx in range(4)
-    ]
-    long_train_path = tmp_path / "long_train.parquet"
-    pd.DataFrame(long_train_rows).to_parquet(long_train_path, index=False)
-    long_train_ds = data_source.ProteinDataset(long_train_path, metadata)
+    long_train_ds = data_source.ProteinDataset(
+        test_utils.write_parquet_split(
+            tmp_path / "long_train.parquet",
+            ("MKTLLVAGKDEFWYHRACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQ",) * 4,
+            fold_families=metadata.fold_families,
+            prefix="LT",
+        ),
+        metadata,
+    )
 
     capped_res = eval_lib.evaluate_test(
         variables,
