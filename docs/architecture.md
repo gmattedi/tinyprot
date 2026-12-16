@@ -16,8 +16,8 @@ Two schedules are implemented in [`tinyprot.diffusion.schedule`](api/diffusion.m
 
 | Schedule | $\alpha(t)$ | $1 - \alpha(t)$ | $\alpha'(t)$ |
 | :--- | :--- | :--- | :--- |
-| `log_linear` (default) | $1 - (1 - \varepsilon)t$ | $(1 - \varepsilon)t$ | $-(1 - \varepsilon)$ |
-| `cosine` | $\varepsilon + (1 - \varepsilon)\cos^2\!\bigl(\tfrac{\pi}{2}t\bigr)$ | $(1 - \varepsilon)\sin^2\!\bigl(\tfrac{\pi}{2}t\bigr)$ | $-\tfrac{\pi}{2}(1 - \varepsilon)\sin(\pi t)$ |
+| `cosine` (default) | $\varepsilon + (1 - \varepsilon)\cos^2\!\bigl(\tfrac{\pi}{2}t\bigr)$ | $(1 - \varepsilon)\sin^2\!\bigl(\tfrac{\pi}{2}t\bigr)$ | $-\tfrac{\pi}{2}(1 - \varepsilon)\sin(\pi t)$ |
+| `log_linear` | $1 - (1 - \varepsilon)t$ | $(1 - \varepsilon)t$ | $-(1 - \varepsilon)$ |
 
 `mask_prob(t)` computes $1 - \alpha(t)$ directly to avoid `float32` catastrophic cancellation near $t = 0$. Boundary and padding tokens (`[BOS]`, `[EOS]`, `[PAD]`) are never masked.
 
@@ -32,7 +32,8 @@ w(t) = \frac{-\alpha'(t)}{1 - \alpha(t)}
 $$
 
 - **Stratified Timesteps:** Training batches draw stratified $t_b = \operatorname{clip}((b + u_b)/B, t_{\min}, 1)$ permuted across the batch (`sample_stratified_t`) to reduce Monte Carlo variance.
-- **Weight Clipping:** Training caps $w(t)$ at `noise.max_loss_weight` (default `100.0`) for gradient stability, whereas validation/test NELBO uses unclipped exact weights (`clip_weight=False`).
+- **Weight Clipping & Active-Token Floor:** Training caps $w(t)$ at `noise.max_loss_weight` (default `20.0`) and floors the active-region denominator at $\max(|A_b|, \texttt{min\_active\_tokens})$ (default `noise.min_active_tokens = 16.0`) to prevent short-span gradient spikes, whereas validation/test NELBO uses exact unclipped weights and exact $\max(|A_b|, 1)$ (`clip_weight=False`).
+- **Logit Z-Loss Regularization:** When `train.logit_z_loss_weight > 0` (default `1e-4`), `mdlm_nelbo_loss(..., compute_z_loss=True)` computes the mean squared $\operatorname{logsumexp}(\text{logits})$ over evaluated masked positions into `LossOutput.z_loss`, and `train_step` adds `logit_z_loss_weight * z_loss` to the optimization objective without altering pure NELBO metrics.
 
 ### 80/20 i.i.d. + Active-Region Masking
 
@@ -60,13 +61,16 @@ $$
 
 Fast paths execute a single forward pass when `cfg_scale == 0.0` (unconditional) or `cfg_scale == 1.0` (conditional).
 
-### Ancestral MDLM vs. Confidence-Guided ReMDM
+### Ancestral MDLM, Confidence-Guided ReMDM & ReMDM-cap
+
+Default sampling uses `sampler="remdm"`, `num_steps=64`, `temperature=1.0`, `cfg_scale=1.5`, and `remask_rate=0.05`:
 
 - **Ancestral MDLM (`sampler="ancestral"`):** Each masked free position independently unmasks with probability $p_{\text{unmask}} = \frac{\alpha(s) - \alpha(t)}{1 - \alpha(t)}$ (and $1.0$ on the final step $s = 0$).
-- **Confidence-Guided ReMDM (`sampler="remdm"`, default):** Allows low-confidence unmasked tokens to be reconsidered while preserving the marginal unmasked schedule $\alpha(s)$:
+- **Confidence-Guided ReMDM (`sampler="remdm"`, default):** Reconsiders low-confidence unmasked tokens while preserving the marginal unmasked schedule $\alpha(s)$:
   1. Caps the per-step remask rate at $\sigma_t = \min\!\bigl(r_{\text{remask}},\, \frac{1 - \alpha(s)}{\alpha(t)}\bigr)$ (annealing cleanly to $0$ at $s = 0$).
   2. Compensates the unmasking probability to $p_{\text{unmask}} = \operatorname{clip}\!\bigl(\frac{\alpha(s) - \alpha(t) + \sigma_t \alpha(t)}{1 - \alpha(t)}, 0, 1\bigr)$.
-  3. Ranks currently unmasked free tokens by their model-assigned probability $p_\theta(z_t^{(i)} \mid z_t)$ (with $10^{-6}$ uniform tie-breaking jitter) and remasks the lowest $k = \lfloor \sigma_t N_{\text{unmasked}} \rfloor$ positions.
+  3. Whenever a masked token unmasks, stores its un-tempered ($T = 1.0$) masked-time confidence $p_\theta(\hat{x}_0^{(i)} \mid z_t)$ (the only logits supervised under SUBS MDLM—logits at already-unmasked positions are never read). Ranks currently unmasked free tokens by their stored confidence (with $10^{-6}$ uniform tie-breaking jitter) and remasks the lowest $k = \lfloor \sigma_t N_{\text{unmasked}} \rfloor$ positions.
+- **ReMDM-cap (`sampler="remdm_cap"`):** Uses the same capped $\sigma_t$ and compensated $p_{\text{unmask}}$ schedule, but remasks each currently unmasked free token independently and uniformly with probability $\sigma_t$ for unbiased confidence-free exploration.
 
 ## Modular Model (`Featurizer` / `Trunk` / `Head`)
 
@@ -76,10 +80,10 @@ Fast paths execute a single forward pass when `cfg_scale == 0.0` (unconditional)
 
 - Embeds the 24-token vocabulary into `hidden_dim` (default `512`) and zeroes `[PAD]` positions using `seq_mask`.
 - Encodes scalar diffusion time $t \in [0, 1]$ with sinusoidal Fourier features (`time_embed_dim = 128`, scaled by `1000.0`) followed by a 2-layer SiLU MLP.
-- Concatenates the 6 z-scored continuous properties (zeroed where unobserved) with their 6-bit binary observation mask (`[values, mask]`, dim `12`) and projects through a 2-layer SiLU MLP.
+- Concatenates the 6 z-scored continuous properties (zeroed where unobserved) with their 6-bit binary observation mask (`[values, mask]`, dim `12`) and projects through a 2-layer SiLU MLP with training-only hidden dropout (`cont_dropout_rate = 0.10`).
 - Embeds categorical `superkingdom_id` (`5` classes) and `fold_family_id` (`258` classes: `NULL`, `OTHER`, Top-256 Pfam).
 - Sums `time_emb + cont_emb + sk_emb + fam_emb` in `float32` to produce the global conditioning vector `c`, returning a [`TrunkInputs`](api/model.md#tinyprot.model.featurizer.TrunkInputs) PyTree.
-- During training, `apply_cfg_dropout` drops all conditions jointly with probability `p_uncond = 0.10` and independently drops each continuous/categorical property with probability `p_prop_drop = 0.30`.
+- During training, `apply_cfg_dropout` drops all conditions jointly with probability `p_uncond = 0.10`, independently drops each continuous/categorical property with probability `p_prop_drop = 0.40`, and adds Gaussian z-score jitter (`cont_jitter_std = 0.05`) to surviving observed continuous properties.
 
 ### 2. `DiT1DTrunk`
 
@@ -88,6 +92,7 @@ A domain-agnostic stack of `num_layers = 12` [`DiTBlock`](api/model.md#tinyprot.
 - **AdaLN-Single:** One shared zero-initialized projection maps `silu(c)` to 6 modulation vectors `(shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp)` added to a small per-block learnable `(6, hidden_dim)` bias table.
 - **Attention:** Pre-RMSNorm (`float32`), fused bias-free QKV projection, per-head **QK-RMSNorm** (`float32`), **1D RoPE** (`rope_base = 10000.0`, applied in `float32`), and length-masked `jax.nn.dot_product_attention` using `query_seq_lengths` / `key_value_seq_lengths` (`cudnn` Flash Attention automatically on bf16 GPU, `xla` on CPU or float32).
 - **SwiGLU FFN:** Pre-RMSNorm (`float32`), fused bias-free `gate_up` projection to `2 * mlp_dim`, `silu(gate) * up`, and bias-free `down` projection.
+- **Regularization:** Residual dropout (`dropout_rate = 0.10`) on attention and FFN outputs plus linearly scheduled per-example stochastic depth / DropPath (`drop_path_rate = 0.10`, ramping linearly from `0.0` at layer `0` to `0.10` at the final layer) during training; both are disabled at evaluation and add zero parameters.
 - **Mixed Precision & Masking:** Residual stream, norms, RoPE, and AdaLN stay in `float32`; matmuls and attention execute in `bfloat16` when `use_bf16=True`. `[PAD]` slots are explicitly re-zeroed after every sub-block.
 
 ### 3. `ProteinDiffusionHead`

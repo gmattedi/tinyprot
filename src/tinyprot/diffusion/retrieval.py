@@ -257,6 +257,19 @@ def _summarize_novelty(
     }
 
 
+def _validate_phmmer_args(evalue_threshold: float, cpus: int) -> None:
+    _require_optional_dep(pyhmmer, "pyhmmer", "homology novelty and retrieval evaluation")
+    if evalue_threshold <= 0.0:
+        raise ValueError(f"evalue_threshold must be positive, got {evalue_threshold}.")
+    if cpus <= 0:
+        raise ValueError(f"cpus must be positive, got {cpus}.")
+
+
+def _exact_match_flags(seqs: Sequence[str], ref_db: ReferenceDatabase) -> np.ndarray:
+    ref_seq_set = frozenset(seq for seq in ref_db.sequences if seq)
+    return np.array([bool(seq) and seq in ref_seq_set for seq in seqs], dtype=bool)
+
+
 def phmmer_novelty_by_group(
     groups: Mapping[str, Sequence[str]],
     ref_db: ReferenceDatabase,
@@ -285,11 +298,7 @@ def phmmer_novelty_by_group(
         ImportError: If ``pyhmmer`` is not installed.
         ValueError: If ``evalue_threshold <= 0`` or ``cpus <= 0``.
     """
-    _require_optional_dep(pyhmmer, "pyhmmer", "homology novelty and retrieval evaluation")
-    if evalue_threshold <= 0.0:
-        raise ValueError(f"evalue_threshold must be positive, got {evalue_threshold}.")
-    if cpus <= 0:
-        raise ValueError(f"cpus must be positive, got {cpus}.")
+    _validate_phmmer_args(evalue_threshold, cpus)
 
     all_seqs: list[str] = []
     slices: list[tuple[str, int, int]] = []
@@ -301,8 +310,7 @@ def phmmer_novelty_by_group(
     if not all_seqs:
         return {}
 
-    ref_seq_set = frozenset(seq for seq in ref_db.sequences if seq)
-    exact_matches = np.array([bool(seq) and seq in ref_seq_set for seq in all_seqs], dtype=bool)
+    exact_matches = _exact_match_flags(all_seqs, ref_db)
     nn_ids, has_sig_hit, _ = _run_phmmer_search(
         all_seqs, ref_db, exact_matches, evalue_threshold, cpus
     )
@@ -348,7 +356,7 @@ def phmmer_novelty_and_retrieval(
         ImportError: If ``pyhmmer`` is not installed.
         ValueError: If arguments have invalid lengths or non-positive thresholds.
     """
-    _require_optional_dep(pyhmmer, "pyhmmer", "homology novelty and retrieval evaluation")
+    _validate_phmmer_args(evalue_threshold, cpus)
 
     n_queries = len(generated_seqs)
     if target_pfams is not None and len(target_pfams) != n_queries:
@@ -361,10 +369,6 @@ def phmmer_novelty_and_retrieval(
             f"target_superkingdoms length ({len(target_superkingdoms)}) must match "
             f"len(generated_seqs) ({n_queries})."
         )
-    if evalue_threshold <= 0.0:
-        raise ValueError(f"evalue_threshold must be positive, got {evalue_threshold}.")
-    if cpus <= 0:
-        raise ValueError(f"cpus must be positive, got {cpus}.")
 
     if n_queries == 0:
         return _empty_retrieval_results(
@@ -372,10 +376,7 @@ def phmmer_novelty_and_retrieval(
             include_superkingdom=target_superkingdoms is not None,
         )
 
-    ref_seq_set = frozenset(seq for seq in ref_db.sequences if seq)
-    exact_matches = np.array(
-        [bool(seq) and seq in ref_seq_set for seq in generated_seqs], dtype=bool
-    )
+    exact_matches = _exact_match_flags(generated_seqs, ref_db)
     nn_ids, has_sig_hit, sig_hit_ref_indices = _run_phmmer_search(
         generated_seqs, ref_db, exact_matches, evalue_threshold, cpus
     )

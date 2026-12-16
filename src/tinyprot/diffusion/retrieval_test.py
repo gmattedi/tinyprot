@@ -119,6 +119,12 @@ def test_phmmer_empty_inputs_and_empty_db():
         empty_res["superkingdom_top1_acc"],
     ) == (0.0, 0.0, 0.0)
 
+    empty_db = retrieval.ReferenceDatabase(
+        accessions=(), sequences=(), fold_family_ids=(), all_pfam_ids=(), superkingdom_ids=()
+    )
+    no_ref = retrieval.phmmer_novelty_and_retrieval([_FAM_A], empty_db)
+    assert (no_ref["hit_rate_e1e3"], no_ref["max_nn_id"]) == (0.0, 0.0)
+
 
 def test_phmmer_novelty_by_group_runs_single_search_and_matches_splits(
     monkeypatch: pytest.MonkeyPatch,
@@ -155,12 +161,6 @@ def test_phmmer_novelty_by_group_runs_single_search_and_matches_splits(
     assert grouped["novelty_cond"] == expected_cond
     assert grouped["novelty"] == expected_all
     assert retrieval.phmmer_novelty_by_group({"a": [], "b": []}, ref_db, combined_key="all") == {}
-
-    empty_db = retrieval.ReferenceDatabase(
-        accessions=(), sequences=(), fold_family_ids=(), all_pfam_ids=(), superkingdom_ids=()
-    )
-    no_ref = retrieval.phmmer_novelty_and_retrieval([_FAM_A], empty_db)
-    assert (no_ref["hit_rate_e1e3"], no_ref["max_nn_id"]) == (0.0, 0.0)
 
 
 @pytest.mark.parametrize(

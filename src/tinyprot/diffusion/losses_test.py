@@ -213,13 +213,13 @@ def test_z_loss_non_negative_pure_nelbo_and_shrinks_logit_offset():
     shifted_logits = jnp.full((1, 5, vocab.NUM_AA), 10.0, dtype=jnp.float32)
 
     out_disabled = losses.mdlm_nelbo_loss(
-        shifted_logits, clean_tokens, masked_positions, active_mask, t, cfg, z_loss_weight=0.0
+        shifted_logits, clean_tokens, masked_positions, active_mask, t, cfg, compute_z_loss=False
     )
     out_enabled = losses.mdlm_nelbo_loss(
-        shifted_logits, clean_tokens, masked_positions, active_mask, t, cfg, z_loss_weight=1e-4
+        shifted_logits, clean_tokens, masked_positions, active_mask, t, cfg, compute_z_loss=True
     )
     assert float(out_disabled.z_loss) == 0.0
-    # total_loss stays pure NELBO in nats regardless of z_loss_weight.
+    # total_loss stays pure NELBO in nats regardless of compute_z_loss.
     assert math.isclose(float(out_enabled.total_loss), float(out_disabled.total_loss), rel_tol=1e-6)
     expected_log_z = 10.0 + math.log(vocab.NUM_AA)
     assert math.isclose(float(out_enabled.z_loss), expected_log_z**2, rel_tol=1e-5)
@@ -232,7 +232,7 @@ def test_z_loss_non_negative_pure_nelbo_and_shrinks_logit_offset():
         active_mask,
         t,
         cfg,
-        z_loss_weight=1e-4,
+        compute_z_loss=True,
     )
     assert float(out_empty.z_loss) == 0.0
 
@@ -240,7 +240,7 @@ def test_z_loss_non_negative_pure_nelbo_and_shrinks_logit_offset():
     z_grad = jax.grad(
         lambda x: (
             losses.mdlm_nelbo_loss(
-                x, clean_tokens, masked_positions, active_mask, t, cfg, z_loss_weight=1e-4
+                x, clean_tokens, masked_positions, active_mask, t, cfg, compute_z_loss=True
             ).z_loss
         )
     )(shifted_logits)

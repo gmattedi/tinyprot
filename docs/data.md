@@ -44,7 +44,7 @@ The preparation pipeline guarantees clean sequence boundaries and homology-free 
 
 Sequences are encoded as `[BOS] + aa_ids + [EOS]` and padded to the smallest static bucket in `(128, 256, 384, 512)` via [`select_bucket`](api/data.md#tinyprot.data.batch.select_bucket) and [`BucketBatchIterator`](api/data.md#tinyprot.data.data_source.BucketBatchIterator). This caps JAX/XLA recompilation to at most 4 static shapes while minimizing padding waste.
 
-During training (`shuffle=True`), `BucketBatchIterator` samples examples indefinitely with inverse-cluster-size probabilities $w_i \propto |C_i|^{-\gamma}$ (default `cluster_balance_gamma = 0.75`) and yields full batches of `batch_size` as each per-bucket buffer fills. During evaluation (`shuffle=False`), every sequence is visited deterministically once.
+During training (`shuffle=True`), `BucketBatchIterator` samples examples indefinitely with smoothed inverse-cluster-size probabilities $w_i \propto (|C_i| + c)^{-\gamma}$ (defaults `cluster_balance_gamma = 0.50`, `cluster_balance_pseudocount = 2.0`) and yields full batches of `batch_size` as each per-bucket buffer fills. During evaluation (`shuffle=False`), every sequence is visited deterministically once.
 
 ## Conditioning Signals
 

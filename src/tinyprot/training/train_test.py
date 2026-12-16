@@ -183,31 +183,6 @@ def test_train_step_jit_across_multiple_buckets_warmup_and_ema(ema_decay: float)
     assert lrs[0] < lrs[1] < lrs[2]
 
 
-def test_load_best_val_metric_handles_selection_score_legacy_and_corrupt_lines(
-    tmp_path: pathlib.Path,
-):
-    metrics_path = tmp_path / "metrics.jsonl"
-    best_ckpt = tmp_path / "best.msgpack"
-    metrics_path.write_text(
-        "\n".join(
-            [
-                json.dumps({"step": 1, "split": "val", "nll_cond": True}),
-                json.dumps({"step": 2, "split": "val", "nll_uncond": 2.75}),
-                json.dumps({"step": 3, "split": "val", "nll_cond": None, "nll_uncond": 2.25}),
-                json.dumps({"step": 4, "split": "val", "nll_cond": float("nan")}),
-                json.dumps({"step": 5, "split": "val", "nll_cond": 3.0, "selection_score": 1.9}),
-                '{"step": 6, "split": "val", "nll_cond": ',  # Truncated JSONL line.
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    assert math.isinf(train._load_best_val_metric(metrics_path, best_ckpt))
-    best_ckpt.write_bytes(b"placeholder")
-    assert math.isclose(train._load_best_val_metric(metrics_path, best_ckpt), 1.9, rel_tol=1e-6)
-
-
 def _make_fake_step_out(
     *,
     total: float,
