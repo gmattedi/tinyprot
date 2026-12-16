@@ -6,7 +6,6 @@ import dataclasses
 import datetime as dt
 import json
 import logging
-import math
 import pathlib
 import sys
 import time
@@ -26,7 +25,7 @@ from tinyprot.data import data_source
 from tinyprot.diffusion import losses as losses_lib
 from tinyprot.diffusion import masking
 from tinyprot.model import denoiser as denoiser_lib
-from tinyprot.training import checkpoint
+from tinyprot.training import checkpoint, selection
 
 _LOGGER: Final = logging.getLogger(__name__)
 _MIN_ELAPSED_SEC: Final = 1e-6
@@ -130,7 +129,6 @@ def make_train_step(
     lr_schedule = learning_rate_schedule(train_config)
     optimizer = build_optimizer(train_config)
     decay = jnp.float32(train_config.ema_decay)
-    one_minus_decay = jnp.float32(1.0) - decay
 
     @jax.jit
     @jt.typed
@@ -175,18 +173,21 @@ def make_train_step(
         grad_norm = jnp.asarray(optax.tree.norm(grads), dtype=jnp.float32)
         updates, next_opt_state = optimizer.update(grads, state.opt_state, state.params)
         next_params = cast("flax_typing.VariableDict", optax.apply_updates(state.params, updates))
+        step_f = state.step.astype(jnp.float32)
+        eff_decay = jnp.minimum(decay, (jnp.float32(1.0) + step_f) / (jnp.float32(10.0) + step_f))
         next_ema = jax.tree_util.tree_map(
-            lambda ema_l, p_l: decay * ema_l + one_minus_decay * p_l, state.ema_params, next_params
-        )
-        next_state = TrainState(
-            step=state.step + jnp.int32(1),
-            params=next_params,
-            ema_params=cast("flax_typing.VariableDict", next_ema),
-            opt_state=next_opt_state,
-            rng=next_rng,
+            lambda ema_l, p_l: eff_decay * ema_l + (jnp.float32(1.0) - eff_decay) * p_l,
+            state.ema_params,
+            next_params,
         )
         return TrainStepOutput(
-            state=next_state,
+            state=TrainState(
+                step=state.step + jnp.int32(1),
+                params=next_params,
+                ema_params=cast("flax_typing.VariableDict", next_ema),
+                opt_state=next_opt_state,
+                rng=next_rng,
+            ),
             loss_output=loss_output,
             grad_norm=grad_norm,
             learning_rate=jnp.asarray(lr_schedule(state.step), dtype=jnp.float32),
@@ -203,11 +204,8 @@ def append_metrics_jsonl(
 ) -> None:
     """Appends one metric record as a JSON line to ``path``."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    record: dict[str, object] = {
-        "step": int(step),
-        "split": str(split),
-        **{name: float(value) for name, value in metrics.items()},
-    }
+    record: dict[str, object] = {"step": int(step), "split": str(split)}
+    record.update({name: float(value) for name, value in metrics.items()})
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record) + "\n")
 
@@ -243,52 +241,44 @@ def _prepare_run_dir(
     return active_run_dir, None
 
 
-def _extract_primary_val_metric(metrics: Mapping[str, object]) -> float | None:
-    """Returns finite ``nll_cond`` (falling back to ``nll_uncond``)."""
-    raw = metrics.get("nll_cond")
-    if raw is None:
-        raw = metrics.get("nll_uncond")
-    if not isinstance(raw, (int, float)) or isinstance(raw, bool):
-        return None
-    value = float(raw)
-    return value if math.isfinite(value) else None
-
-
 def _load_best_val_metric(metrics_path: pathlib.Path, best_ckpt_path: pathlib.Path) -> float:
-    """Recovers the best logged validation metric when ``best.msgpack`` exists."""
-    if not best_ckpt_path.is_file() or not metrics_path.is_file():
-        return math.inf
-    best = math.inf
-    with metrics_path.open("r", encoding="utf-8") as handle:
-        for line_num, line in enumerate(handle, start=1):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                parsed: object = json.loads(stripped)
-            except json.JSONDecodeError:
-                _LOGGER.warning("Skipping malformed JSONL line %d in %s.", line_num, metrics_path)
-                continue
-            if isinstance(parsed, Mapping) and parsed.get("split") == str(config_lib.Split.VAL):
-                val = _extract_primary_val_metric(parsed)
-                if val is not None:
-                    best = min(best, val)
-    return best
+    """Recovers the best logged validation selection score when ``best.msgpack`` exists."""
+    return selection.load_best_selection_score(metrics_path, best_ckpt_path)
 
 
 @dataclasses.dataclass(slots=True)
 class _StepWindow:
-    """Running throughput and padding counters between training log intervals."""
+    """Running throughput, loss, and gradient counters between log intervals."""
 
+    max_grad_norm: float = 1.0
     real_aa: jax.Array = dataclasses.field(default_factory=lambda: jnp.int32(0))
     pad_tokens: jax.Array = dataclasses.field(default_factory=lambda: jnp.int32(0))
+    loss_total_sum: jax.Array = dataclasses.field(default_factory=lambda: jnp.float32(0.0))
+    loss_mdlm_sum: jax.Array = dataclasses.field(default_factory=lambda: jnp.float32(0.0))
+    loss_active_region_sum: jax.Array = dataclasses.field(default_factory=lambda: jnp.float32(0.0))
+    loss_z_sum: jax.Array = dataclasses.field(default_factory=lambda: jnp.float32(0.0))
+    grad_norm_sum: jax.Array = dataclasses.field(default_factory=lambda: jnp.float32(0.0))
+    grad_norm_max: jax.Array = dataclasses.field(default_factory=lambda: jnp.float32(0.0))
+    grad_clip_count: jax.Array = dataclasses.field(default_factory=lambda: jnp.int32(0))
     total_tokens: int = 0
+    num_steps: int = 0
     start_time: float = dataclasses.field(default_factory=time.perf_counter)
 
-    def record(self, batch: batch_lib.ProteinBatch) -> None:
+    def record(self, batch: batch_lib.ProteinBatch, step_out: TrainStepOutput) -> None:
+        loss_out = step_out.loss_output
         self.real_aa = self.real_aa + jnp.sum(batch.residue_mask, dtype=jnp.int32)
         self.pad_tokens = self.pad_tokens + jnp.sum(~batch.seq_mask, dtype=jnp.int32)
+        self.loss_total_sum = self.loss_total_sum + loss_out.total_loss
+        self.loss_mdlm_sum = self.loss_mdlm_sum + loss_out.mdlm_loss
+        self.loss_active_region_sum = self.loss_active_region_sum + loss_out.active_region_loss
+        self.loss_z_sum = self.loss_z_sum + loss_out.z_loss
+        self.grad_norm_sum = self.grad_norm_sum + step_out.grad_norm
+        self.grad_norm_max = jnp.maximum(self.grad_norm_max, step_out.grad_norm)
+        self.grad_clip_count = self.grad_clip_count + (
+            step_out.grad_norm > jnp.float32(self.max_grad_norm)
+        ).astype(jnp.int32)
         self.total_tokens += int(batch.tokens.size)
+        self.num_steps += 1
 
     @contextlib.contextmanager
     def pause(self) -> Generator[None]:
@@ -300,20 +290,39 @@ class _StepWindow:
             self.start_time += time.perf_counter() - paused_at
 
     def flush_metrics(self, step_out: TrainStepOutput) -> dict[str, float]:
-        loss_out = step_out.loss_output
+        loss_t, loss_m, loss_a, loss_z, g_sum, g_max, g_clip, lr, real_aa, pad = jax.device_get(
+            (
+                self.loss_total_sum,
+                self.loss_mdlm_sum,
+                self.loss_active_region_sum,
+                self.loss_z_sum,
+                self.grad_norm_sum,
+                self.grad_norm_max,
+                self.grad_clip_count,
+                step_out.learning_rate,
+                self.real_aa,
+                self.pad_tokens,
+            )
+        )
         elapsed_s = max(time.perf_counter() - self.start_time, _MIN_ELAPSED_SEC)
+        denom = max(self.num_steps, 1)
         metrics = {
-            "loss_total": float(loss_out.total_loss),
-            "loss_mdlm": float(loss_out.mdlm_loss),
-            "loss_active_region": float(loss_out.active_region_loss),
-            "loss_z": float(loss_out.z_loss),
-            "grad_norm": float(step_out.grad_norm),
-            "lr": float(step_out.learning_rate),
-            "real_aa_per_sec": int(self.real_aa) / elapsed_s,
-            "pad_frac": int(self.pad_tokens) / max(self.total_tokens, 1),
+            "loss_total": float(loss_t) / denom,
+            "loss_mdlm": float(loss_m) / denom,
+            "loss_active_region": float(loss_a) / denom,
+            "loss_z": float(loss_z) / denom,
+            "grad_norm": float(g_sum) / denom,
+            "grad_norm_max": float(g_max),
+            "grad_clip_frac": int(g_clip) / denom,
+            "lr": float(lr),
+            "real_aa_per_sec": int(real_aa) / elapsed_s,
+            "pad_frac": int(pad) / max(self.total_tokens, 1),
         }
-        self.real_aa, self.pad_tokens = jnp.int32(0), jnp.int32(0)
-        self.total_tokens, self.start_time = 0, time.perf_counter()
+        zero_i, zero_f = jnp.int32(0), jnp.float32(0.0)
+        self.real_aa = self.pad_tokens = self.grad_clip_count = zero_i
+        self.loss_total_sum = self.loss_mdlm_sum = self.loss_active_region_sum = zero_f
+        self.loss_z_sum = self.grad_norm_sum = self.grad_norm_max = zero_f
+        self.total_tokens, self.num_steps, self.start_time = 0, 0, time.perf_counter()
         return metrics
 
 
@@ -326,10 +335,6 @@ class _RunRecorder:
     writer: tensorboardX.SummaryWriter
     best_val_metric: float
 
-    @property
-    def latest_path(self) -> pathlib.Path:
-        return self.checkpoints_dir / config_lib.CheckpointName.LATEST
-
     def log(self, split: config_lib.Split, step: int, metrics: Mapping[str, float]) -> None:
         for name, value in metrics.items():
             self.writer.add_scalar(f"{split}/{name}", float(value), global_step=step)
@@ -337,7 +342,9 @@ class _RunRecorder:
         append_metrics_jsonl(self.metrics_path, split, step, metrics)
 
     def save_latest(self, state: TrainState) -> pathlib.Path:
-        return checkpoint.save_checkpoint(self.latest_path, state)
+        return checkpoint.save_checkpoint(
+            self.checkpoints_dir / config_lib.CheckpointName.LATEST, state
+        )
 
     def eval_and_checkpoint(
         self,
@@ -351,19 +358,23 @@ class _RunRecorder:
         if eval_fn is None or val_dataset is None:
             return
         val_metrics = eval_fn(state, val_dataset, eval_rng)
-        val_metric = _extract_primary_val_metric(val_metrics)
-        if val_metric is not None and val_metric < self.best_val_metric:
-            # Persist best.msgpack before logging metrics so crash recovery stays consistent.
-            checkpoint.save_checkpoint(self.checkpoints_dir / config_lib.CheckpointName.BEST, state)
-            _LOGGER.info(
-                "step=%d new best val=%.4f (prev=%.4f); saved %s.",
-                step_idx,
-                val_metric,
-                self.best_val_metric,
-                config_lib.CheckpointName.BEST,
-            )
-            self.best_val_metric = val_metric
-        self.log(config_lib.Split.VAL, step_idx, val_metrics)
+        val_metric = selection.compute_selection_score(val_metrics)
+        logged_metrics = dict(val_metrics)
+        if val_metric is not None:
+            logged_metrics[selection.SELECTION_SCORE_KEY] = val_metric
+            if val_metric < self.best_val_metric:
+                # Persist best.msgpack before logging metrics so crash recovery stays consistent.
+                checkpoint.save_checkpoint(
+                    self.checkpoints_dir / config_lib.CheckpointName.BEST, state
+                )
+                _LOGGER.info(
+                    "step=%d new best selection_score=%.4f (prev=%.4f).",
+                    step_idx,
+                    val_metric,
+                    self.best_val_metric,
+                )
+                self.best_val_metric = val_metric
+        self.log(config_lib.Split.VAL, step_idx, logged_metrics)
 
 
 def train_loop(
@@ -406,11 +417,7 @@ def train_loop(
 
     start_step = int(state.step)
     if start_step >= run_config.num_steps:
-        _LOGGER.info(
-            "Checkpoint already at step %d >= num_steps (%d); skipping training.",
-            start_step,
-            run_config.num_steps,
-        )
+        _LOGGER.info("Step %d >= num_steps (%d); skipping.", start_step, run_config.num_steps)
         return active_run_dir
 
     train_step = make_train_step(denoiser, run_config.train)
@@ -425,18 +432,12 @@ def train_loop(
             seed=run_config.seed + start_step,
         )
     )
-    window = _StepWindow()
-    writer = tensorboardX.SummaryWriter(logdir=str(active_run_dir))
-    recorder = _RunRecorder(
-        checkpoints_dir=checkpoints_dir,
-        metrics_path=metrics_path,
-        writer=writer,
-        best_val_metric=_load_best_val_metric(
-            metrics_path, checkpoints_dir / config_lib.CheckpointName.BEST
-        ),
-    )
-
-    try:
+    window = _StepWindow(max_grad_norm=run_config.train.max_grad_norm)
+    best_ckpt = checkpoints_dir / config_lib.CheckpointName.BEST
+    with contextlib.closing(tensorboardX.SummaryWriter(logdir=str(active_run_dir))) as writer:
+        recorder = _RunRecorder(
+            checkpoints_dir, metrics_path, writer, _load_best_val_metric(metrics_path, best_ckpt)
+        )
         with progress.Progress(
             progress.SpinnerColumn(),
             progress.TextColumn("[bold blue]{task.description}"),
@@ -453,8 +454,8 @@ def train_loop(
             try:
                 for step_idx in range(start_step + 1, run_config.num_steps + 1):
                     batch = next(batch_iter)
-                    window.record(batch)
                     step_out = train_step(state, batch)
+                    window.record(batch, step_out)
                     state = step_out.state
                     progress_bar.advance(task_id)
 
@@ -476,13 +477,11 @@ def train_loop(
             except KeyboardInterrupt:
                 saved = recorder.save_latest(state)
                 _LOGGER.warning(
-                    "Training interrupted at step %d/%d; saved %s.",
+                    "Interrupted at step %d/%d; saved %s.",
                     int(state.step),
                     run_config.num_steps,
                     saved,
                 )
                 raise
-    finally:
-        writer.close()
 
     return active_run_dir
