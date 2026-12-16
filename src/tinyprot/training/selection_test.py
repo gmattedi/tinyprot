@@ -1,6 +1,8 @@
 """Tests for unified online checkpoint selection scoring."""
 
+import json
 import math
+import pathlib
 
 import pytest
 
@@ -136,3 +138,30 @@ def test_extract_selection_score(record: dict[str, object], expected: float | No
     else:
         assert actual is not None
         assert math.isclose(actual, expected, rel_tol=1e-9, abs_tol=1e-12)
+
+
+def test_load_best_selection_score_handles_logged_legacy_and_corrupt_lines(
+    tmp_path: pathlib.Path,
+):
+    metrics_path = tmp_path / "metrics.jsonl"
+    best_ckpt = tmp_path / "best.msgpack"
+    metrics_path.write_text(
+        "\n".join(
+            [
+                json.dumps({"step": 1, "split": "val", "nll_cond": True}),
+                json.dumps({"step": 2, "split": "val", "nll_uncond": 2.75}),
+                json.dumps({"step": 3, "split": "val", "nll_cond": None, "nll_uncond": 2.25}),
+                json.dumps({"step": 4, "split": "val", "nll_cond": float("nan")}),
+                json.dumps({"step": 5, "split": "val", "nll_cond": 3.0, "selection_score": 1.9}),
+                '{"step": 6, "split": "val", "nll_cond": ',  # Truncated JSONL line.
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    assert math.isinf(selection.load_best_selection_score(metrics_path, best_ckpt))
+    best_ckpt.write_bytes(b"placeholder")
+    assert math.isclose(
+        selection.load_best_selection_score(metrics_path, best_ckpt), 1.9, rel_tol=1e-6
+    )

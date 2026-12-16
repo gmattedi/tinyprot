@@ -2,7 +2,7 @@
 
 `tinyprot` is a compact, hackable JAX/Flax **discrete diffusion model for 1D protein sequence generation**.
 
-It combines continuous-time absorbing-state **MDLM (SUBS)** training, a domain-agnostic **1D Diffusion Transformer** (`DiT1DTrunk`) with AdaLN-Single and RoPE, **Confidence-Guided ReMDM** sampling with log-probability classifier-free guidance (CFG), and a unified prompt DSL for de novo design, inpainting, outpainting, and motif scaffolding.
+It combines continuous-time absorbing-state **MDLM (SUBS)** training (`cosine` default schedule), a domain-agnostic **1D Diffusion Transformer** (`DiT1DTrunk`) with AdaLN-Single, RoPE, dropout, and DropPath, **Confidence-Guided ReMDM** / **ReMDM-cap** sampling with log-probability classifier-free guidance (CFG), and a unified prompt DSL for de novo design, inpainting, outpainting, and motif scaffolding.
 
 ## Architecture Overview
 
@@ -21,7 +21,9 @@ flowchart LR
 ### 1. Install Dependencies
 
 ```bash
-uv sync --extra eval --extra data
+make sync
+# or directly with uv:
+uv sync --extra eval --extra data --extra docs
 uv run pre-commit install
 ```
 

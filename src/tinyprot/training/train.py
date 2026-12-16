@@ -161,7 +161,7 @@ def make_train_step(
                 train_config.noise,
                 is_active_region=masked.is_active_region,
                 clip_weight=True,
-                z_loss_weight=train_config.logit_z_loss_weight,
+                compute_z_loss=train_config.logit_z_loss_weight > 0.0,
             )
             objective = (
                 loss_out.total_loss
@@ -239,11 +239,6 @@ def _prepare_run_dir(
         persisted_config.model_dump_json(indent=2) + "\n", encoding="utf-8"
     )
     return active_run_dir, None
-
-
-def _load_best_val_metric(metrics_path: pathlib.Path, best_ckpt_path: pathlib.Path) -> float:
-    """Recovers the best logged validation selection score when ``best.msgpack`` exists."""
-    return selection.load_best_selection_score(metrics_path, best_ckpt_path)
 
 
 @dataclasses.dataclass(slots=True)
@@ -436,7 +431,10 @@ def train_loop(
     best_ckpt = checkpoints_dir / config_lib.CheckpointName.BEST
     with contextlib.closing(tensorboardX.SummaryWriter(logdir=str(active_run_dir))) as writer:
         recorder = _RunRecorder(
-            checkpoints_dir, metrics_path, writer, _load_best_val_metric(metrics_path, best_ckpt)
+            checkpoints_dir,
+            metrics_path,
+            writer,
+            selection.load_best_selection_score(metrics_path, best_ckpt),
         )
         with progress.Progress(
             progress.SpinnerColumn(),

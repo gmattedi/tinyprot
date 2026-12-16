@@ -27,7 +27,7 @@ class LossOutput:
         masked_accuracy: Fraction of masked positions whose argmax prediction
             matches ``clean_tokens`` (``0.0`` if no tokens are masked).
         z_loss: Mean squared ``logsumexp(logits)`` over evaluated masked
-            positions when ``z_loss_weight > 0.0``, otherwise ``0.0``.
+            positions when ``compute_z_loss=True``, otherwise ``0.0``.
     """
 
     total_loss: jt.Float[jt.Array, ""]
@@ -64,7 +64,7 @@ def mdlm_nelbo_loss(  # noqa: PLR0917
     *,
     is_active_region: jt.Bool[jt.Array, "batch"] | None = None,  # noqa: F821
     clip_weight: bool = True,
-    z_loss_weight: float = 0.0,
+    compute_z_loss: bool = False,
 ) -> LossOutput:
     """Computes the exact continuous-time SUBS MDLM NELBO loss.
 
@@ -89,7 +89,7 @@ def mdlm_nelbo_loss(  # noqa: PLR0917
             structured active-region examples. Defaults to all ``False``.
         clip_weight: If ``True``, caps ``w(t)`` at ``noise_config.max_loss_weight``
             and floors ``active_counts`` at ``noise_config.min_active_tokens``.
-        z_loss_weight: When positive, computes mean ``logsumexp(logits) ** 2``
+        compute_z_loss: If ``True``, computes mean ``logsumexp(logits) ** 2``
             over evaluated masked positions and stores it in ``LossOutput.z_loss``
             without altering the pure NELBO fields.
 
@@ -134,7 +134,7 @@ def mdlm_nelbo_loss(  # noqa: PLR0917
         jnp.float32(0.0),
     )
 
-    if z_loss_weight > 0.0:
+    if compute_z_loss:
         log_z = jax.nn.logsumexp(logits_f32, axis=-1)
         z_loss_sum = jnp.sum(jnp.where(eval_mask, log_z * log_z, jnp.float32(0.0)))
         z_loss = jnp.where(

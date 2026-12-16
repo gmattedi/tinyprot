@@ -14,7 +14,7 @@ uv run tinyprot-train \
   --data.test-path data/test.parquet \
   --data.metadata-path data/metadata.json \
   --batch-size 256 \
-  --num-steps 50000 \
+  --num-steps 35000 \
   --train.learning-rate 3e-4 \
   --train.ema-decay 0.999
 ```
@@ -22,7 +22,8 @@ uv run tinyprot-train \
 Key behaviors:
 
 - Creates a timestamped run directory `<output-dir>/YYYYMMDD_HHMMSS/` (unless resuming an existing run directory directly via `--output-dir <run_dir>` with `--resume`).
-- Persists `config.json`, `metrics.jsonl`, TensorBoard event files, and atomic MessagePack checkpoints (`checkpoints/latest.msgpack` and `checkpoints/best.msgpack` tracked by validation `nll_cond`).
+- Uses EMA warmup `min(ema_decay, (1 + step) / (10 + step))` so early validation checkpoints are not dragged toward random initialization.
+- Persists `config.json`, `metrics.jsonl`, TensorBoard event files, and atomic MessagePack checkpoints (`checkpoints/latest.msgpack` and `checkpoints/best.msgpack` tracked by the unified validation [`selection_score`](api/training.md#tinyprot.training.selection.compute_selection_score)).
 - Saves `checkpoints/latest.msgpack` cleanly on `KeyboardInterrupt`.
 
 ### Evaluation (`tinyprot-eval`)
@@ -100,15 +101,15 @@ Every FASTA header records the prompt label, realized length, seed, realized phy
 
 ### Tier 1 — Training Step Scalars (`log_every`)
 
-Logged to TensorBoard (`train/*`) and `metrics.jsonl` by [`train_loop`](api/training.md#tinyprot.training.train.train_loop):
+Window-averaged on device across each `log_every` interval and logged to TensorBoard (`train/*`) and `metrics.jsonl` by [`train_loop`](api/training.md#tinyprot.training.train.train_loop):
 
-- `loss_total`, `loss_mdlm`, `loss_active_region` — overall, pure-MDLM, and structured active-region continuous-time NELBO.
-- `grad_norm`, `lr` — pre-clipping global L2 gradient norm and active learning rate.
-- `real_aa_per_sec`, `pad_frac` — non-padding amino-acid throughput and padding overhead across static buckets.
+- `loss_total`, `loss_mdlm`, `loss_active_region`, `loss_z` — window-mean overall, pure-MDLM, and structured active-region continuous-time NELBO plus mean masked-position logit z-loss.
+- `grad_norm`, `grad_norm_max`, `grad_clip_frac`, `lr` — window-mean and peak pre-clipping global L2 gradient norm, fraction of clipped steps, and active learning rate.
+- `real_aa_per_sec`, `pad_frac` — non-padding amino-acid throughput (excluding eval/checkpoint pauses) and padding overhead across static buckets.
 
 ### Tier 2 — Periodic EMA Validation (`eval_every` / `tinyprot-eval --fast`)
 
-Computed on `ema_params` by [`evaluate_validation`](api/training.md#tinyprot.training.eval.evaluate_validation):
+Computed on `ema_params` by [`evaluate_validation`](api/training.md#tinyprot.training.eval.evaluate_validation) and summarized by [`compute_selection_score`](api/training.md#tinyprot.training.selection.compute_selection_score) into `selection_score` for online `best.msgpack` selection:
 
 - **Exact Unclipped NELBO & Perplexity:** `nll_cond`, `ppl_cond`, `nll_uncond`, `ppl_uncond`, and `delta_nll_cond = nll_uncond - nll_cond`.
 - **Fixed-$t$ Masked Recovery:** `acc_t15`, `acc_t50`, `acc_t85` at $t \in \{0.15, 0.50, 0.85\}$.
@@ -118,7 +119,7 @@ Computed on `ema_params` by [`evaluate_validation`](api/training.md#tinyprot.tra
   - Biophysical sanity: `init_M_rate`, `homopolymer_rate` (runs $\ge 4$), `low_complexity_rate` (12-AA window entropy $< 2.0$ bits).
   - Marginal property match: 1D Wasserstein distances `w1_<prop>` across the 5 sequence-computable properties.
   - Conditioning fidelity: `r2_<prop>`, `pearson_<prop>`, `mae_<prop>`, and `r2_mean`.
-  - Fast diversity: `unique_frac`, `pw_3mer_jaccard_mean`, `pw_3mer_jaccard_p05`.
+  - Fast diversity & repeat collapse: `unique_frac`, `pw_3mer_jaccard_mean`, `pw_3mer_jaccard_p05`, `distinct_3mer_ratio`.
 
 ### Tier 3 — Full Post-Training Test Evaluation (`tinyprot-eval`)
 
@@ -127,8 +128,8 @@ Computed by [`evaluate_test`](api/training.md#tinyprot.training.eval.evaluate_te
 - **Conditioning Attribution:** Paired exact NELBO and perplexity across 4 ablations (`uncond`, `physchem_only`, `family_only`, `full_cond`) with `delta_nll_physchem`, `delta_nll_family`, and `delta_nll_full_cond`.
 - **Multi-Fraction Spans:** Deterministic `inpaint`, `outpaint_n`, and `outpaint_c` likelihoods and accuracies across `{15%, 30%, 50%}` span fractions.
 - **Inpainting/Outpainting Sampling (`inpaint_sample/*`):** Generates 30% span completions and measures `clamp_integrity` (must be `1.0`), `span_recovery_id`, `junction_2mer_jsd` across splice seams, and `family_retention_acc` (via `pyhmmer`).
-- **`pyhmmer` Novelty & Pfam Retrieval (`novelty/*`, `retrieval/*`):**
-  - Searches generated sequences against the training database with `pyhmmer.hmmer.phmmer` (`E < 1e-3`, identity normalized by $\min(L_q, L_t)$).
+- **`pyhmmer` Novelty & Pfam Retrieval (`novelty_uncond/*`, `novelty_cond/*`, `novelty/*`, `retrieval/*`):**
+  - Searches generated sequences against the training database in a single `pyhmmer.hmmer.phmmer` pass (`E < 1e-3`, identity normalized by $\min(L_q, L_t)$) via `phmmer_novelty_by_group`, reporting unconditional (`novelty_uncond/*`), conditioned (`novelty_cond/*`), and combined (`novelty/*`) novelty separately.
   - Novelty/memorization: `exact_match_rate`, `median_nn_id`, `p95_nn_id`, `max_nn_id`, `frac_nn_id_gt_50`, `frac_nn_id_gt_80`, `hit_rate_e1e3`.
   - Conditioned retrieval (matching against multi-domain `all_pfam_ids`): `family_top1_acc`, `family_top5_acc`, `novel_family_top1_acc` ($<50\%$ train identity), `novel_family_top1_acc_40` ($<40\%$ train identity), and `superkingdom_top1_acc`.
 - **`pyopal` SIMD Diversity (`diversity/*`):**

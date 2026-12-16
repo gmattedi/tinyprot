@@ -4,13 +4,13 @@
 
 ## Overview
 
-- **Formulation:** Absorbing-state continuous-time **MDLM (SUBS)** training (`log-linear` or `cosine` schedules, exact continuous-time NELBO loss) paired with **Ancestral MDLM** and **Confidence-Guided ReMDM** reverse samplers and log-probability-space classifier-free guidance (CFG).
+- **Formulation:** Absorbing-state continuous-time **MDLM (SUBS)** training (`cosine` default or `log-linear` schedules, exact continuous-time NELBO loss with `max_loss_weight=20.0`, `min_active_tokens=16.0`, and `logit_z_loss_weight=1e-4`) paired with **Ancestral MDLM**, **Confidence-Guided ReMDM** (stored masked-time confidence), and **ReMDM-cap** (unbiased uniform remasking) reverse samplers with log-probability-space classifier-free guidance (CFG).
 - **Architecture (`Featurizer` / `Trunk` / `Head`):**
-  - `ProteinFeaturizer`: 24-token vocabulary (`20` canonical AAs + `[MASK]`, `[PAD]`, `[BOS]`, `[EOS]`), sinusoidal time embeddings, continuous physicochemical conditioning (`log_length`, `net_charge_per_res`, `gravy`, `isoelectric_point`, `aromaticity`, `frac_charged`) with explicit observation masks, categorical conditioning (`superkingdom`, Top-256 `fold_family`), and per-property CFG dropout.
-  - `DiT1DTrunk`: Domain-agnostic 1D Diffusion Transformer with Pre-RMSNorm, QK-RMSNorm, RoPE, AdaLN-Single, and SwiGLU FFN across 4 static length buckets (`128 / 256 / 384 / 512`).
+  - `ProteinFeaturizer`: 24-token vocabulary (`20` canonical AAs + `[MASK]`, `[PAD]`, `[BOS]`, `[EOS]`), sinusoidal time embeddings, continuous physicochemical conditioning (`log_length`, `net_charge_per_res`, `gravy`, `isoelectric_point`, `aromaticity`, `frac_charged`) with explicit observation masks, continuous jitter (`cont_jitter_std=0.05`) + MLP dropout (`cont_dropout_rate=0.10`), categorical conditioning (`superkingdom`, Top-256 `fold_family`), and per-property CFG dropout (`p_uncond=0.10`, `p_prop_drop=0.40`).
+  - `DiT1DTrunk`: Domain-agnostic 1D Diffusion Transformer with Pre-RMSNorm, QK-RMSNorm, RoPE, AdaLN-Single, SwiGLU FFN, residual dropout (`0.10`), and linearly scheduled DropPath (`0.10`) across 4 static length buckets (`128 / 256 / 384 / 512`).
   - `ProteinDiffusionHead`: Final AdaLN-Zero + float32 projection over the 20 canonical amino acids (exact SUBS).
 - **Inpainting, Outpainting & Motif Scaffolding:** Trained with an 80/20 mixture of pure i.i.d. MDLM and structured active-region masking (internal spans, N-terminal prefixes, C-terminal suffixes) and exposed via a unified prompt DSL (`MKTLLV[30]GKLPA`, `[40]MKTLLVAGK[40]`, `[25]HE__H[40]E[20]`).
-- **3-Tier Evaluation Suite:** Tier 1 training scalars (TensorBoard + JSONL), Tier 2 periodic EMA validation (exact NELBO/PPL, fixed-`t` recovery, span NLL/acc, biophysical realism & property fidelity), and Tier 3 post-training test evaluation (conditioning attribution, multi-fraction spans, `pyhmmer` novelty & Pfam retrieval, and `pyopal` SIMD pairwise identity diversity).
+- **3-Tier Evaluation Suite:** Tier 1 windowed training scalars (TensorBoard + JSONL, including `loss_z`, `grad_norm_max`, `grad_clip_frac`), Tier 2 periodic EMA validation (exact NELBO/PPL, fixed-`t` recovery, span NLL/acc, biophysical realism, `distinct_3mer_ratio`, property fidelity, and unified `selection_score` best-checkpointing), and Tier 3 post-training test evaluation (conditioning attribution, multi-fraction spans, separate `novelty_uncond/*` & `novelty_cond/*` `pyhmmer` novelty & Pfam retrieval, and `pyopal` SIMD pairwise identity diversity).
 
 ## Setup
 
@@ -138,12 +138,14 @@ Package-level overviews live alongside the source tree:
 
 ## Development
 
-Run linting, formatting, type checking, tests, and pre-commit hooks:
+Common development workflows are available through the root [`Makefile`](Makefile) (run `make` or `make help` to list all targets):
 
 ```bash
-uv run ruff check --fix .
-uv run ruff format .
-uv run ty check
-uv run pytest
-uv run pre-commit run --all-files
+make sync         # uv sync --extra eval --extra data --extra docs + pre-commit install
+make format       # ruff check --fix + ruff format
+make lint         # ruff check + ruff format --check + ty check
+make pre-commit   # pre-commit run --all-files
+make test         # pytest
+make docs         # mkdocs build --strict
+make check        # pre-commit + test + docs
 ```
