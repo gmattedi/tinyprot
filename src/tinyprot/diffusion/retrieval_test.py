@@ -119,6 +119,43 @@ def test_phmmer_empty_inputs_and_empty_db():
         empty_res["superkingdom_top1_acc"],
     ) == (0.0, 0.0, 0.0)
 
+
+def test_phmmer_novelty_by_group_runs_single_search_and_matches_splits(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    ref_db = _make_ref_db()
+    uncond = [_FAM_A, "W" * 60]
+    cond = [_FAM_B]
+    expected_uncond = retrieval.phmmer_novelty_and_retrieval(uncond, ref_db)
+    expected_cond = retrieval.phmmer_novelty_and_retrieval(cond, ref_db)
+    expected_all = retrieval.phmmer_novelty_and_retrieval([*uncond, *cond], ref_db)
+
+    real_search = retrieval._run_phmmer_search
+    calls = 0
+
+    def _counting_search(
+        seqs: list[str],
+        db: retrieval.ReferenceDatabase,
+        exact: np.ndarray,
+        evalue: float,
+        cpus: int,
+    ) -> tuple[np.ndarray, np.ndarray, list[list[int]]]:
+        nonlocal calls
+        calls += 1
+        return real_search(seqs, db, exact, evalue, cpus)
+
+    monkeypatch.setattr(retrieval, "_run_phmmer_search", _counting_search)
+    grouped = retrieval.phmmer_novelty_by_group(
+        {"novelty_uncond": uncond, "novelty_cond": cond},
+        ref_db,
+        combined_key="novelty",
+    )
+    assert calls == 1
+    assert grouped["novelty_uncond"] == expected_uncond
+    assert grouped["novelty_cond"] == expected_cond
+    assert grouped["novelty"] == expected_all
+    assert retrieval.phmmer_novelty_by_group({"a": [], "b": []}, ref_db, combined_key="all") == {}
+
     empty_db = retrieval.ReferenceDatabase(
         accessions=(), sequences=(), fold_family_ids=(), all_pfam_ids=(), superkingdom_ids=()
     )

@@ -1,6 +1,6 @@
 """Homology retrieval, novelty, and SIMD pairwise-identity evaluation."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import dataclasses
 from typing import Final
 
@@ -238,6 +238,86 @@ def _superkingdom_retrieval_metrics(
     return {"superkingdom_top1_acc": top1_hits / float(eval_count) if eval_count > 0 else 0.0}
 
 
+def _summarize_novelty(
+    exact_matches: np.ndarray,
+    nn_ids: np.ndarray,
+    has_sig_hit: np.ndarray,
+) -> dict[str, float]:
+    """Aggregates per-query novelty arrays into summary metrics."""
+    if exact_matches.size == 0:
+        return _empty_retrieval_results(include_pfam=False, include_superkingdom=False)
+    return {
+        "exact_match_rate": float(np.mean(exact_matches)),
+        "median_nn_id": float(np.median(nn_ids)),
+        "p95_nn_id": float(np.percentile(nn_ids, 95)),
+        "max_nn_id": float(np.max(nn_ids)),
+        "frac_nn_id_gt_50": float(np.mean(nn_ids > _NOVELTY_ID_50)),
+        "frac_nn_id_gt_80": float(np.mean(nn_ids > _HIGH_ID_80)),
+        "hit_rate_e1e3": float(np.mean(has_sig_hit)),
+    }
+
+
+def phmmer_novelty_by_group(
+    groups: Mapping[str, Sequence[str]],
+    ref_db: ReferenceDatabase,
+    *,
+    evalue_threshold: float = 1e-3,
+    cpus: int = 1,
+    combined_key: str | None = None,
+) -> dict[str, dict[str, float]]:
+    """Evaluates ``phmmer`` novelty across named sequence groups in a single DB search.
+
+    Concatenates all non-empty groups into one ``phmmer`` pass so ``ref_db`` is
+    digitized only once, then slices per-query hits to summarize each non-empty
+    group and (when ``combined_key`` is set) the union of all groups.
+
+    Args:
+        groups: Mapping from group prefix to sequences to score against ``ref_db``.
+        ref_db: Reference database (typically the training split).
+        evalue_threshold: Maximum full-sequence E-value for significant hits.
+        cpus: Number of worker threads passed to ``pyhmmer.hmmer.phmmer``.
+        combined_key: Optional output key for combined metrics over all sequences.
+
+    Returns:
+        Mapping from non-empty group name (plus ``combined_key``) to novelty dicts.
+
+    Raises:
+        ImportError: If ``pyhmmer`` is not installed.
+        ValueError: If ``evalue_threshold <= 0`` or ``cpus <= 0``.
+    """
+    _require_optional_dep(pyhmmer, "pyhmmer", "homology novelty and retrieval evaluation")
+    if evalue_threshold <= 0.0:
+        raise ValueError(f"evalue_threshold must be positive, got {evalue_threshold}.")
+    if cpus <= 0:
+        raise ValueError(f"cpus must be positive, got {cpus}.")
+
+    all_seqs: list[str] = []
+    slices: list[tuple[str, int, int]] = []
+    for name, seqs in groups.items():
+        if seqs:
+            start = len(all_seqs)
+            all_seqs.extend(seqs)
+            slices.append((name, start, len(all_seqs)))
+    if not all_seqs:
+        return {}
+
+    ref_seq_set = frozenset(seq for seq in ref_db.sequences if seq)
+    exact_matches = np.array([bool(seq) and seq in ref_seq_set for seq in all_seqs], dtype=bool)
+    nn_ids, has_sig_hit, _ = _run_phmmer_search(
+        all_seqs, ref_db, exact_matches, evalue_threshold, cpus
+    )
+
+    summaries = {
+        name: _summarize_novelty(
+            exact_matches[start:end], nn_ids[start:end], has_sig_hit[start:end]
+        )
+        for name, start, end in slices
+    }
+    if combined_key is not None:
+        summaries[combined_key] = _summarize_novelty(exact_matches, nn_ids, has_sig_hit)
+    return summaries
+
+
 def phmmer_novelty_and_retrieval(
     generated_seqs: Sequence[str],
     ref_db: ReferenceDatabase,
@@ -300,15 +380,7 @@ def phmmer_novelty_and_retrieval(
         generated_seqs, ref_db, exact_matches, evalue_threshold, cpus
     )
 
-    results: dict[str, float] = {
-        "exact_match_rate": float(np.mean(exact_matches)),
-        "median_nn_id": float(np.median(nn_ids)),
-        "p95_nn_id": float(np.percentile(nn_ids, 95)),
-        "max_nn_id": float(np.max(nn_ids)),
-        "frac_nn_id_gt_50": float(np.mean(nn_ids > _NOVELTY_ID_50)),
-        "frac_nn_id_gt_80": float(np.mean(nn_ids > _HIGH_ID_80)),
-        "hit_rate_e1e3": float(np.mean(has_sig_hit)),
-    }
+    results = _summarize_novelty(exact_matches, nn_ids, has_sig_hit)
     if target_pfams is not None:
         results.update(_family_retrieval_metrics(target_pfams, ref_db, sig_hit_ref_indices, nn_ids))
     if target_superkingdoms is not None:

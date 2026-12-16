@@ -168,6 +168,8 @@ def test_kmer_jaccard_diversity_and_positional_entropy():
     assert math.isclose(metrics.positional_entropy(samples, [1, 3]), 2.0, abs_tol=1e-12)
     with pytest.raises(ValueError, match="out of range"):
         metrics.positional_entropy(samples, [4])
+    with pytest.raises(ValueError, match="k must be >= 1"):
+        metrics.distinct_kmer_ratio(["ACDE"], k=0)
 
 
 @pytest.mark.parametrize(
@@ -194,9 +196,6 @@ def test_distinct_3mer_ratio_catches_homopolymer_and_alternating_collapse(
         # while distinct_3mer_ratio flags severe collapse (< 0.05).
         assert math.isclose(div["pw_3mer_jaccard_mean"], 1.0, abs_tol=1e-12)
         assert div["distinct_3mer_ratio"] < 0.05
-
-    with pytest.raises(ValueError, match="k must be >= 1"):
-        metrics.distinct_kmer_ratio(["ACDE"], k=0)
 
 
 @pytest.mark.parametrize(

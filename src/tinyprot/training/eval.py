@@ -278,27 +278,14 @@ def evaluate_test(  # noqa: PLR0917
     ref_db: retrieval.ReferenceDatabase | None = None
     if run_retrieval and train_dataset is not None:
         ref_db = eval_sampling.build_reference_database(train_dataset)
-        nov_uncond = (
-            retrieval.phmmer_novelty_and_retrieval(uncond_seqs, ref_db, cpus=retrieval_cpus)
-            if uncond_seqs
-            else None
+        novelty_groups = retrieval.phmmer_novelty_by_group(
+            {"novelty_uncond": uncond_seqs, "novelty_cond": cond_seqs},
+            ref_db,
+            cpus=retrieval_cpus,
+            combined_key="novelty",
         )
-        nov_cond = (
-            retrieval.phmmer_novelty_and_retrieval(cond_seqs, ref_db, cpus=retrieval_cpus)
-            if cond_seqs
-            else None
-        )
-        if nov_uncond is not None:
-            results.update({f"novelty_uncond/{key}": value for key, value in nov_uncond.items()})
-        if nov_cond is not None:
-            results.update({f"novelty_cond/{key}": value for key, value in nov_cond.items()})
-        if nov_uncond is not None and nov_cond is not None:
-            nov_all = retrieval.phmmer_novelty_and_retrieval(
-                [*uncond_seqs, *cond_seqs], ref_db, cpus=retrieval_cpus
-            )
-            results.update({f"novelty/{key}": value for key, value in nov_all.items()})
-        elif (nov_only := nov_uncond or nov_cond) is not None:
-            results.update({f"novelty/{key}": value for key, value in nov_only.items()})
+        for prefix, metrics_map in novelty_groups.items():
+            results.update({f"{prefix}/{key}": value for key, value in metrics_map.items()})
         results.update(
             eval_sampling.evaluate_family_retrieval(
                 ctx,

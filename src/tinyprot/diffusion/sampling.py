@@ -254,7 +254,7 @@ def sample_tokens(  # noqa: PLR0917
     See ``guided_log_probs`` for conditioning and mask tensor conventions.
 
     Raises:
-        ValueError: If ``sampling_config.sampler`` is unsupported.
+        ValueError: If ``sampler``, ``temperature``, or ``cfg_scale`` is invalid.
     """
     if sampling_config.sampler not in tuple(config_lib.SamplerType):
         raise ValueError(f"Unsupported sampler type: {sampling_config.sampler!r}.")
