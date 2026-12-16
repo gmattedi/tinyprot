@@ -165,13 +165,56 @@ class ProteinDataset:
         )
 
 
+def compute_cluster_weights(
+    cluster_sizes: np.ndarray,
+    *,
+    gamma: float,
+    pseudocount: float = 0.0,
+) -> np.ndarray:
+    """Computes normalized inverse-cluster-size sampling probabilities.
+
+    For ``gamma > 0``, assigns unnormalized weight
+    ``w_i = (|C_i| + pseudocount) ** (-gamma)``; for ``gamma == 0``, returns
+    uniform probabilities.
+
+    Args:
+        cluster_sizes: 1D array of positive integer cluster sizes.
+        gamma: Non-negative inverse cluster-size exponent.
+        pseudocount: Non-negative additive smoothing constant dampening
+            singleton oversampling.
+
+    Returns:
+        1D ``float64`` probability vector summing to ``1.0``.
+
+    Raises:
+        ValueError: If ``cluster_sizes`` is empty or contains values ``< 1``,
+            or if ``gamma`` or ``pseudocount`` is non-finite or negative.
+    """
+    if not math.isfinite(gamma) or gamma < 0.0:
+        raise ValueError(f"cluster_balance_gamma must be finite and non-negative, got {gamma}.")
+    if not math.isfinite(pseudocount) or pseudocount < 0.0:
+        raise ValueError(
+            f"cluster_balance_pseudocount must be finite and non-negative, got {pseudocount}."
+        )
+    sizes = np.asarray(cluster_sizes, dtype=np.float64)
+    if sizes.size == 0:
+        raise ValueError("cluster_sizes must be non-empty.")
+    if float(sizes.min()) < 1.0:
+        raise ValueError("All cluster_size values must be >= 1.")
+    if gamma == 0.0:
+        weights = np.ones(sizes.shape, dtype=np.float64)
+    else:
+        weights = np.power(sizes + pseudocount, -gamma)
+    return weights / weights.sum()
+
+
 class BucketBatchIterator:
     """Static-bucket batch iterator supporting cluster-balanced training and eval.
 
     In training mode (``shuffle=True``), examples are drawn indefinitely with
-    inverse-cluster-size weights ``w_i ~ |C_i| ** (-gamma)`` and accumulated
-    into per-bucket buffers, emitting a full batch of ``batch_size`` whenever a
-    bucket fills up.
+    smoothed inverse-cluster-size weights
+    ``w_i ~ (|C_i| + pseudocount) ** (-gamma)`` and accumulated into per-bucket
+    buffers, emitting a full batch of ``batch_size`` whenever a bucket fills up.
 
     In evaluation mode (``shuffle=False``), sequences are grouped by bucket and
     iterated deterministically so every sequence in the dataset is visited
@@ -185,18 +228,14 @@ class BucketBatchIterator:
         buckets: Sequence[int],
         *,
         shuffle: bool,
-        cluster_balance_gamma: float = 0.75,
+        cluster_balance_gamma: float = 0.50,
+        cluster_balance_pseudocount: float = 0.0,
         seed: int = 0,
     ) -> None:
         if len(dataset) == 0:
             raise ValueError("Cannot iterate over an empty ProteinDataset.")
         if batch_size <= 0:
             raise ValueError(f"batch_size must be positive, got {batch_size}.")
-        if not math.isfinite(cluster_balance_gamma) or cluster_balance_gamma < 0.0:
-            raise ValueError(
-                "cluster_balance_gamma must be finite and non-negative, "
-                f"got {cluster_balance_gamma}."
-            )
         validated_buckets = config_lib.validate_buckets(buckets)
 
         max_token_len = int(dataset.token_lengths.max())
@@ -219,8 +258,11 @@ class BucketBatchIterator:
             side="left",
         )
 
-        weights = np.power(dataset.cluster_sizes.astype(np.float64), -cluster_balance_gamma)
-        self._sample_probs: np.ndarray = weights / weights.sum()
+        self._sample_probs: np.ndarray = compute_cluster_weights(
+            dataset.cluster_sizes,
+            gamma=cluster_balance_gamma,
+            pseudocount=cluster_balance_pseudocount,
+        )
 
     def __iter__(self) -> Iterator[batch.ProteinBatch]:
         if self._shuffle:

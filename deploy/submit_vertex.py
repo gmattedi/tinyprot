@@ -74,10 +74,10 @@ MODE_DEFAULTS: Final[Mapping[JobMode, ModeDefaults]] = {
         run_name="tinyprot-base",
         timeout_s=21_600,
         batch_size=256,
-        num_steps=50_000,
+        num_steps=35_000,
         eval_every=2_500,
-        checkpoint_every=1_000,
-        expected_cost_note="Typical 50k-step run (~3-5h on Spot A100): ~$4-$6",
+        checkpoint_every=2_500,
+        expected_cost_note="Typical 35k-step run (~2.5-3h on Spot A100): ~$3.00-$3.60",
     ),
     "eval": ModeDefaults(
         run_name="tinyprot-base",

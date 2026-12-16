@@ -26,6 +26,8 @@ class LossOutput:
         num_masked_tokens: Total number of masked positions evaluated in the batch.
         masked_accuracy: Fraction of masked positions whose argmax prediction
             matches ``clean_tokens`` (``0.0`` if no tokens are masked).
+        z_loss: Mean squared ``logsumexp(logits)`` over evaluated masked
+            positions when ``z_loss_weight > 0.0``, otherwise ``0.0``.
     """
 
     total_loss: jt.Float[jt.Array, ""]
@@ -34,6 +36,7 @@ class LossOutput:
     per_example_nll: jt.Float[jt.Array, "batch"]  # noqa: F821
     num_masked_tokens: jt.Int[jt.Array, ""]
     masked_accuracy: jt.Float[jt.Array, ""]
+    z_loss: jt.Float[jt.Array, ""]
 
 
 def _masked_mean(
@@ -61,13 +64,16 @@ def mdlm_nelbo_loss(  # noqa: PLR0917
     *,
     is_active_region: jt.Bool[jt.Array, "batch"] | None = None,  # noqa: F821
     clip_weight: bool = True,
+    z_loss_weight: float = 0.0,
 ) -> LossOutput:
     """Computes the exact continuous-time SUBS MDLM NELBO loss.
 
     For each example ``b``, evaluates:
-        ``per_example_nll[b] = w(t_b) * sum_{i in M_b} CE(logits[b, i], x[b, i]) / max(|A_b|, 1)``
+        ``per_example_nll[b] = w(t_b) * sum_{i in M_b} CE(logits[b, i], x[b, i]) / denom_b``
     where ``w(t) = -alpha'(t) / (1 - alpha(t))`` (optionally capped at
-    ``noise_config.max_loss_weight`` when ``clip_weight=True``).
+    ``noise_config.max_loss_weight`` when ``clip_weight=True``) and
+    ``denom_b = max(|A_b|, min_active_tokens)`` when ``clip_weight=True`` or
+    exact ``max(|A_b|, 1)`` when ``clip_weight=False``.
 
     Non-AA tokens (``[BOS]``, ``[EOS]``, ``[PAD]``) are clamped safely before
     gathering log-probabilities and strictly zeroed out via ``masked_positions``.
@@ -81,10 +87,15 @@ def mdlm_nelbo_loss(  # noqa: PLR0917
         noise_config: Diffusion noise schedule configuration.
         is_active_region: Optional boolean indicator of shape ``(B,)`` marking
             structured active-region examples. Defaults to all ``False``.
-        clip_weight: If ``True``, caps ``w(t)`` at ``noise_config.max_loss_weight``.
+        clip_weight: If ``True``, caps ``w(t)`` at ``noise_config.max_loss_weight``
+            and floors ``active_counts`` at ``noise_config.min_active_tokens``.
+        z_loss_weight: When positive, computes mean ``logsumexp(logits) ** 2``
+            over evaluated masked positions and stores it in ``LossOutput.z_loss``
+            without altering the pure NELBO fields.
 
     Returns:
-        ``LossOutput`` containing total, split, and per-example losses plus accuracy.
+        ``LossOutput`` containing total, split, and per-example losses, accuracy,
+        and optional logit ``z_loss``.
     """
     logits_f32 = jnp.asarray(logits, dtype=jnp.float32)
     log_probs = jax.nn.log_softmax(logits_f32, axis=-1)
@@ -100,6 +111,8 @@ def mdlm_nelbo_loss(  # noqa: PLR0917
 
     weights = schedule.loss_weight(t, noise_config, clip=clip_weight)
     active_counts = jnp.maximum(jnp.sum(active_mask, axis=-1), jnp.int32(1)).astype(jnp.float32)
+    if clip_weight:
+        active_counts = jnp.maximum(active_counts, jnp.float32(noise_config.min_active_tokens))
     per_example_nll = weights * jnp.sum(masked_ce, axis=-1) / active_counts
     total_loss = jnp.mean(per_example_nll)
 
@@ -121,6 +134,17 @@ def mdlm_nelbo_loss(  # noqa: PLR0917
         jnp.float32(0.0),
     )
 
+    if z_loss_weight > 0.0:
+        log_z = jax.nn.logsumexp(logits_f32, axis=-1)
+        z_loss_sum = jnp.sum(jnp.where(eval_mask, log_z * log_z, jnp.float32(0.0)))
+        z_loss = jnp.where(
+            num_masked_tokens > jnp.int32(0),
+            z_loss_sum / jnp.maximum(num_masked_tokens, jnp.int32(1)).astype(jnp.float32),
+            jnp.float32(0.0),
+        )
+    else:
+        z_loss = jnp.float32(0.0)
+
     return LossOutput(
         total_loss=total_loss,
         mdlm_loss=mdlm_loss,
@@ -128,4 +152,5 @@ def mdlm_nelbo_loss(  # noqa: PLR0917
         per_example_nll=per_example_nll,
         num_masked_tokens=num_masked_tokens,
         masked_accuracy=masked_accuracy,
+        z_loss=z_loss,
     )

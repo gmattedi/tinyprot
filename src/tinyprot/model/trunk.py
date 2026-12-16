@@ -52,6 +52,24 @@ def _apply_rope(
     return rotated.astype(orig_dtype)
 
 
+@jt.typed
+def _drop_path(
+    x: jt.Float[jt.Array, "batch seq hidden_dim"],
+    *,
+    drop_prob: float,
+    deterministic: bool,
+    rng: jax.Array | None,
+) -> jt.Float[jt.Array, "batch seq hidden_dim"]:
+    """Applies per-example stochastic depth with inverted scaling."""
+    if deterministic or drop_prob <= 0.0:
+        return x
+    if rng is None:
+        raise ValueError("dropout rng must be provided when drop_path is active.")
+    keep_prob = 1.0 - drop_prob
+    keep_mask = jax.random.bernoulli(rng, p=keep_prob, shape=(x.shape[0], 1, 1)).astype(x.dtype)
+    return x * (keep_mask / jnp.asarray(keep_prob, dtype=x.dtype))
+
+
 class DiTBlock(nn.Module):
     """Single 1D DiT block with AdaLN-Single, QK-RMSNorm RoPE MHA, and SwiGLU FFN.
 
@@ -61,6 +79,8 @@ class DiTBlock(nn.Module):
         mlp_dim: Intermediate hidden dimension of the SwiGLU FFN.
         use_bf16: Whether matmuls and attention execute in ``bfloat16``.
         attention_impl: Backend selection for ``jax.nn.dot_product_attention``.
+        dropout_rate: Residual dropout probability for attention and FFN outputs.
+        drop_path_rate: Stochastic depth drop probability for this block.
     """
 
     hidden_dim: int
@@ -68,6 +88,8 @@ class DiTBlock(nn.Module):
     mlp_dim: int
     use_bf16: bool = True
     attention_impl: Literal["auto", "cudnn", "xla"] = "auto"
+    dropout_rate: float = 0.0
+    drop_path_rate: float = 0.0
 
     @override
     @nn.compact
@@ -81,6 +103,7 @@ class DiTBlock(nn.Module):
         seq_mask: jt.Bool[jt.Array, "batch seq"],
         rope_cos: jt.Float[jt.Array, "1 seq 1 half_dim"],
         rope_sin: jt.Float[jt.Array, "1 seq 1 half_dim"],
+        deterministic: bool = True,
     ) -> jt.Float[jt.Array, "batch seq hidden_dim"]:
         """Applies attention and SwiGLU FFN sub-blocks with masked residuals."""
         compute_dtype = jnp.bfloat16 if self.use_bf16 else jnp.float32
@@ -136,11 +159,20 @@ class DiTBlock(nn.Module):
             param_dtype=jnp.float32,
             name="out_proj",
         )(attn)
-        x = jnp.where(
-            seq_mask[..., None],
-            x + gate_msa[:, None, :] * attn_out.astype(jnp.float32),
-            jnp.float32(0.0),
-        )
+        attn_out_f32 = attn_out.astype(jnp.float32)
+        if self.dropout_rate > 0.0:
+            attn_out_f32 = nn.Dropout(rate=self.dropout_rate, name="attn_dropout")(
+                attn_out_f32, deterministic=deterministic
+            )
+        attn_residual = gate_msa[:, None, :] * attn_out_f32
+        if not deterministic and self.drop_path_rate > 0.0:
+            attn_residual = _drop_path(
+                attn_residual,
+                drop_prob=self.drop_path_rate,
+                deterministic=deterministic,
+                rng=self.make_rng("dropout"),
+            )
+        x = jnp.where(seq_mask[..., None], x + attn_residual, jnp.float32(0.0))
 
         norm2 = nn.RMSNorm(dtype=jnp.float32, param_dtype=jnp.float32, name="norm2")(x)
         h_mlp = (1.0 + scale_mlp[:, None, :]) * norm2 + shift_mlp[:, None, :]
@@ -160,11 +192,20 @@ class DiTBlock(nn.Module):
             param_dtype=jnp.float32,
             name="ffn_down",
         )(ffn_hidden)
-        return jnp.where(
-            seq_mask[..., None],
-            x + gate_mlp[:, None, :] * ffn_out.astype(jnp.float32),
-            jnp.float32(0.0),
-        )
+        ffn_out_f32 = ffn_out.astype(jnp.float32)
+        if self.dropout_rate > 0.0:
+            ffn_out_f32 = nn.Dropout(rate=self.dropout_rate, name="ffn_dropout")(
+                ffn_out_f32, deterministic=deterministic
+            )
+        ffn_residual = gate_mlp[:, None, :] * ffn_out_f32
+        if not deterministic and self.drop_path_rate > 0.0:
+            ffn_residual = _drop_path(
+                ffn_residual,
+                drop_prob=self.drop_path_rate,
+                deterministic=deterministic,
+                rng=self.make_rng("dropout"),
+            )
+        return jnp.where(seq_mask[..., None], x + ffn_residual, jnp.float32(0.0))
 
 
 class DiT1DTrunk(nn.Module):
@@ -185,6 +226,8 @@ class DiT1DTrunk(nn.Module):
         c: jt.Float[jt.Array, "batch hidden_dim"],
         lengths: jt.Int[jt.Array, "batch"],  # noqa: F821
         seq_mask: jt.Bool[jt.Array, "batch seq"] | None = None,
+        *,
+        deterministic: bool = True,
     ) -> jt.Float[jt.Array, "batch seq hidden_dim"]:
         """Transforms sequence representations ``x`` conditioned on ``c``."""
         batch_size, seq_len, hidden_dim = x.shape
@@ -216,21 +259,49 @@ class DiT1DTrunk(nn.Module):
         shared_mod = shared_mod.reshape(batch_size, 6, self.config.hidden_dim)
 
         h = jnp.where(seq_mask[..., None], x.astype(jnp.float32), jnp.float32(0.0))
-        block_cls = nn.remat(DiTBlock) if self.config.remat else DiTBlock
-        for layer_idx in range(self.config.num_layers):
-            h = block_cls(
+        num_layers = self.config.num_layers
+        denom = max(num_layers - 1, 1)
+
+        def _call_block(
+            block: DiTBlock,
+            block_x: jt.Float[jt.Array, "batch seq hidden_dim"],
+            block_mod: jt.Float[jt.Array, "batch 6 hidden_dim"],
+            *,
+            block_lengths: jt.Int[jt.Array, "batch"],  # noqa: F821
+            block_mask: jt.Bool[jt.Array, "batch seq"],
+            block_cos: jt.Float[jt.Array, "1 seq 1 half_dim"],
+            block_sin: jt.Float[jt.Array, "1 seq 1 half_dim"],
+        ) -> jt.Float[jt.Array, "batch seq hidden_dim"]:
+            return block(
+                x=block_x,
+                shared_mod=block_mod,
+                lengths=block_lengths,
+                seq_mask=block_mask,
+                rope_cos=block_cos,
+                rope_sin=block_sin,
+                deterministic=deterministic,
+            )
+
+        run_block = nn.remat(_call_block) if self.config.remat else _call_block
+        for layer_idx in range(num_layers):
+            layer_drop_path = self.config.drop_path_rate * layer_idx / denom
+            block = DiTBlock(
                 hidden_dim=self.config.hidden_dim,
                 num_heads=self.config.num_heads,
                 mlp_dim=self.config.mlp_dim,
                 use_bf16=self.config.use_bf16,
                 attention_impl=self.config.attention_impl,
+                dropout_rate=self.config.dropout_rate,
+                drop_path_rate=layer_drop_path,
                 name=f"block_{layer_idx}",
-            )(
-                x=h,
-                shared_mod=shared_mod,
-                lengths=lengths,
-                seq_mask=seq_mask,
-                rope_cos=rope_cos,
-                rope_sin=rope_sin,
+            )
+            h = run_block(
+                block,
+                h,
+                shared_mod,
+                block_lengths=lengths,
+                block_mask=seq_mask,
+                block_cos=rope_cos,
+                block_sin=rope_sin,
             )
         return h

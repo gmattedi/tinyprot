@@ -135,7 +135,7 @@ def make_train_step(
     @jax.jit
     @jt.typed
     def train_step(state: TrainState, batch: batch_lib.ProteinBatch) -> TrainStepOutput:
-        next_rng, mask_rng, cfg_rng = jax.random.split(state.rng, 3)
+        next_rng, mask_rng, cfg_rng, dropout_rng = jax.random.split(state.rng, 4)
         masked = masking.corrupt_batch(
             mask_rng, batch, train_config.noise, train_config.masking, use_active_region=True
         )
@@ -152,6 +152,7 @@ def make_train_step(
                 tokens=masked.noisy_tokens,
                 training=True,
                 cfg_rng=cfg_rng,
+                dropout_rng=dropout_rng,
             )
             loss_out = losses_lib.mdlm_nelbo_loss(
                 logits,
@@ -162,8 +163,13 @@ def make_train_step(
                 train_config.noise,
                 is_active_region=masked.is_active_region,
                 clip_weight=True,
+                z_loss_weight=train_config.logit_z_loss_weight,
             )
-            return loss_out.total_loss, loss_out
+            objective = (
+                loss_out.total_loss
+                + jnp.float32(train_config.logit_z_loss_weight) * loss_out.z_loss
+            )
+            return objective, loss_out
 
         (_, loss_output), grads = jax.value_and_grad(loss_fn, has_aux=True)(state.params)
         grad_norm = jnp.asarray(optax.tree.norm(grads), dtype=jnp.float32)
@@ -300,6 +306,7 @@ class _StepWindow:
             "loss_total": float(loss_out.total_loss),
             "loss_mdlm": float(loss_out.mdlm_loss),
             "loss_active_region": float(loss_out.active_region_loss),
+            "loss_z": float(loss_out.z_loss),
             "grad_norm": float(step_out.grad_norm),
             "lr": float(step_out.learning_rate),
             "real_aa_per_sec": int(self.real_aa) / elapsed_s,
@@ -414,6 +421,7 @@ def train_loop(
             buckets=run_config.data.buckets,
             shuffle=True,
             cluster_balance_gamma=run_config.data.cluster_balance_gamma,
+            cluster_balance_pseudocount=run_config.data.cluster_balance_pseudocount,
             seed=run_config.seed + start_step,
         )
     )

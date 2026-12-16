@@ -45,18 +45,22 @@ def apply_cfg_dropout(
     rng: jax.Array,
     p_uncond: float,
     p_prop_drop: float,
+    cont_jitter_std: float = 0.0,
 ) -> tuple[
     jt.Float[jt.Array, "batch num_cont"],
     jt.Bool[jt.Array, "batch num_cont"],
     jt.Int[jt.Array, "batch 2"],
 ]:
-    """Applies joint and per-property classifier-free guidance dropout.
+    """Applies joint/per-property CFG dropout and optional continuous z-score jitter.
 
     With probability ``p_uncond``, every continuous and categorical condition for
     an example is jointly dropped. Independently, each continuous property and
     each categorical property is dropped with probability ``p_prop_drop``.
-    Dropped continuous values are zeroed (with their mask set to ``False``) and
-    dropped categorical IDs are set to ``0`` (``[NULL]``).
+    When ``cont_jitter_std > 0.0``, additive Gaussian noise with standard
+    deviation ``cont_jitter_std`` is applied to surviving observed continuous
+    properties. Dropped or originally unobserved continuous values are strictly
+    zeroed (with their mask set to ``False``) and dropped categorical IDs are
+    set to ``0`` (``[NULL]``).
 
     Args:
         cond_cont: Z-scored continuous property values.
@@ -65,11 +69,13 @@ def apply_cfg_dropout(
         rng: JAX PRNG key.
         p_uncond: Probability of jointly dropping all conditions per example.
         p_prop_drop: Probability of independently dropping each property.
+        cont_jitter_std: Standard deviation of Gaussian z-score noise added to
+            observed continuous entries.
 
     Returns:
         Tuple ``(dropped_cont, dropped_cont_mask, dropped_cat)``.
     """
-    uncond_rng, cont_rng, cat_rng = jax.random.split(rng, 3)
+    uncond_rng, cont_rng, cat_rng, jitter_rng = jax.random.split(rng, 4)
     batch_size = cond_cont.shape[0]
 
     keep_example = jax.random.bernoulli(
@@ -89,7 +95,13 @@ def apply_cfg_dropout(
     )
 
     dropped_cont_mask = cond_cont_mask & keep_example & keep_cont
-    dropped_cont = jnp.where(dropped_cont_mask, cond_cont, jnp.zeros_like(cond_cont))
+    cont_f32 = cond_cont.astype(jnp.float32)
+    if cont_jitter_std > 0.0:
+        noise = jnp.float32(cont_jitter_std) * jax.random.normal(
+            jitter_rng, cond_cont.shape, dtype=jnp.float32
+        )
+        cont_f32 = cont_f32 + noise
+    dropped_cont = jnp.where(dropped_cont_mask, cont_f32, jnp.zeros_like(cont_f32))
     dropped_cat = jnp.where(keep_example & keep_cat, cond_cat, jnp.zeros_like(cond_cat))
     return dropped_cont, dropped_cont_mask, dropped_cat
 
@@ -129,6 +141,8 @@ class ProteinFeaturizer(nn.Module):
         cond_cont: jt.Float[jt.Array, "batch num_cont"],
         cond_cont_mask: jt.Bool[jt.Array, "batch num_cont"],
         cond_cat: jt.Int[jt.Array, "batch 2"],
+        *,
+        training: bool = False,
     ) -> TrunkInputs:
         """Converts raw token and conditioning tensors into ``TrunkInputs``."""
         if cond_cont.shape[-1] != self.config.num_cont_props:
@@ -159,6 +173,10 @@ class ProteinFeaturizer(nn.Module):
         )
         cont_emb = nn.Dense(hidden_dim, param_dtype=jnp.float32, name="cont_mlp_1")(cont_features)
         cont_emb = nn.silu(cont_emb)
+        if self.config.cont_dropout_rate > 0.0:
+            cont_emb = nn.Dropout(rate=self.config.cont_dropout_rate, name="cont_dropout")(
+                cont_emb, deterministic=not training
+            )
         cont_emb = nn.Dense(hidden_dim, param_dtype=jnp.float32, name="cont_mlp_2")(cont_emb)
 
         sk_emb = nn.Embed(

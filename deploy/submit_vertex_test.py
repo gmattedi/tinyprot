@@ -60,10 +60,11 @@ def test_build_job_plan_yaml_and_cli_args_parse_with_tyro(
             assert run_cfg.train.warmup_steps == 5
             assert run_cfg.train.decay_steps == 30
         else:
-            assert run_cfg.num_steps == 50_000
+            assert run_cfg.num_steps == 35_000
             assert run_cfg.batch_size == 256
             assert run_cfg.eval_every == 2_500
-            assert run_cfg.train.decay_steps == 50_000
+            assert run_cfg.checkpoint_every == 2_500
+            assert run_cfg.train.decay_steps == 35_000
     else:
         eval_cfg = tyro.cli(config_lib.EvalConfig, args=args[1:])
         assert eval_cfg.split is config_lib.Split.TEST

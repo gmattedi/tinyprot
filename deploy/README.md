@@ -69,9 +69,9 @@ uv run python deploy/submit_vertex.py --mode smoke --dry-run
 uv run python deploy/submit_vertex.py --mode smoke
 ```
 
-## 5. Full Spot A100 Training (~$4–$6)
+## 5. Full Spot A100 Training (~$3.00–$3.60)
 
-Launch the full 50k-step `tinyprot-base` run (`batch_size=256`, `eval_every=2500`, `checkpoint_every=1000`, `timeout_s=21600`):
+Launch the full 35k-step `tinyprot-base` run (`batch_size=256`, `eval_every=2500`, `checkpoint_every=2500`, `timeout_s=21600`):
 
 ```bash
 uv run python deploy/submit_vertex.py --mode train --run-name tinyprot-base --dry-run

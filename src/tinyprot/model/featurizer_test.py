@@ -156,3 +156,72 @@ def test_featurizer_cfg_null_vs_zero_and_validation():
             jnp.ones((1, cfg.num_cont_props + 1), dtype=bool),
             cond_cat,
         )
+
+
+def test_apply_cfg_dropout_jitter_perturbs_observed_and_zeros_masked():
+    cond_cont = jnp.array(
+        [[1.0, 2.0, -1.5, 0.5, 0.0, -0.5], [0.2, -0.3, 0.4, -0.5, 0.6, -0.7]],
+        dtype=jnp.float32,
+    )
+    cond_cont_mask = jnp.array(
+        [[True, False, True, False, True, True], [False, True, True, True, False, True]],
+        dtype=bool,
+    )
+    cond_cat = jnp.array([[1, 5], [2, 8]], dtype=jnp.int32)
+
+    jittered_a, mask_a, _ = featurizer.apply_cfg_dropout(
+        cond_cont,
+        cond_cont_mask,
+        cond_cat,
+        rng=jax.random.PRNGKey(7),
+        p_uncond=0.0,
+        p_prop_drop=0.0,
+        cont_jitter_std=0.05,
+    )
+    jittered_b, _, _ = featurizer.apply_cfg_dropout(
+        cond_cont,
+        cond_cont_mask,
+        cond_cat,
+        rng=jax.random.PRNGKey(8),
+        p_uncond=0.0,
+        p_prop_drop=0.0,
+        cont_jitter_std=0.05,
+    )
+    assert np.array_equal(np.asarray(mask_a), np.asarray(cond_cont_mask))
+    assert np.all(np.asarray(jittered_a)[~np.asarray(cond_cont_mask)] == 0.0)
+    assert np.all(np.asarray(jittered_b)[~np.asarray(cond_cont_mask)] == 0.0)
+    obs = np.asarray(cond_cont_mask)
+    assert np.all(np.asarray(jittered_a)[obs] != np.asarray(cond_cont)[obs])
+    assert not np.allclose(np.asarray(jittered_a)[obs], np.asarray(jittered_b)[obs])
+
+
+def test_featurizer_cont_dropout_adds_zero_params_and_is_training_only():
+    cfg_plain = _tiny_featurizer_config().model_copy(update={"cont_dropout_rate": 0.0})
+    cfg_drop = _tiny_featurizer_config().model_copy(update={"cont_dropout_rate": 0.25})
+    mod_plain = featurizer.ProteinFeaturizer(config=cfg_plain)
+    mod_drop = featurizer.ProteinFeaturizer(config=cfg_drop)
+
+    args = (
+        jnp.array([[vocab.BOS_ID, 0, 1, vocab.EOS_ID]], dtype=jnp.int32),
+        jnp.ones((1, 4), dtype=bool),
+        jnp.array([4], dtype=jnp.int32),
+        jnp.array([0.5], dtype=jnp.float32),
+        jnp.ones((1, cfg_plain.num_cont_props), dtype=jnp.float32),
+        jnp.ones((1, cfg_plain.num_cont_props), dtype=bool),
+        jnp.array([[1, 2]], dtype=jnp.int32),
+    )
+    vars_plain = mod_plain.init(jax.random.PRNGKey(0), *args)
+    vars_drop = mod_drop.init(jax.random.PRNGKey(0), *args)
+    assert jax.tree_util.tree_structure(vars_plain) == jax.tree_util.tree_structure(vars_drop)
+
+    eval_out_1 = mod_drop.apply(vars_drop, *args, training=False)
+    eval_out_2 = mod_drop.apply(vars_drop, *args, training=False)
+    assert isinstance(eval_out_1, featurizer.TrunkInputs)
+    assert isinstance(eval_out_2, featurizer.TrunkInputs)
+    assert np.array_equal(np.asarray(eval_out_1.c), np.asarray(eval_out_2.c))
+
+    train_a = mod_drop.apply(vars_drop, *args, training=True, rngs={"dropout": jax.random.key(1)})
+    train_b = mod_drop.apply(vars_drop, *args, training=True, rngs={"dropout": jax.random.key(2)})
+    assert isinstance(train_a, featurizer.TrunkInputs)
+    assert isinstance(train_b, featurizer.TrunkInputs)
+    assert not np.allclose(np.asarray(train_a.c), np.asarray(train_b.c))
