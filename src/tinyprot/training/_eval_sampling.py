@@ -143,6 +143,9 @@ def sample_cond_and_uncond(
     if num_uncond_samples > 0:
         uncond_indices = _draw_dataset_indices(rng_uncond_idx, len(dataset), num_uncond_samples)
         uncond_prompts = _de_novo_prompts_for_indices(dataset, uncond_indices, ctx.max_aa_len)
+        # Intentionally pass all-null conditioning with cfg_scale=0.0 (uncond_sampler) so
+        # unconditional evaluation matches nll_uncond, unlike sample_prompts which optionally
+        # auto-fills log_length from property_stats.
         uncond_seqs = _sample_prompts_batched(
             ctx,
             ctx.kernels.uncond_sampler,

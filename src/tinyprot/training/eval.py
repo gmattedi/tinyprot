@@ -278,10 +278,14 @@ def evaluate_test(  # noqa: PLR0917
     ref_db: retrieval.ReferenceDatabase | None = None
     if run_retrieval and train_dataset is not None:
         ref_db = eval_sampling.build_reference_database(train_dataset)
-        novelty_seqs = [*uncond_seqs, *cond_seqs]
-        if novelty_seqs:
-            nov = retrieval.phmmer_novelty_and_retrieval(novelty_seqs, ref_db, cpus=retrieval_cpus)
-            results.update({f"novelty/{key}": value for key, value in nov.items()})
+        novelty_groups = retrieval.phmmer_novelty_by_group(
+            {"novelty_uncond": uncond_seqs, "novelty_cond": cond_seqs},
+            ref_db,
+            cpus=retrieval_cpus,
+            combined_key="novelty",
+        )
+        for prefix, metrics_map in novelty_groups.items():
+            results.update({f"{prefix}/{key}": value for key, value in metrics_map.items()})
         results.update(
             eval_sampling.evaluate_family_retrieval(
                 ctx,

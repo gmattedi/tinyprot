@@ -19,7 +19,9 @@ from tinyprot.model import _test_utils as model_test_utils
 from tinyprot.model import denoiser as denoiser_lib
 
 type _ModelAndParams = tuple[denoiser_lib.ProteinDenoiser, Mapping[str, Any]]
-_SAMPLERS = (config_lib.SamplerType.ANCESTRAL, config_lib.SamplerType.REMDM)
+_ST = config_lib.SamplerType
+_SC = config_lib.ScheduleType
+_SAMPLERS = (_ST.ANCESTRAL, _ST.REMDM, _ST.REMDM_CAP)
 
 
 def _tiny_denoiser(
@@ -164,10 +166,12 @@ def test_guided_log_probs_invalid_args(
 @pytest.mark.parametrize(
     ("sampler_type", "schedule_type", "remask_rate"),
     (
-        (config_lib.SamplerType.ANCESTRAL, config_lib.ScheduleType.LOG_LINEAR, 0.0),
-        (config_lib.SamplerType.ANCESTRAL, config_lib.ScheduleType.COSINE, 0.0),
-        (config_lib.SamplerType.REMDM, config_lib.ScheduleType.LOG_LINEAR, 0.15),
-        (config_lib.SamplerType.REMDM, config_lib.ScheduleType.COSINE, 0.50),
+        (_ST.ANCESTRAL, _SC.LOG_LINEAR, 0.0),
+        (_ST.ANCESTRAL, _SC.COSINE, 0.0),
+        (_ST.REMDM, _SC.LOG_LINEAR, 0.15),
+        (_ST.REMDM, _SC.COSINE, 0.50),
+        (_ST.REMDM_CAP, _SC.LOG_LINEAR, 0.15),
+        (_ST.REMDM_CAP, _SC.COSINE, 0.50),
     ),
 )
 def test_sampling_canonical_output_and_clamping_all_modes(
@@ -202,44 +206,121 @@ def test_sampling_canonical_output_and_clamping_all_modes(
     assert out.sequences[4] == "MKTLLV"
 
 
-def test_remdm_step_remasks_lowest_confidence_free_tokens_only():
+def test_remdm_step_remasks_lowest_stored_conf_and_updates_from_masked():
     # [BOS, A(clamped), C(high), D(lowest -> remask), E(mid), MASK(free), EOS, PAD]
     tokens = jnp.array(
         [[vocab.BOS_ID, 0, 1, 2, 3, vocab.MASK_ID, vocab.EOS_ID, vocab.PAD_ID]], dtype=jnp.int32
     )
     free_mask = jnp.array([[False, False, True, True, True, True, False, False]], dtype=bool)
-    logits = np.zeros((1, 8, vocab.NUM_AA), dtype=np.float32)
-    logits[0, 1, 0], logits[0, 2, 1], logits[0, 3, 2], logits[0, 4, 3] = -10.0, 5.0, -5.0, 3.0
-    log_probs = jax.nn.log_softmax(jnp.asarray(logits), axis=-1)
-    noise_cfg = config_lib.NoiseConfig(schedule=config_lib.ScheduleType.LOG_LINEAR, eps=1e-3)
+    stored_conf = jnp.array([[1.0, 0.01, 0.90, 0.10, 0.60, 0.0, 1.0, 1.0]], dtype=jnp.float32)
 
-    def run_step(seed: int, tok: jax.Array, t: float, s: float, rate: float) -> jax.Array:
+    # Adversarial logits on already-unmasked positions (pos 2 lowest, pos 3 highest)
+    # and a peaked supervised logit on the masked position (pos 5 -> AA 7).
+    raw_logits = np.zeros((1, 8, vocab.NUM_AA), dtype=np.float32)
+    raw_logits[0, 2, 1], raw_logits[0, 3, 2], raw_logits[0, 5, 7] = -10.0, 10.0, 4.0
+    raw_lp = jax.nn.log_softmax(jnp.asarray(raw_logits), axis=-1)
+    # Tempered distribution differs from raw_lp; stored_conf must record un-tempered raw_lp.
+    temp_lp = jax.nn.log_softmax(raw_lp / jnp.float32(0.5), axis=-1)
+    noise_cfg = config_lib.NoiseConfig(schedule=_SC.LOG_LINEAR, eps=1e-3)
+    clamped_boundary = (vocab.BOS_ID, 0, vocab.EOS_ID, vocab.PAD_ID)
+
+    def run_step(
+        seed: int,
+        tok: jax.Array,
+        conf: jax.Array,
+        t_s: tuple[float, float],
+        *,
+        rate: float,
+        sampler: config_lib.SamplerType = _ST.REMDM,
+    ) -> tuple[jax.Array, jax.Array]:
         return sampling._remdm_step(
             jax.random.PRNGKey(seed),
             tok,
-            log_probs,
+            conf,
+            temp_lp,
+            raw_lp,
             free_mask,
-            jnp.float32(t),
-            jnp.float32(s),
+            jnp.float32(t_s[0]),
+            jnp.float32(t_s[1]),
             noise_cfg,
             rate,
+            sampler=sampler,
         )
 
-    # t=0.5 -> s=0.45: floor(0.4 * 3) = 1 free token remasked (lowest-confidence pos 3 only).
-    next_tokens = run_step(0, tokens, 0.5, 0.45, 0.4)
-    next_np = np.asarray(next_tokens)[0]
-    assert (next_np[0], next_np[1], next_np[6], next_np[7]) == (
-        vocab.BOS_ID,
-        0,
-        vocab.EOS_ID,
-        vocab.PAD_ID,
-    )
+    # t=0.5 -> s=0.45: floor(0.4 * 3) = 1 free token remasked (lowest stored_conf pos 3 only).
+    next_tokens, next_conf = run_step(0, tokens, stored_conf, (0.5, 0.45), rate=0.4)
+    next_np, conf_np = np.asarray(next_tokens)[0], np.asarray(next_conf)[0]
+    assert (next_np[0], next_np[1], next_np[6], next_np[7]) == clamped_boundary
     assert (next_np[2], next_np[3], next_np[4]) == (1, vocab.MASK_ID, 3)
+    assert np.allclose(conf_np[[2, 3, 4]], [0.90, 0.0, 0.60], atol=1e-6)
 
-    # Final step (s == 0.0): zero remasking and every masked free position unmasks.
-    final_np = np.asarray(run_step(1, next_tokens, 0.1, 0.0, 0.5))[0]
+    # Final step (s == 0.0): zero remasking, all masked free positions unmask, and newly
+    # unmasked pos 5 records its un-tempered raw_lp confidence (distinct from temp_lp).
+    final_tokens, final_conf = run_step(1, next_tokens, next_conf, (0.1, 0.0), rate=0.5)
+    final_np, final_conf_np = np.asarray(final_tokens)[0], np.asarray(final_conf)[0]
     assert np.all((final_np[1:6] >= 0) & (final_np[1:6] < vocab.NUM_AA))
     assert final_np[1] == 0
+    drawn_aa = int(final_np[5])
+    raw_conf = float(jnp.exp(raw_lp[0, 5, drawn_aa]))
+    assert not math.isclose(raw_conf, float(jnp.exp(temp_lp[0, 5, drawn_aa])), abs_tol=1e-3)
+    assert math.isclose(float(final_conf_np[5]), raw_conf, abs_tol=1e-5)
+
+    # REMDM_CAP respects clamp_mask / non-residue positions and remasks free unmasked tokens.
+    cap_tokens, cap_conf = run_step(
+        0, tokens, stored_conf, (0.5, 0.45), rate=0.95, sampler=_ST.REMDM_CAP
+    )
+    cap_np, cap_conf_np = np.asarray(cap_tokens)[0], np.asarray(cap_conf)[0]
+    assert (cap_np[0], cap_np[1], cap_np[6], cap_np[7]) == clamped_boundary
+    remasked_free = cap_np[2:5] == vocab.MASK_ID
+    assert np.any(remasked_free)
+    assert np.all(cap_conf_np[2:5][remasked_free] == 0.0)
+
+
+@pytest.mark.parametrize("sampler_type", (_ST.REMDM, _ST.REMDM_CAP))
+def test_remdm_samplers_bit_identical_under_adversarial_unmasked_logits(
+    monkeypatch: pytest.MonkeyPatch,
+    tiny_model_and_params: _ModelAndParams,
+    sampler_type: config_lib.SamplerType,
+):
+    model, params = tiny_model_and_params
+    specs = [prompts_lib.parse_prompt("[18]"), prompts_lib.parse_prompt("MKT[12]GKL")]
+    cfg = config_lib.SamplingConfig(
+        sampler=sampler_type, num_steps=12, temperature=0.8, cfg_scale=1.5, remask_rate=0.25
+    )
+    cond_cont = np.array([[0.4, -0.3, 0.2, 0.1, -0.5, 0.6]] * 2, dtype=np.float32)
+    cond_cat = np.array([[1, 3], [2, 4]], dtype=np.int32)
+
+    def _run() -> sampling.SampleOutput:
+        return sampling.sample_prompts(
+            params,
+            model,
+            jax.random.PRNGKey(42),
+            specs,
+            cond_cont=cond_cont,
+            cond_cat=cond_cat,
+            pad_len=24,
+            sampling_config=cfg,
+        )
+
+    clean = _run()
+    real_forward: Callable[..., jax.Array] = sampling._forward_logits
+
+    def _adversarial_forward(
+        p: Mapping[str, Any], d: denoiser_lib.ProteinDenoiser, tokens: jax.Array, *rest: jax.Array
+    ) -> jax.Array:
+        logits = real_forward(p, d, tokens, *rest)
+        aa_ids = jnp.arange(vocab.NUM_AA, dtype=jnp.int32)[None, None, :]
+        sign = jnp.where(((tokens[..., None] + aa_ids) % 2) == 0, -1.0, 1.0)
+        return jnp.where(
+            (tokens != vocab.MASK_ID)[..., None],
+            jnp.asarray(sign * 1e6, dtype=jnp.float32),
+            logits,
+        )
+
+    monkeypatch.setattr(sampling, "_forward_logits", _adversarial_forward)
+    adversarial = _run()
+    assert np.array_equal(np.asarray(clean.tokens), np.asarray(adversarial.tokens))
+    assert clean.sequences == adversarial.sequences
 
 
 @pytest.mark.parametrize("sampler_type", _SAMPLERS)

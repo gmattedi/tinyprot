@@ -75,6 +75,7 @@ class SamplerType(enum.StrEnum):
 
     ANCESTRAL = "ancestral"
     REMDM = "remdm"
+    REMDM_CAP = "remdm_cap"
 
 
 class FeaturizerConfig(_FrozenConfig):
@@ -186,9 +187,9 @@ class SamplingConfig(_FrozenConfig):
 
     sampler: SamplerType = SamplerType.REMDM
     num_steps: int = pydantic.Field(default=64, gt=0)
-    temperature: float = pydantic.Field(default=0.9, gt=0.0)
+    temperature: float = pydantic.Field(default=1.0, gt=0.0)
     cfg_scale: float = pydantic.Field(default=1.5, ge=0.0)
-    remask_rate: float = pydantic.Field(default=0.10, ge=0.0, lt=1.0)
+    remask_rate: float = pydantic.Field(default=0.05, ge=0.0, lt=1.0)
 
 
 class DataConfig(_FrozenConfig):
