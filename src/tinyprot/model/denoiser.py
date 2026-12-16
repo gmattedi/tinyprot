@@ -40,13 +40,16 @@ class ProteinDenoiser(nn.Module):
     ) -> jt.Float[jt.Array, "batch seq 20"]:
         """Runs optional CFG dropout, featurization, trunk, and diffusion head."""
         if training:
+            needs_cfg_rng = (
+                self.config.featurizer.p_uncond > 0.0
+                or self.config.featurizer.p_prop_drop > 0.0
+                or self.config.featurizer.cont_jitter_std > 0.0
+            )
             if cfg_rng is None:
-                if (
-                    self.config.featurizer.p_uncond > 0.0
-                    or self.config.featurizer.p_prop_drop > 0.0
-                ):
+                if needs_cfg_rng:
                     raise ValueError(
-                        "cfg_rng must be provided when training=True and CFG dropout is enabled."
+                        "cfg_rng must be provided when training=True and CFG dropout "
+                        "or continuous jitter is enabled."
                     )
             else:
                 cond_cont, cond_cont_mask, cond_cat = featurizer.apply_cfg_dropout(
@@ -56,6 +59,7 @@ class ProteinDenoiser(nn.Module):
                     rng=cfg_rng,
                     p_uncond=self.config.featurizer.p_uncond,
                     p_prop_drop=self.config.featurizer.p_prop_drop,
+                    cont_jitter_std=self.config.featurizer.cont_jitter_std,
                 )
 
         trunk_inputs = featurizer.ProteinFeaturizer(
@@ -69,6 +73,7 @@ class ProteinDenoiser(nn.Module):
             cond_cont=cond_cont,
             cond_cont_mask=cond_cont_mask,
             cond_cat=cond_cat,
+            training=training,
         )
         hidden = trunk.DiT1DTrunk(
             config=self.config.trunk,
@@ -78,6 +83,7 @@ class ProteinDenoiser(nn.Module):
             c=trunk_inputs.c,
             lengths=trunk_inputs.lengths,
             seq_mask=trunk_inputs.seq_mask,
+            deterministic=not training,
         )
         return head.ProteinDiffusionHead(
             hidden_dim=self.config.trunk.hidden_dim,
@@ -95,6 +101,7 @@ def forward_batch(
     tokens: jt.Int[jt.Array, "batch seq"] | None = None,
     training: bool = False,
     cfg_rng: jax.Array | None = None,
+    dropout_rng: jax.Array | None = None,
 ) -> jt.Float[jt.Array, "batch seq 20"]:
     """Applies ``denoiser`` to a ``ProteinBatch`` with optional noised token override.
 
@@ -104,13 +111,15 @@ def forward_batch(
         protein_batch: Collated protein batch providing masks and conditioning.
         t: Continuous diffusion timesteps in ``[0, 1]`` per batch example.
         tokens: Optional noised token array overriding ``protein_batch.tokens``.
-        training: Whether to enable CFG dropout when ``cfg_rng`` is provided.
-        cfg_rng: Optional PRNG key for CFG dropout during training.
+        training: Whether to enable CFG dropout, continuous jitter, and trunk dropout.
+        cfg_rng: Optional PRNG key for CFG dropout and continuous jitter during training.
+        dropout_rng: Optional PRNG key for Flax ``"dropout"`` RNG stream during training.
 
     Returns:
         Per-position canonical 20-AA logits in ``float32``.
     """
     input_tokens = protein_batch.tokens if tokens is None else tokens
+    rngs = {"dropout": dropout_rng} if (training and dropout_rng is not None) else None
     logits = denoiser.apply(
         variables,
         tokens=input_tokens,
@@ -122,6 +131,7 @@ def forward_batch(
         cond_cat=protein_batch.cond_cat,
         training=training,
         cfg_rng=cfg_rng,
+        rngs=rngs,
     )
     if not isinstance(logits, jax.Array):
         raise TypeError(f"Expected Array logits from denoiser.apply, got {type(logits).__name__}.")

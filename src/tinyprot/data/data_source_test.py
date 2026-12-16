@@ -226,14 +226,38 @@ def test_bucket_iterator_train_emits_full_batches_and_cluster_balances(tmp_path:
 
 
 @pytest.mark.parametrize(
-    ("batch_size", "buckets", "shuffle", "gamma", "match"),
+    ("gamma", "pseudocount", "expected_ratio"),
     (
-        (2, (16,), False, 0.75, "exceeding largest bucket"),
-        (0, (32,), False, 0.75, "batch_size must be positive"),
-        (2, (32,), True, -0.1, "finite and non-negative"),
-        (2, (32,), True, float("nan"), "finite and non-negative"),
-        (2, (32,), True, float("inf"), "finite and non-negative"),
-        (2, (32,), True, float("-inf"), "finite and non-negative"),
+        (0.0, 2.0, 1.0),
+        (0.5, 0.0, 100.0**0.5),
+        (0.5, 2.0, (102.0 / 3.0) ** 0.5),
+    ),
+)
+def test_compute_cluster_weights_pseudocount_dampens_singletons(
+    gamma: float,
+    pseudocount: float,
+    expected_ratio: float,
+):
+    sizes = np.array([1, 100], dtype=np.int32)
+    probs = data_source.compute_cluster_weights(sizes, gamma=gamma, pseudocount=pseudocount)
+    assert np.isclose(probs.sum(), 1.0)
+    assert np.isclose(probs[0] / probs[1], expected_ratio, rtol=1e-6)
+    if gamma > 0.0 and pseudocount > 0.0:
+        raw_probs = data_source.compute_cluster_weights(sizes, gamma=gamma, pseudocount=0.0)
+        assert probs[0] < raw_probs[0]
+
+
+@pytest.mark.parametrize(
+    ("batch_size", "buckets", "shuffle", "gamma", "pseudocount", "match"),
+    (
+        (2, (16,), False, 0.75, 0.0, "exceeding largest bucket"),
+        (0, (32,), False, 0.75, 0.0, "batch_size must be positive"),
+        (2, (32,), True, -0.1, 0.0, "finite and non-negative"),
+        (2, (32,), True, float("nan"), 0.0, "finite and non-negative"),
+        (2, (32,), True, float("inf"), 0.0, "finite and non-negative"),
+        (2, (32,), True, float("-inf"), 0.0, "finite and non-negative"),
+        (2, (32,), True, 0.5, -1.0, "finite and non-negative"),
+        (2, (32,), True, 0.5, float("nan"), "finite and non-negative"),
     ),
 )
 def test_bucket_iterator_validation(
@@ -243,6 +267,7 @@ def test_bucket_iterator_validation(
     *,
     shuffle: bool,
     gamma: float,
+    pseudocount: float,
     match: str,
 ):
     ds = data_source.ProteinDataset(
@@ -259,6 +284,7 @@ def test_bucket_iterator_validation(
             buckets=buckets,
             shuffle=shuffle,
             cluster_balance_gamma=gamma,
+            cluster_balance_pseudocount=pseudocount,
         )
 
 

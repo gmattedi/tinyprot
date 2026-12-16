@@ -39,7 +39,11 @@ def test_mdlm_nelbo_loss_exact_hand_calculation_and_clipping():
     logits = jnp.zeros((2, 7, vocab.NUM_AA), dtype=jnp.float32).at[0, 1, 0].set(2.0)
     t = jnp.array([0.5, 1e-3], dtype=jnp.float32)
     cfg = config_lib.NoiseConfig(
-        schedule=config_lib.ScheduleType.LOG_LINEAR, t_min=1e-3, eps=1e-3, max_loss_weight=100.0
+        schedule=config_lib.ScheduleType.LOG_LINEAR,
+        t_min=1e-3,
+        eps=1e-3,
+        max_loss_weight=100.0,
+        min_active_tokens=1.0,
     )
 
     out_unclipped = losses.mdlm_nelbo_loss(
@@ -174,3 +178,74 @@ def test_mdlm_nelbo_loss_jit_and_gradients():
         assert np.all(grad_np[0, unmasked_idx] == 0.0)
     assert grad_np[0, 1, 2] < 0.0
     assert grad_np[0, 3, 19] < 0.0
+
+
+@pytest.mark.parametrize(("clip_weight", "expected_denom"), ((True, 16.0), (False, 2.0)))
+def test_min_active_tokens_floors_only_when_clip_weight_enabled(
+    *, clip_weight: bool, expected_denom: float
+):
+    clean_tokens = jnp.array([[vocab.BOS_ID, 0, 1, 2, 3, vocab.EOS_ID]], dtype=jnp.int32)
+    active_mask = jnp.array([[False, True, True, False, False, False]], dtype=bool)
+    masked_positions = jnp.array([[False, True, False, False, False, False]], dtype=bool)
+    logits = jnp.zeros((1, 6, vocab.NUM_AA), dtype=jnp.float32)
+    t = jnp.array([0.5], dtype=jnp.float32)
+    cfg = config_lib.NoiseConfig(
+        schedule=config_lib.ScheduleType.LOG_LINEAR,
+        t_min=1e-3,
+        eps=1e-3,
+        max_loss_weight=20.0,
+        min_active_tokens=16.0,
+    )
+
+    out = losses.mdlm_nelbo_loss(
+        logits, clean_tokens, masked_positions, active_mask, t, cfg, clip_weight=clip_weight
+    )
+    expected = (1.0 / 0.5) * math.log(20.0) / expected_denom
+    assert math.isclose(float(out.total_loss), expected, rel_tol=1e-5)
+
+
+def test_z_loss_non_negative_pure_nelbo_and_shrinks_logit_offset():
+    clean_tokens = jnp.array([[vocab.BOS_ID, 2, 5, 19, vocab.EOS_ID]], dtype=jnp.int32)
+    active_mask = jnp.array([[False, True, True, True, False]], dtype=bool)
+    masked_positions = jnp.array([[False, True, False, True, False]], dtype=bool)
+    t = jnp.array([0.5], dtype=jnp.float32)
+    cfg = config_lib.NoiseConfig()
+    shifted_logits = jnp.full((1, 5, vocab.NUM_AA), 10.0, dtype=jnp.float32)
+
+    out_disabled = losses.mdlm_nelbo_loss(
+        shifted_logits, clean_tokens, masked_positions, active_mask, t, cfg, z_loss_weight=0.0
+    )
+    out_enabled = losses.mdlm_nelbo_loss(
+        shifted_logits, clean_tokens, masked_positions, active_mask, t, cfg, z_loss_weight=1e-4
+    )
+    assert float(out_disabled.z_loss) == 0.0
+    # total_loss stays pure NELBO in nats regardless of z_loss_weight.
+    assert math.isclose(float(out_enabled.total_loss), float(out_disabled.total_loss), rel_tol=1e-6)
+    expected_log_z = 10.0 + math.log(vocab.NUM_AA)
+    assert math.isclose(float(out_enabled.z_loss), expected_log_z**2, rel_tol=1e-5)
+
+    # Zero masked positions -> safe 0.0 z_loss.
+    out_empty = losses.mdlm_nelbo_loss(
+        shifted_logits,
+        clean_tokens,
+        jnp.zeros_like(masked_positions),
+        active_mask,
+        t,
+        cfg,
+        z_loss_weight=1e-4,
+    )
+    assert float(out_empty.z_loss) == 0.0
+
+    # Gradient of z_loss wrt positive logit offset is positive on masked slots and 0 on unmasked.
+    z_grad = jax.grad(
+        lambda x: (
+            losses.mdlm_nelbo_loss(
+                x, clean_tokens, masked_positions, active_mask, t, cfg, z_loss_weight=1e-4
+            ).z_loss
+        )
+    )(shifted_logits)
+    z_grad_np = np.asarray(z_grad)
+    assert np.all(z_grad_np[0, 1] > 0.0)
+    assert np.all(z_grad_np[0, 3] > 0.0)
+    for unmasked_idx in (0, 2, 4):
+        assert np.all(z_grad_np[0, unmasked_idx] == 0.0)

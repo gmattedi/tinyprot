@@ -211,3 +211,62 @@ def test_denoiser_identity_init_and_jit_value_and_grad():
     assert bool(jnp.isfinite(loss1))
     assert float(loss1) < float(loss0)
     _assert_finite_nonzero_f32_grads(grads1)
+
+
+@pytest.mark.parametrize("remat", (False, True))
+def test_denoiser_v2_regularization_zero_new_params_and_stochastic_train(*, remat: bool):
+    base_cfg = _tiny_config(use_bf16=False)
+    reg_cfg = base_cfg.model_copy(
+        update={
+            "featurizer": base_cfg.featurizer.model_copy(
+                update={"p_prop_drop": 0.40, "cont_jitter_std": 0.05, "cont_dropout_rate": 0.10}
+            ),
+            "trunk": base_cfg.trunk.model_copy(
+                update={"remat": remat, "dropout_rate": 0.10, "drop_path_rate": 0.10}
+            ),
+        }
+    )
+    plain_model = denoiser.ProteinDenoiser(config=base_cfg)
+    reg_model = denoiser.ProteinDenoiser(config=reg_cfg)
+
+    protein_batch = _make_batch(pad_len=16)
+    t = jnp.array([0.25, 0.75], dtype=jnp.float32)
+
+    vars_plain = _init_denoiser(plain_model, jax.random.PRNGKey(70), protein_batch, t)
+    vars_reg = _init_denoiser(reg_model, jax.random.PRNGKey(70), protein_batch, t)
+    assert jax.tree_util.tree_structure(vars_plain) == jax.tree_util.tree_structure(vars_reg)
+    plain_count = sum(leaf.size for leaf in jax.tree_util.tree_leaves(vars_plain))
+    reg_count = sum(leaf.size for leaf in jax.tree_util.tree_leaves(vars_reg))
+    assert reg_count == plain_count
+
+    active_vars = {
+        "params": _test_utils.perturb_zero_leaves(vars_reg["params"], jax.random.PRNGKey(71))
+    }
+
+    # Eval mode is deterministic and never requests a dropout RNG.
+    eval_a = denoiser.forward_batch(reg_model, active_vars, protein_batch, t, training=False)
+    eval_b = denoiser.forward_batch(reg_model, active_vars, protein_batch, t, training=False)
+    assert np.array_equal(np.asarray(eval_a), np.asarray(eval_b))
+
+    def train_loss_and_logits(
+        params: Mapping[str, Any], dropout_key: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        out = denoiser.forward_batch(
+            reg_model,
+            {"params": params},
+            protein_batch,
+            t,
+            training=True,
+            cfg_rng=jax.random.key(72),
+            dropout_rng=dropout_key,
+        )
+        return jnp.mean(out**2), out
+
+    vg_fn = jax.jit(jax.value_and_grad(train_loss_and_logits, has_aux=True))
+    (loss_a, logits_a), grads_a = vg_fn(active_vars["params"], jax.random.key(73))
+    (loss_b, logits_b), grads_b = vg_fn(active_vars["params"], jax.random.key(74))
+    assert bool(jnp.isfinite(loss_a))
+    assert bool(jnp.isfinite(loss_b))
+    assert not np.allclose(np.asarray(logits_a), np.asarray(logits_b))
+    _assert_finite_nonzero_f32_grads(grads_a)
+    _assert_finite_nonzero_f32_grads(grads_b)

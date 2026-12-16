@@ -86,7 +86,9 @@ class FeaturizerConfig(_FrozenConfig):
     num_fold_families: int = pydantic.Field(default=258, ge=2)
     time_embed_dim: int = pydantic.Field(default=128, gt=0)
     p_uncond: float = pydantic.Field(default=0.10, ge=0.0, le=1.0)
-    p_prop_drop: float = pydantic.Field(default=0.30, ge=0.0, le=1.0)
+    p_prop_drop: float = pydantic.Field(default=0.40, ge=0.0, le=1.0)
+    cont_jitter_std: float = pydantic.Field(default=0.05, ge=0.0)
+    cont_dropout_rate: float = pydantic.Field(default=0.10, ge=0.0, lt=1.0)
 
     @pydantic.model_validator(mode="after")
     def _validate_time_embed_dim(self) -> Self:
@@ -109,6 +111,8 @@ class TrunkConfig(_FrozenConfig):
     use_bf16: bool = True
     attention_impl: Literal["auto", "cudnn", "xla"] = "auto"
     remat: bool = True
+    dropout_rate: float = pydantic.Field(default=0.10, ge=0.0, lt=1.0)
+    drop_path_rate: float = pydantic.Field(default=0.10, ge=0.0, lt=1.0)
 
     @pydantic.model_validator(mode="after")
     def _validate_heads(self) -> Self:
@@ -144,10 +148,11 @@ class ModelConfig(_FrozenConfig):
 class NoiseConfig(_FrozenConfig):
     """Continuous-time absorbing-state diffusion noise schedule configuration."""
 
-    schedule: ScheduleType = ScheduleType.LOG_LINEAR
+    schedule: ScheduleType = ScheduleType.COSINE
     t_min: float = pydantic.Field(default=1e-3, gt=0.0, lt=1.0)
     eps: float = pydantic.Field(default=1e-3, ge=0.0, lt=1.0)
-    max_loss_weight: float = pydantic.Field(default=100.0, gt=0.0)
+    max_loss_weight: float = pydantic.Field(default=20.0, gt=0.0)
+    min_active_tokens: float = pydantic.Field(default=16.0, ge=1.0)
 
 
 class MaskingConfig(_FrozenConfig):
@@ -194,7 +199,8 @@ class DataConfig(_FrozenConfig):
     test_path: pathlib.Path = pathlib.Path("data/test.parquet")
     metadata_path: pathlib.Path = pathlib.Path("data/metadata.json")
     buckets: tuple[int, ...] = (128, 256, 384, 512)
-    cluster_balance_gamma: float = pydantic.Field(default=0.75, ge=0.0)
+    cluster_balance_gamma: float = pydantic.Field(default=0.50, ge=0.0)
+    cluster_balance_pseudocount: float = pydantic.Field(default=2.0, ge=0.0)
     min_seq_len: int = pydantic.Field(default=32, ge=1)
     max_seq_len: int = pydantic.Field(default=510, ge=1)
 
@@ -222,9 +228,10 @@ class TrainConfig(_FrozenConfig):
     masking: MaskingConfig = pydantic.Field(default_factory=MaskingConfig)
     learning_rate: float = pydantic.Field(default=3e-4, gt=0.0)
     warmup_steps: int = pydantic.Field(default=1_000, ge=0)
-    decay_steps: int = pydantic.Field(default=50_000, gt=0)
+    decay_steps: int = pydantic.Field(default=35_000, gt=0)
     min_learning_rate: float = pydantic.Field(default=1e-5, ge=0.0)
-    weight_decay: float = pydantic.Field(default=1e-2, ge=0.0)
+    weight_decay: float = pydantic.Field(default=0.05, ge=0.0)
+    logit_z_loss_weight: float = pydantic.Field(default=1e-4, ge=0.0)
     max_grad_norm: float = pydantic.Field(default=1.0, gt=0.0)
     ema_decay: float = pydantic.Field(default=0.999, ge=0.0, lt=1.0)
 
@@ -251,7 +258,7 @@ class RunConfig(_FrozenConfig):
     output_dir: pathlib.Path = pathlib.Path("runs/default")
     batch_size: int = pydantic.Field(default=256, gt=0)
     eval_batch_size: int = pydantic.Field(default=128, gt=0)
-    num_steps: int = pydantic.Field(default=50_000, gt=0)
+    num_steps: int = pydantic.Field(default=35_000, gt=0)
     log_every: int = pydantic.Field(default=50, gt=0)
     eval_every: int = pydantic.Field(default=2_500, gt=0)
     checkpoint_every: int = pydantic.Field(default=2_500, gt=0)
@@ -344,6 +351,8 @@ def tiny_model_config() -> ModelConfig:
         featurizer=FeaturizerConfig(
             hidden_dim=128,
             time_embed_dim=64,
+            cont_jitter_std=0.0,
+            cont_dropout_rate=0.0,
         ),
         trunk=TrunkConfig(
             hidden_dim=128,
@@ -354,5 +363,7 @@ def tiny_model_config() -> ModelConfig:
             use_bf16=False,
             attention_impl="xla",
             remat=False,
+            dropout_rate=0.0,
+            drop_path_rate=0.0,
         ),
     )

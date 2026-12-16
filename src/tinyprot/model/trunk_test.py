@@ -205,3 +205,55 @@ def test_trunk_validation_errors(
             jnp.zeros((1, cfg.hidden_dim + c_dim_delta), dtype=jnp.float32),
             jnp.array([4], dtype=jnp.int32),
         )
+
+
+@pytest.mark.parametrize("remat", (False, True))
+def test_trunk_dropout_and_drop_path_with_remat_and_grads(*, remat: bool):
+    cfg_reg = _tiny_trunk_config(use_bf16=False).model_copy(
+        update={"remat": remat, "dropout_rate": 0.1, "drop_path_rate": 0.1}
+    )
+    cfg_plain = cfg_reg.model_copy(update={"dropout_rate": 0.0, "drop_path_rate": 0.0})
+    mod_reg = trunk.DiT1DTrunk(config=cfg_reg)
+    mod_plain = trunk.DiT1DTrunk(config=cfg_plain)
+
+    x = jax.random.normal(jax.random.PRNGKey(40), (4, 16, cfg_reg.hidden_dim), dtype=jnp.float32)
+    c = jax.random.normal(jax.random.PRNGKey(41), (4, cfg_reg.hidden_dim), dtype=jnp.float32)
+    lengths = jnp.array([6, 10, 12, 8], dtype=jnp.int32)
+
+    vars_reg = mod_reg.init(jax.random.PRNGKey(42), x, c, lengths)
+    vars_plain = mod_plain.init(jax.random.PRNGKey(42), x, c, lengths)
+    assert jax.tree_util.tree_structure(vars_reg) == jax.tree_util.tree_structure(vars_plain)
+
+    active_vars = {
+        "params": _test_utils.perturb_zero_leaves(vars_reg["params"], jax.random.PRNGKey(43))
+    }
+
+    # Deterministic eval needs no dropout RNG and matches plain trunk identically.
+    out_eval = mod_reg.apply(active_vars, x, c, lengths, deterministic=True)
+    out_plain = mod_plain.apply(active_vars, x, c, lengths, deterministic=True)
+    assert isinstance(out_eval, jax.Array)
+    assert isinstance(out_plain, jax.Array)
+    assert np.allclose(np.asarray(out_eval), np.asarray(out_plain), atol=1e-6)
+
+    def loss_and_out(
+        variables: flax_typing.VariableDict, dropout_key: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        out = mod_reg.apply(
+            variables, x, c, lengths, deterministic=False, rngs={"dropout": dropout_key}
+        )
+        assert isinstance(out, jax.Array)
+        return jnp.mean(out**2), out
+
+    vg_fn = jax.jit(jax.value_and_grad(loss_and_out, has_aux=True))
+    (loss_a, out_a), grads_a = vg_fn(active_vars, jax.random.key(100))
+    (loss_b, out_b), grads_b = vg_fn(active_vars, jax.random.key(101))
+
+    assert bool(jnp.isfinite(loss_a))
+    assert bool(jnp.isfinite(loss_b))
+    assert not np.allclose(np.asarray(out_a), np.asarray(out_b))
+    for leaf in jax.tree_util.tree_leaves(grads_a):
+        assert bool(jnp.all(jnp.isfinite(leaf)))
+    for leaf in jax.tree_util.tree_leaves(grads_b):
+        assert bool(jnp.all(jnp.isfinite(leaf)))
+    for row, valid_len in ((0, 6), (1, 10), (2, 12), (3, 8)):
+        assert np.all(np.asarray(out_a[row, valid_len:]) == 0.0)
