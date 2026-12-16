@@ -32,4 +32,4 @@ check: pre-commit test docs ## Run pre-commit, tests, and strict docs build
 
 clean: ## Remove build, test, lint, and Python bytecode caches
 	rm -rf site .pytest_cache .ruff_cache
-	find . -path ./.venv -prune -o -type d -name __pycache__ -exec rm -rf {} +
+	find . -path ./.venv -prune -o -type d -name __pycache__ -prune -exec rm -rf {} +

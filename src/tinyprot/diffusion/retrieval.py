@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping, Sequence
 import dataclasses
-from typing import Final
+from typing import Any, Final
 
 import numpy as np
 
@@ -42,6 +42,8 @@ class ReferenceDatabase:
         all_pfam_ids: Full set of annotated Pfam accessions per reference protein
             (length ``N``), avoiding multi-domain false negatives.
         superkingdom_ids: Superkingdom integer IDs (length ``N``).
+        digital_targets: Optional pre-digitized ``pyhmmer.easel.DigitalSequenceBlock``
+            populated by ``digitize_reference_database`` to reuse across searches.
     """
 
     accessions: tuple[str, ...]
@@ -49,6 +51,7 @@ class ReferenceDatabase:
     fold_family_ids: tuple[int, ...]
     all_pfam_ids: tuple[frozenset[str], ...]
     superkingdom_ids: tuple[int, ...]
+    digital_targets: object | None = dataclasses.field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         lengths = {
@@ -116,6 +119,41 @@ def _empty_retrieval_results(
     return out
 
 
+def _digitize_sequences(sequences: Sequence[str], *, prefix: str) -> list[Any]:
+    """Digitizes non-empty sequences with indexed ``{prefix}_{idx}`` names."""
+    assert pyhmmer is not None
+    alphabet = pyhmmer.easel.Alphabet.amino()
+    return [
+        pyhmmer.easel.TextSequence(name=f"{prefix}_{idx}", sequence=seq).digitize(alphabet)
+        for idx, seq in enumerate(sequences)
+        if seq
+    ]
+
+
+def digitize_reference_database(ref_db: ReferenceDatabase) -> ReferenceDatabase:
+    """Returns a copy of ``ref_db`` with ``digital_targets`` pre-digitized for ``phmmer``.
+
+    Returns ``ref_db`` unchanged if ``digital_targets`` is already populated.
+
+    Args:
+        ref_db: Reference database whose non-empty sequences will be digitized once.
+
+    Returns:
+        ``ReferenceDatabase`` with ``digital_targets`` populated for reuse across searches.
+
+    Raises:
+        ImportError: If ``pyhmmer`` is not installed.
+    """
+    _require_optional_dep(pyhmmer, "pyhmmer", "pre-digitizing reference databases for phmmer")
+    assert pyhmmer is not None
+    if ref_db.digital_targets is not None:
+        return ref_db
+    alphabet = pyhmmer.easel.Alphabet.amino()
+    targets = _digitize_sequences(ref_db.sequences, prefix="ref")
+    target_block = pyhmmer.easel.DigitalSequenceBlock(alphabet, targets)
+    return dataclasses.replace(ref_db, digital_targets=target_block)
+
+
 def _run_phmmer_search(
     generated_seqs: Sequence[str],
     ref_db: ReferenceDatabase,
@@ -129,21 +167,16 @@ def _run_phmmer_search(
     nn_ids = np.where(exact_matches, 1.0, 0.0).astype(np.float64)
     has_sig_hit = np.zeros(n_queries, dtype=bool)
     sig_hit_ref_indices: list[list[int]] = [[] for _ in range(n_queries)]
-    non_empty_queries = [(idx, seq) for idx, seq in enumerate(generated_seqs) if seq]
-    non_empty_targets = [(idx, seq) for idx, seq in enumerate(ref_db.sequences) if seq]
-    if not non_empty_queries or not non_empty_targets:
+    non_empty_query_indices = [idx for idx, seq in enumerate(generated_seqs) if seq]
+    if not non_empty_query_indices or not any(ref_db.sequences):
         return nn_ids, has_sig_hit, sig_hit_ref_indices
 
-    alphabet = pyhmmer.easel.Alphabet.amino()
-    queries = [
-        pyhmmer.easel.TextSequence(name=f"q_{idx}", sequence=seq).digitize(alphabet)
-        for idx, seq in non_empty_queries
-    ]
-    targets = [
-        pyhmmer.easel.TextSequence(name=f"ref_{idx}", sequence=seq).digitize(alphabet)
-        for idx, seq in non_empty_targets
-    ]
-    target_block = pyhmmer.easel.DigitalSequenceBlock(alphabet, targets)
+    queries = _digitize_sequences(generated_seqs, prefix="q")
+    if ref_db.digital_targets is not None:
+        target_block = ref_db.digital_targets
+    else:
+        targets = _digitize_sequences(ref_db.sequences, prefix="ref")
+        target_block = pyhmmer.easel.DigitalSequenceBlock(pyhmmer.easel.Alphabet.amino(), targets)
     search_e = max(evalue_threshold, 10.0)
     all_top_hits = list(
         pyhmmer.hmmer.phmmer(
@@ -155,7 +188,7 @@ def _run_phmmer_search(
         )
     )
 
-    for (q_idx, _), top_hits in zip(non_empty_queries, all_top_hits, strict=True):
+    for q_idx, top_hits in zip(non_empty_query_indices, all_top_hits, strict=True):
         max_id = float(nn_ids[q_idx])
         sig_candidates: list[tuple[float, float, int]] = []
         for hit in top_hits:

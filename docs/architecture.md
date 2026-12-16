@@ -63,10 +63,10 @@ Fast paths execute a single forward pass when `cfg_scale == 0.0` (unconditional)
 
 ### Ancestral MDLM, Confidence-Guided ReMDM & ReMDM-cap
 
-Default sampling uses `sampler="remdm"`, `num_steps=64`, `temperature=1.0`, `cfg_scale=1.5`, and `remask_rate=0.05`:
+Default sampling uses `sampler="ancestral"`, `num_steps=64`, `temperature=1.0`, and `cfg_scale=1.5` (with `remask_rate=0.05` pre-configured for `remdm` / `remdm_cap`):
 
-- **Ancestral MDLM (`sampler="ancestral"`):** Each masked free position independently unmasks with probability $p_{\text{unmask}} = \frac{\alpha(s) - \alpha(t)}{1 - \alpha(t)}$ (and $1.0$ on the final step $s = 0$).
-- **Confidence-Guided ReMDM (`sampler="remdm"`, default):** Reconsiders low-confidence unmasked tokens while preserving the marginal unmasked schedule $\alpha(s)$:
+- **Ancestral MDLM (`sampler="ancestral"`, default):** Each masked free position independently unmasks with probability $p_{\text{unmask}} = \frac{\alpha(s) - \alpha(t)}{1 - \alpha(t)}$ (and $1.0$ on the final step $s = 0$).
+- **Confidence-Guided ReMDM (`sampler="remdm"`):** Reconsiders low-confidence unmasked tokens while preserving the marginal unmasked schedule $\alpha(s)$:
   1. Caps the per-step remask rate at $\sigma_t = \min\!\bigl(r_{\text{remask}},\, \frac{1 - \alpha(s)}{\alpha(t)}\bigr)$ (annealing cleanly to $0$ at $s = 0$).
   2. Compensates the unmasking probability to $p_{\text{unmask}} = \operatorname{clip}\!\bigl(\frac{\alpha(s) - \alpha(t) + \sigma_t \alpha(t)}{1 - \alpha(t)}, 0, 1\bigr)$.
   3. Whenever a masked token unmasks, stores its un-tempered ($T = 1.0$) masked-time confidence $p_\theta(\hat{x}_0^{(i)} \mid z_t)$ (the only logits supervised under SUBS MDLM—logits at already-unmasked positions are never read). Ranks currently unmasked free tokens by their stored confidence (with $10^{-6}$ uniform tie-breaking jitter) and remasks the lowest $k = \lfloor \sigma_t N_{\text{unmasked}} \rfloor$ positions.
