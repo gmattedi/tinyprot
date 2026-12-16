@@ -163,6 +163,44 @@ def test_phmmer_novelty_by_group_runs_single_search_and_matches_splits(
     assert retrieval.phmmer_novelty_by_group({"a": [], "b": []}, ref_db, combined_key="all") == {}
 
 
+def test_digitize_reference_database_reuses_targets_with_identical_metrics(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    ref_db = _make_ref_db()
+    queries = [_FAM_A, _mutate_positions(_FAM_B, lambda idx: idx % 5 in (0, 1), seed=3), "W" * 60]
+    pfams = ["PF00001", "PF00002", None]
+    sks = [1, 2, None]
+    expected = retrieval.phmmer_novelty_and_retrieval(
+        queries, ref_db, target_pfams=pfams, target_superkingdoms=sks, cpus=1
+    )
+
+    real_digitize = retrieval._digitize_sequences
+    prefixes_seen: list[str] = []
+
+    def _recording_digitize(sequences: list[str], *, prefix: str) -> list[Any]:
+        prefixes_seen.append(prefix)
+        return real_digitize(sequences, prefix=prefix)
+
+    monkeypatch.setattr(retrieval, "_digitize_sequences", _recording_digitize)
+    digitized_db = retrieval.digitize_reference_database(ref_db)
+    assert digitized_db.digital_targets is not None
+    assert digitized_db == ref_db
+    # Idempotent: calling again does not re-digitize.
+    assert retrieval.digitize_reference_database(digitized_db) is digitized_db
+    assert prefixes_seen == ["ref"]
+
+    prefixes_seen.clear()
+    res_first = retrieval.phmmer_novelty_and_retrieval(
+        queries, digitized_db, target_pfams=pfams, target_superkingdoms=sks, cpus=1
+    )
+    res_second = retrieval.phmmer_novelty_by_group(
+        {"a": queries[:2], "b": queries[2:]}, digitized_db
+    )
+    assert prefixes_seen == ["q", "q"]
+    assert res_first == expected
+    assert res_second["a"] == retrieval.phmmer_novelty_and_retrieval(queries[:2], ref_db, cpus=1)
+
+
 @pytest.mark.parametrize(
     ("kwargs", "match"),
     (
@@ -242,6 +280,7 @@ def test_pairwise_identity_validation_errors(kwargs: dict[str, Any], match: str)
     ("dep_name", "call"),
     (
         ("pyhmmer", lambda: retrieval.phmmer_novelty_and_retrieval([_FAM_A], _make_ref_db())),
+        ("pyhmmer", lambda: retrieval.digitize_reference_database(_make_ref_db())),
         ("pyopal", lambda: retrieval.pairwise_identity_diversity([_FAM_A, _FAM_B])),
     ),
 )

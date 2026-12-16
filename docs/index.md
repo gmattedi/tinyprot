@@ -2,7 +2,7 @@
 
 `tinyprot` is a compact, hackable JAX/Flax **discrete diffusion model for 1D protein sequence generation**.
 
-It combines continuous-time absorbing-state **MDLM (SUBS)** training (`cosine` default schedule), a domain-agnostic **1D Diffusion Transformer** (`DiT1DTrunk`) with AdaLN-Single, RoPE, dropout, and DropPath, **Confidence-Guided ReMDM** / **ReMDM-cap** sampling with log-probability classifier-free guidance (CFG), and a unified prompt DSL for de novo design, inpainting, outpainting, and motif scaffolding.
+It combines continuous-time absorbing-state **MDLM (SUBS)** training (`cosine` default schedule), a domain-agnostic **1D Diffusion Transformer** (`DiT1DTrunk`) with AdaLN-Single, RoPE, dropout, and DropPath, **Ancestral MDLM** (default), **Confidence-Guided ReMDM**, and **ReMDM-cap** sampling with log-probability classifier-free guidance (CFG), and a unified prompt DSL for de novo design, inpainting, outpainting, and motif scaffolding.
 
 ## Architecture Overview
 
@@ -65,7 +65,7 @@ uv run tinyprot-sample \
 ## Where to Go Next
 
 - **Guide:**
-  - [Architecture & Diffusion Formulation](architecture.md) — continuous-time MDLM (SUBS), Confidence-Guided ReMDM, log-prob CFG, 80/20 masking, and `Featurizer -> Trunk -> Head`.
+  - [Architecture & Diffusion Formulation](architecture.md) — continuous-time MDLM (SUBS), Ancestral MDLM / ReMDM / ReMDM-cap, log-prob CFG, 80/20 masking, and `Featurizer -> Trunk -> Head`.
   - [Data & Conditioning](data.md) — homology-free Swiss-Prot pipeline, 30%-id MMseqs2 clustering, `pyhmmer` leakage audit, conditioning signals, static buckets, and prompt DSL.
   - [CLI & Evaluation](cli.md) — `tinyprot-train`, `tinyprot-eval`, `tinyprot-sample` workflows and the 3-tier evaluation suite.
 - **API Reference:**

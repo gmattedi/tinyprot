@@ -185,7 +185,7 @@ class MaskingConfig(_FrozenConfig):
 class SamplingConfig(_FrozenConfig):
     """Reverse diffusion sampling and classifier-free guidance settings."""
 
-    sampler: SamplerType = SamplerType.REMDM
+    sampler: SamplerType = SamplerType.ANCESTRAL
     num_steps: int = pydantic.Field(default=64, gt=0)
     temperature: float = pydantic.Field(default=1.0, gt=0.0)
     cfg_scale: float = pydantic.Field(default=1.5, ge=0.0)
@@ -290,11 +290,11 @@ class EvalConfig(_FrozenConfig):
     use_ema: bool = True
     fast: bool = False
     batch_size: int = pydantic.Field(default=128, gt=0)
-    num_t_draws: int = pydantic.Field(default=16, gt=0)
-    num_uncond_samples: int = pydantic.Field(default=1_024, ge=0)
-    num_cond_samples: int = pydantic.Field(default=1_024, ge=0)
-    family_samples_per_family: int = pydantic.Field(default=4, ge=0)
-    num_inpaint_samples: int = pydantic.Field(default=256, ge=0)
+    num_t_draws: int = pydantic.Field(default=8, gt=0)
+    num_uncond_samples: int = pydantic.Field(default=512, ge=0)
+    num_cond_samples: int = pydantic.Field(default=512, ge=0)
+    family_samples_per_family: int = pydantic.Field(default=2, ge=0)
+    num_inpaint_samples: int = pydantic.Field(default=128, ge=0)
     num_within_cond_targets: int = pydantic.Field(default=32, ge=0)
     within_cond_k: int = pydantic.Field(default=16, ge=0)
     run_retrieval: bool = True

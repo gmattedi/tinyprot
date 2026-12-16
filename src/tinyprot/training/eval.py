@@ -1,6 +1,8 @@
 """Tier 2 fast validation and Tier 3 full test evaluation runners."""
 
 from collections.abc import Mapping, Sequence
+import logging
+import time
 from typing import Any, Final
 
 import jax
@@ -14,8 +16,16 @@ from tinyprot.training import _eval_likelihood as likelihood
 from tinyprot.training import _eval_sampling as eval_sampling
 from tinyprot.training import train as train_lib
 
+_LOGGER: Final = logging.getLogger(__name__)
 _VAL_SPAN_FRAC: Final[float] = 0.25
 _DEFAULT_TEST_SPAN_FRACS: Final[tuple[float, ...]] = (0.15, 0.30, 0.50)
+
+
+def _log_stage(name: str, start_time: float) -> float:
+    """Logs elapsed wall-clock time for a Tier 3 eval stage and returns the new timestamp."""
+    now = time.monotonic()
+    _LOGGER.info("Tier 3 eval [%s] done in %.1fs", name, now - start_time)
+    return now
 
 
 def _evaluate_validation_with_kernels(
@@ -178,14 +188,14 @@ def evaluate_test(  # noqa: PLR0917
     batch_size: int,
     *,
     train_dataset: data_source.ProteinDataset | None = None,
-    num_t_draws: int = 16,
-    num_cond_samples: int = 1_024,
-    num_uncond_samples: int = 1_024,
+    num_t_draws: int = 8,
+    num_cond_samples: int = 512,
+    num_uncond_samples: int = 512,
     inpaint_fracs: Sequence[float] = _DEFAULT_TEST_SPAN_FRACS,
     run_retrieval: bool = True,
     run_diversity: bool = True,
-    family_samples_per_family: int = 4,
-    num_inpaint_samples: int = 256,
+    family_samples_per_family: int = 2,
+    num_inpaint_samples: int = 128,
     num_within_cond_targets: int = 32,
     within_cond_k: int = 16,
     retrieval_cpus: int = 1,
@@ -235,6 +245,7 @@ def evaluate_test(  # noqa: PLR0917
     batches = likelihood.iter_eval_batches(ctx, test_dataset)
     rng_nelbo, rng_acc, rng_sample, rng_fam, rng_inpaint, rng_div = jax.random.split(rng, 6)
 
+    total_start = stage_start = time.monotonic()
     nelbo = likelihood.evaluate_nelbo_modes(
         ctx,
         batches,
@@ -260,11 +271,16 @@ def evaluate_test(  # noqa: PLR0917
         "ppl_full_cond": likelihood.safe_exp(nll_full),
         "delta_nll_full_cond": nll_uncond - nll_full,
     }
+    stage_start = _log_stage("nelbo_attribution", stage_start)
+
     results.update(likelihood.evaluate_fixed_t_accuracy(ctx, batches, rng_acc))
+    stage_start = _log_stage("fixed_t_accuracy", stage_start)
+
     for frac in inpaint_fracs:
         results.update(
             likelihood.evaluate_span_likelihoods(ctx, batches, frac=frac, include_pct_suffix=True)
         )
+    stage_start = _log_stage("span_likelihoods", stage_start)
 
     cond_seqs, uncond_seqs, gen_metrics = eval_sampling.sample_cond_and_uncond(
         ctx,
@@ -274,10 +290,14 @@ def evaluate_test(  # noqa: PLR0917
         num_uncond_samples=num_uncond_samples,
     )
     results.update(gen_metrics)
+    stage_start = _log_stage("de_novo_sampling", stage_start)
 
     ref_db: retrieval.ReferenceDatabase | None = None
     if run_retrieval and train_dataset is not None:
-        ref_db = eval_sampling.build_reference_database(train_dataset)
+        ref_db = retrieval.digitize_reference_database(
+            eval_sampling.build_reference_database(train_dataset)
+        )
+        stage_start = _log_stage("phmmer_db_digitize", stage_start)
         novelty_groups = retrieval.phmmer_novelty_by_group(
             {"novelty_uncond": uncond_seqs, "novelty_cond": cond_seqs},
             ref_db,
@@ -286,6 +306,7 @@ def evaluate_test(  # noqa: PLR0917
         )
         for prefix, metrics_map in novelty_groups.items():
             results.update({f"{prefix}/{key}": value for key, value in metrics_map.items()})
+        stage_start = _log_stage("phmmer_novelty", stage_start)
         results.update(
             eval_sampling.evaluate_family_retrieval(
                 ctx,
@@ -298,6 +319,7 @@ def evaluate_test(  # noqa: PLR0917
                 retrieval_cpus=retrieval_cpus,
             )
         )
+        stage_start = _log_stage("family_retrieval", stage_start)
 
     results.update(
         eval_sampling.evaluate_inpaint_outpaint_sampling(
@@ -310,6 +332,7 @@ def evaluate_test(  # noqa: PLR0917
             retrieval_cpus=retrieval_cpus,
         )
     )
+    stage_start = _log_stage("inpaint_outpaint_sampling", stage_start)
 
     if run_diversity:
         results.update(
@@ -322,5 +345,7 @@ def evaluate_test(  # noqa: PLR0917
                 within_cond_k=within_cond_k,
             )
         )
+        _log_stage("pyopal_diversity", stage_start)
 
+    _log_stage("total", total_start)
     return results

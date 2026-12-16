@@ -70,21 +70,23 @@ def test_build_job_plan_yaml_and_cli_args_parse_with_tyro(
         assert eval_cfg.split is config_lib.Split.TEST
         assert eval_cfg.checkpoint_name is config_lib.CheckpointName.BEST
         assert eval_cfg.data.test_path == pathlib.Path("/tmp/tinyprot_data/test.parquet")
+        assert eval_cfg.retrieval_cpus == 12
 
 
 @pytest.mark.parametrize(
-    ("gpu", "expected_machine", "expected_accel"),
+    ("gpu", "expected_machine", "expected_accel", "expected_vcpus"),
     (
-        ("t4", "n1-standard-4", "NVIDIA_TESLA_T4"),
-        ("l4", "g2-standard-8", "NVIDIA_L4"),
-        ("a100", "a2-highgpu-1g", "NVIDIA_TESLA_A100"),
-        ("h100", "a3-highgpu-1g", "NVIDIA_H100_80GB"),
+        ("t4", "n1-standard-4", "NVIDIA_TESLA_T4", 4),
+        ("l4", "g2-standard-8", "NVIDIA_L4", 8),
+        ("a100", "a2-highgpu-1g", "NVIDIA_TESLA_A100", 12),
+        ("h100", "a3-highgpu-1g", "NVIDIA_H100_80GB", 26),
     ),
 )
 def test_gpu_presets_on_demand_and_extra_args(
     gpu: submit_vertex.GpuPreset,
     expected_machine: str,
     expected_accel: str,
+    expected_vcpus: int,
 ) -> None:
     cfg = submit_vertex.SubmitConfig(
         project="demo-proj",
@@ -103,6 +105,13 @@ def test_gpu_presets_on_demand_and_extra_args(
     cli_args = plan.custom_job_spec["workerPoolSpecs"][0]["containerSpec"]["args"][1:]
     run_cfg = tyro.cli(config_lib.RunConfig, args=cli_args)
     assert run_cfg.seed == 42
+
+    eval_plan = submit_vertex.build_job_plan(
+        submit_vertex.SubmitConfig(project="demo-proj", gpu=gpu, mode="eval", dry_run=True)
+    )
+    eval_args = eval_plan.custom_job_spec["workerPoolSpecs"][0]["containerSpec"]["args"][1:]
+    eval_cfg = tyro.cli(config_lib.EvalConfig, args=eval_args)
+    assert eval_cfg.retrieval_cpus == expected_vcpus
 
 
 def test_smoke_mode_clamps_warmup_and_train_mode_aligns_decay_steps() -> None:

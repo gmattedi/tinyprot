@@ -36,6 +36,7 @@ class GpuSpec:
     machine_type: str
     accelerator_type: str
     label: str
+    vcpus: int
     spot_usd_per_hr: float
     ondemand_usd_per_hr: float
 
@@ -54,10 +55,10 @@ class ModeDefaults:
 
 
 GPU_SPECS: Final[Mapping[GpuPreset, GpuSpec]] = {
-    "t4": GpuSpec("n1-standard-4", "NVIDIA_TESLA_T4", "NVIDIA T4 16GB", 0.18, 0.55),
-    "l4": GpuSpec("g2-standard-8", "NVIDIA_L4", "NVIDIA L4 24GB", 0.35, 1.05),
-    "a100": GpuSpec("a2-highgpu-1g", "NVIDIA_TESLA_A100", "NVIDIA A100 40GB", 1.20, 3.70),
-    "h100": GpuSpec("a3-highgpu-1g", "NVIDIA_H100_80GB", "NVIDIA H100 80GB", 3.50, 11.00),
+    "t4": GpuSpec("n1-standard-4", "NVIDIA_TESLA_T4", "NVIDIA T4 16GB", 4, 0.18, 0.55),
+    "l4": GpuSpec("g2-standard-8", "NVIDIA_L4", "NVIDIA L4 24GB", 8, 0.35, 1.05),
+    "a100": GpuSpec("a2-highgpu-1g", "NVIDIA_TESLA_A100", "NVIDIA A100 40GB", 12, 1.20, 3.70),
+    "h100": GpuSpec("a3-highgpu-1g", "NVIDIA_H100_80GB", "NVIDIA H100 80GB", 26, 3.50, 11.00),
 }
 
 MODE_DEFAULTS: Final[Mapping[JobMode, ModeDefaults]] = {
@@ -86,7 +87,7 @@ MODE_DEFAULTS: Final[Mapping[JobMode, ModeDefaults]] = {
         num_steps=None,
         eval_every=None,
         checkpoint_every=None,
-        expected_cost_note="Typical Tier 3 test eval (~10-20 min): ~$0.20-$0.40 on Spot A100",
+        expected_cost_note="Typical Tier 3 test eval (~5-10 min): ~$0.10-$0.20 on Spot A100",
     ),
 }
 
@@ -170,6 +171,7 @@ def _data_path_args() -> list[str]:
 def _build_container_args(
     config: SubmitConfig,
     defaults: ModeDefaults,
+    gpu_spec: GpuSpec,
     gcs_run_root: str,
 ) -> list[str]:
     """Builds verbatim ``tinyprot-train`` or ``tinyprot-eval`` container args."""
@@ -190,7 +192,7 @@ def _build_container_args(
             "--batch-size",
             str(batch_size),
             "--retrieval-cpus",
-            "4",
+            str(gpu_spec.vcpus),
         ]
     else:
         assert defaults.num_steps is not None
@@ -304,7 +306,7 @@ def build_job_plan(
                 "replicaCount": 1,
                 "containerSpec": {
                     "imageUri": image_uri,
-                    "args": _build_container_args(config, defaults, gcs_run_root),
+                    "args": _build_container_args(config, defaults, gpu_spec, gcs_run_root),
                     "env": env_list,
                 },
             }

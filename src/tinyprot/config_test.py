@@ -10,8 +10,17 @@ from tinyprot import config
 
 def test_default_run_config_json_round_trip():
     run_cfg = config.DEFAULT_RUN_CONFIG
+    assert run_cfg.sampling.sampler is config.SamplerType.ANCESTRAL
     restored = config.RunConfig.model_validate_json(run_cfg.model_dump_json())
     assert restored == run_cfg
+
+    eval_cfg = config.DEFAULT_EVAL_CONFIG
+    assert eval_cfg.sampling.sampler is config.SamplerType.ANCESTRAL
+    assert eval_cfg.num_t_draws == 8
+    assert eval_cfg.num_uncond_samples == 512
+    assert eval_cfg.num_cond_samples == 512
+    assert eval_cfg.family_samples_per_family == 2
+    assert eval_cfg.num_inpaint_samples == 128
 
 
 def test_v1_run_config_json_loads_with_v2_defaults():
@@ -105,6 +114,7 @@ def test_v1_run_config_json_loads_with_v2_defaults():
     assert loaded.train.model.trunk.drop_path_rate == 0.10
     assert loaded.train.weight_decay == 0.01
     assert loaded.train.logit_z_loss_weight == 1e-4
+    assert loaded.sampling.sampler is config.SamplerType.REMDM
     assert loaded.num_steps == 50_000
 
 

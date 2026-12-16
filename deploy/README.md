@@ -80,18 +80,18 @@ uv run python deploy/submit_vertex.py --mode train --run-name tinyprot-base
 
 GPU and strategy options:
 
-| Preset (`--gpu`) | Machine Type | Accelerator | Approx. Spot | Approx. On-Demand |
-| :--- | :--- | :--- | ---: | ---: |
-| `t4` | `n1-standard-4` | 1× NVIDIA T4 16 GB | ~$0.18/hr | ~$0.55/hr |
-| `l4` | `g2-standard-8` | 1× NVIDIA L4 24 GB | ~$0.35/hr | ~$1.05/hr |
-| `a100` *(default)* | `a2-highgpu-1g` | 1× NVIDIA A100 40 GB | ~$1.20/hr | ~$3.70/hr |
-| `h100` | `a3-highgpu-1g` | 1× NVIDIA H100 80 GB | ~$3.50/hr | ~$11.00/hr |
+| Preset (`--gpu`) | Machine Type | vCPUs | Accelerator | Approx. Spot | Approx. On-Demand |
+| :--- | :--- | ---: | :--- | ---: | ---: |
+| `t4` | `n1-standard-4` | 4 | 1× NVIDIA T4 16 GB | ~$0.18/hr | ~$0.55/hr |
+| `l4` | `g2-standard-8` | 8 | 1× NVIDIA L4 24 GB | ~$0.35/hr | ~$1.05/hr |
+| `a100` *(default)* | `a2-highgpu-1g` | 12 | 1× NVIDIA A100 40 GB | ~$1.20/hr | ~$3.70/hr |
+| `h100` | `a3-highgpu-1g` | 26 | 1× NVIDIA H100 80 GB | ~$3.50/hr | ~$11.00/hr |
 
 Pass extra `tinyprot-train` or `tinyprot-eval` flags after `--` (e.g., `-- --seed 42`). If Spot capacity is unavailable, switch to `--strategy ON_DEMAND`.
 
-## 6. Post-Training Tier 3 Evaluation
+## 6. Post-Training Tier 3 Evaluation (~$0.10–$0.20)
 
-Run full `tinyprot-eval` (conditioning attribution, `pyhmmer` novelty/Pfam retrieval, `pyopal` diversity) on the saved `BEST` checkpoint:
+Run full `tinyprot-eval` (conditioning attribution, `pyhmmer` novelty/Pfam retrieval, `pyopal` diversity) on the saved `BEST` checkpoint (`--retrieval-cpus` automatically matches the selected GPU preset's vCPUs; typical runtime ~5–10 min on Spot A100):
 
 ```bash
 uv run python deploy/submit_vertex.py --mode eval --run-name tinyprot-base --dry-run

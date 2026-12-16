@@ -35,8 +35,10 @@ uv run tinyprot-eval \
   --checkpoint-dir runs/base \
   --split TEST \
   --checkpoint-name BEST \
-  --retrieval-cpus 4
+  --retrieval-cpus 12
 ```
+
+Default Tier 3 `TEST` evaluation uses `num_t_draws=8`, `num_uncond_samples=512`, `num_cond_samples=512`, `family_samples_per_family=2`, and `num_inpaint_samples=128` (completing in ~5–10 min on a Spot A100 with `--retrieval-cpus` matched to the machine's vCPUs).
 
 Fast Tier 2 validation pass (skips `pyhmmer` retrieval and `pyopal` diversity):
 
@@ -58,9 +60,9 @@ uv run tinyprot-sample \
   --checkpoint-dir runs/base \
   --length 150 \
   --num-samples 8 \
-  --sampling.sampler REMDM \
+  --sampling.sampler ANCESTRAL \
   --sampling.num-steps 64 \
-  --sampling.temperature 0.9 \
+  --sampling.temperature 1.0 \
   --output-fasta outputs/de_novo.fasta
 ```
 
@@ -129,7 +131,7 @@ Computed by [`evaluate_test`](api/training.md#tinyprot.training.eval.evaluate_te
 - **Multi-Fraction Spans:** Deterministic `inpaint`, `outpaint_n`, and `outpaint_c` likelihoods and accuracies across `{15%, 30%, 50%}` span fractions.
 - **Inpainting/Outpainting Sampling (`inpaint_sample/*`):** Generates 30% span completions and measures `clamp_integrity` (must be `1.0`), `span_recovery_id`, `junction_2mer_jsd` across splice seams, and `family_retention_acc` (via `pyhmmer`).
 - **`pyhmmer` Novelty & Pfam Retrieval (`novelty_uncond/*`, `novelty_cond/*`, `novelty/*`, `retrieval/*`):**
-  - Searches generated sequences against the training database in a single `pyhmmer.hmmer.phmmer` pass (`E < 1e-3`, identity normalized by $\min(L_q, L_t)$) via `phmmer_novelty_by_group`, reporting unconditional (`novelty_uncond/*`), conditioned (`novelty_cond/*`), and combined (`novelty/*`) novelty separately.
+  - Pre-digitizes the training reference database once (`digitize_reference_database`) and reuses the `DigitalSequenceBlock` across all Tier 3 `phmmer` searches (`E < 1e-3`, identity normalized by $\min(L_q, L_t)$), reporting unconditional (`novelty_uncond/*`), conditioned (`novelty_cond/*`), and combined (`novelty/*`) novelty via `phmmer_novelty_by_group`, plus stage-level wall-clock progress logs.
   - Novelty/memorization: `exact_match_rate`, `median_nn_id`, `p95_nn_id`, `max_nn_id`, `frac_nn_id_gt_50`, `frac_nn_id_gt_80`, `hit_rate_e1e3`.
   - Conditioned retrieval (matching against multi-domain `all_pfam_ids`): `family_top1_acc`, `family_top5_acc`, `novel_family_top1_acc` ($<50\%$ train identity), `novel_family_top1_acc_40` ($<40\%$ train identity), and `superkingdom_top1_acc`.
 - **`pyopal` SIMD Diversity (`diversity/*`):**
