@@ -314,11 +314,36 @@ def property_wasserstein_metrics(
     }
 
 
+def distinct_kmer_ratio(seqs: Sequence[str], k: int = 3) -> float:
+    """Computes mean per-sequence ratio of distinct k-mers to total k-mer slots.
+
+    Invariant to pool size and bounded in ``[0, 1]``: near ``1.0`` for natural
+    proteins and near ``0.0`` for homopolymers or short-period repeats such as
+    2-AA alternating sequences (``EAEAEA...``).
+
+    Raises:
+        ValueError: If ``k < 1``.
+    """
+    if k < 1:
+        raise ValueError(f"k must be >= 1, got {k}.")
+    if not seqs:
+        return 0.0
+    ratios = [
+        len({seq[i : i + k] for i in range(len(seq) - k + 1)}) / float(len(seq) - k + 1)
+        if len(seq) >= k
+        else 0.0
+        for seq in seqs
+    ]
+    return float(np.mean(ratios))
+
+
 def kmer_jaccard_diversity(seqs: Sequence[str], k: int = 3) -> dict[str, float]:
-    """Computes sequence uniqueness and pairwise k-mer Jaccard distance (mean and p05).
+    """Computes uniqueness, pairwise k-mer Jaccard distance, and distinct k-mer ratio.
 
     Uses Jaccard distance ``1 - |A & B| / |A | B|`` so higher values indicate
     greater diversity and ``p05`` surfaces mode collapse or near-duplicate pairs.
+    Includes ``distinct_<k>mer_ratio`` as a frequency-aware guard against
+    homopolymer and short-period repeat collapse that unweighted sets miss.
 
     Raises:
         ValueError: If ``k < 1``.
@@ -327,21 +352,32 @@ def kmer_jaccard_diversity(seqs: Sequence[str], k: int = 3) -> dict[str, float]:
         raise ValueError(f"k must be >= 1, got {k}.")
 
     mean_key, p05_key = f"pw_{k}mer_jaccard_mean", f"pw_{k}mer_jaccard_p05"
+    distinct_key = f"distinct_{k}mer_ratio"
     n = len(seqs)
     unique_frac = len(set(seqs)) / float(n) if n > 0 else 0.0
     if n <= 1:
-        return {"unique_frac": unique_frac, mean_key: 0.0, p05_key: 0.0}
+        return {
+            "unique_frac": unique_frac,
+            mean_key: 0.0,
+            p05_key: 0.0,
+            distinct_key: distinct_kmer_ratio(seqs, k=k),
+        }
 
     kmer_to_col: dict[str, int] = {}
     rows: list[int] = []
     cols: list[int] = []
+    distinct_ratios: list[float] = []
     for row_idx, seq in enumerate(seqs):
         if len(seq) >= k:
-            kmers = {seq[i : i + k] for i in range(len(seq) - k + 1)}
+            total_kmers = len(seq) - k + 1
+            kmers = {seq[i : i + k] for i in range(total_kmers)}
+            distinct_ratios.append(len(kmers) / float(total_kmers))
         elif seq:
             kmers = {seq}
+            distinct_ratios.append(0.0)
         else:
             kmers = set()
+            distinct_ratios.append(0.0)
         for kmer in kmers:
             rows.append(row_idx)
             cols.append(kmer_to_col.setdefault(kmer, len(kmer_to_col)))
@@ -361,6 +397,7 @@ def kmer_jaccard_diversity(seqs: Sequence[str], k: int = 3) -> dict[str, float]:
         "unique_frac": unique_frac,
         mean_key: float(np.mean(distances)),
         p05_key: float(np.percentile(distances, 5)),
+        distinct_key: float(np.mean(distinct_ratios)),
     }
 
 

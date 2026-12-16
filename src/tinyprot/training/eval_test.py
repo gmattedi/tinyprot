@@ -121,7 +121,12 @@ def test_evaluate_validation_tier2_metrics_and_ppl_identity(tmp_path: pathlib.Pa
         | {"outpaint_n_nll", "outpaint_n_acc", "outpaint_n_init_M_acc"}
         | {"outpaint_c_nll", "outpaint_c_acc", "gen/aa_jsd_1mer", "gen/aa_jsd_2mer"}
         | {"gen/init_M_rate", "gen/homopolymer_rate", "gen/low_complexity_rate"}
-        | {"gen/unique_frac", "gen/pw_3mer_jaccard_mean", "gen/pw_3mer_jaccard_p05"}
+        | {
+            "gen/unique_frac",
+            "gen/pw_3mer_jaccard_mean",
+            "gen/pw_3mer_jaccard_p05",
+            "gen/distinct_3mer_ratio",
+        }
         | {"gen/r2_mean", "gen/r2_gravy", "gen/pearson_gravy", "gen/mae_gravy"}
     )
     assert required_keys.issubset(metrics_dict.keys())
@@ -228,6 +233,20 @@ def test_evaluate_test_tier3_attribution_retrieval_and_diversity(tmp_path: pathl
         | {"gen/aa_jsd_1mer", "gen/aa_jsd_2mer", "gen/r2_mean"}
         | {"novelty/exact_match_rate", "novelty/median_nn_id", "novelty/p95_nn_id"}
         | {"novelty/max_nn_id", "novelty/hit_rate_e1e3"}
+        | {
+            "novelty_uncond/exact_match_rate",
+            "novelty_uncond/median_nn_id",
+            "novelty_uncond/p95_nn_id",
+            "novelty_uncond/max_nn_id",
+            "novelty_uncond/hit_rate_e1e3",
+        }
+        | {
+            "novelty_cond/exact_match_rate",
+            "novelty_cond/median_nn_id",
+            "novelty_cond/p95_nn_id",
+            "novelty_cond/max_nn_id",
+            "novelty_cond/hit_rate_e1e3",
+        }
         | {"retrieval/family_top1_acc", "retrieval/family_top5_acc"}
         | {"retrieval/novel_family_top1_acc", "retrieval/superkingdom_top1_acc"}
         | {"inpaint_sample/clamp_integrity", "inpaint_sample/inpaint_clamp_integrity"}
@@ -374,7 +393,9 @@ def test_evaluate_test_retrieval_errors_decoupled_inpaint_and_bucket_cap(tmp_pat
         no_ret.keys()
     )
     assert "inpaint_sample/family_retention_acc" not in no_ret
-    assert not any(k.startswith(("novelty/", "retrieval/")) for k in no_ret)
+    assert not any(
+        k.startswith(("novelty/", "novelty_uncond/", "novelty_cond/", "retrieval/")) for k in no_ret
+    )
 
     # 3. train_dataset sequences longer than buckets[-1] - 2 are safely capped in family retrieval.
     long_train_ds = data_source.ProteinDataset(

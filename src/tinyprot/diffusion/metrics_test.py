@@ -156,6 +156,7 @@ def test_kmer_jaccard_diversity_and_positional_entropy():
     assert math.isclose(div_dis["unique_frac"], 1.0)
     assert math.isclose(div_dis["pw_3mer_jaccard_mean"], 1.0, abs_tol=1e-12)
     assert math.isclose(div_dis["pw_3mer_jaccard_p05"], 1.0, abs_tol=1e-12)
+    assert math.isclose(div_dis["distinct_3mer_ratio"], 1.0 / 3.0, abs_tol=1e-12)
 
     div_col = metrics.kmer_jaccard_diversity(
         ["AAAAA", "AAAAA", "CCCCC", "DDDDD", "EEEEE", "FFFFF"], k=3
@@ -167,6 +168,35 @@ def test_kmer_jaccard_diversity_and_positional_entropy():
     assert math.isclose(metrics.positional_entropy(samples, [1, 3]), 2.0, abs_tol=1e-12)
     with pytest.raises(ValueError, match="out of range"):
         metrics.positional_entropy(samples, [4])
+
+
+@pytest.mark.parametrize(
+    ("seqs", "expected_ratio", "expected_homopolymer"),
+    (
+        (["A" * 60, "C" * 60, "D" * 60, "E" * 60], 1.0 / 58.0, 1.0),
+        (["EA" * 30, "KD" * 30, "LV" * 30, "FW" * 30], 2.0 / 58.0, 0.0),
+        (["MKTLLVAGKDEFWYHRPCNS", "ACDEFGHIKLMNPQRSTVWY"], 1.0, 0.0),
+        ([], 0.0, 0.0),
+        (["AB"], 0.0, 0.0),
+    ),
+)
+def test_distinct_3mer_ratio_catches_homopolymer_and_alternating_collapse(
+    seqs: list[str],
+    expected_ratio: float,
+    expected_homopolymer: float,
+):
+    assert math.isclose(metrics.distinct_kmer_ratio(seqs, k=3), expected_ratio, abs_tol=1e-12)
+    assert math.isclose(metrics.homopolymer_rate(seqs), expected_homopolymer, abs_tol=1e-12)
+    div = metrics.kmer_jaccard_diversity(seqs, k=3)
+    assert math.isclose(div["distinct_3mer_ratio"], expected_ratio, abs_tol=1e-12)
+    if len(seqs) == 4:
+        # Unweighted pairwise Jaccard is fooled (1.0) on both homopolymers and 2-AA repeats,
+        # while distinct_3mer_ratio flags severe collapse (< 0.05).
+        assert math.isclose(div["pw_3mer_jaccard_mean"], 1.0, abs_tol=1e-12)
+        assert div["distinct_3mer_ratio"] < 0.05
+
+    with pytest.raises(ValueError, match="k must be >= 1"):
+        metrics.distinct_kmer_ratio(["ACDE"], k=0)
 
 
 @pytest.mark.parametrize(
@@ -203,6 +233,7 @@ def test_summarize_generation_metrics_keys():
         "unique_frac",
         "pw_3mer_jaccard_mean",
         "pw_3mer_jaccard_p05",
+        "distinct_3mer_ratio",
     }
     assert expected_keys <= summary_uncond.keys()
     assert "r2_mean" not in summary_uncond
