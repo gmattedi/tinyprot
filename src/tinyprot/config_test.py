@@ -158,6 +158,12 @@ def test_v1_run_config_json_loads_with_v2_defaults():
             lambda: config.SampleConfig(prompt="MKT[4]GKL", prompts=("MKT[4]GKL",)),
             "prompt or prompts",
         ),
+        (lambda: config.SamplingConfig(temperature=float("inf")), "finite"),
+        (lambda: config.SamplingConfig(cfg_scale=float("nan")), "finite"),
+        (lambda: config.SampleConfig(gravy=float("nan")), "finite"),
+        (lambda: config.SampleConfig(isoelectric_point=15.0), "less than or equal to 14"),
+        (lambda: config.SampleConfig(aromaticity=1.5), "less than or equal to 1"),
+        (lambda: config.SampleConfig(frac_charged=-0.1), "greater than or equal to 0"),
     ),
 )
 def test_custom_config_validators(factory: Callable[[], object], match: str):

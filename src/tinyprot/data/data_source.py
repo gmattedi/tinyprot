@@ -79,6 +79,8 @@ class DatasetMetadata(pydantic.BaseModel):
     @classmethod
     def load_json(cls, path: pathlib.Path) -> Self:
         """Loads and validates metadata from a JSON file."""
+        if not path.is_file():
+            raise FileNotFoundError(f"Dataset metadata not found: {path}")
         return cls.model_validate_json(path.read_text(encoding="utf-8"))
 
 

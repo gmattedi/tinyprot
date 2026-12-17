@@ -9,7 +9,6 @@ from typing import Final, Literal
 
 from flax import typing as flax_typing
 import jax
-import jax.numpy as jnp
 import numpy as np
 from rich import console as rich_console
 from rich import table as rich_table
@@ -63,24 +62,11 @@ def _build_variables_template(
         ],
         pad_len=min(_DUMMY_BATCH_MIN_PAD, model_cfg.trunk.max_seq_len),
     )
-    dummy_t = jnp.full((dummy_batch.tokens.shape[0],), 0.5, dtype=jnp.float32)
-
-    def _init_variables(
-        rng: jax.Array, batch: batch_lib.ProteinBatch, t: jax.Array
-    ) -> flax_typing.VariableDict:
-        return denoiser.init(
-            rng,
-            tokens=batch.tokens,
-            seq_mask=batch.seq_mask,
-            lengths=batch.lengths,
-            t=t,
-            cond_cont=batch.cond_cont,
-            cond_cont_mask=batch.cond_cont_mask,
-            cond_cat=batch.cond_cat,
-            training=False,
-        )
-
-    return jax.eval_shape(_init_variables, jax.random.key(0), dummy_batch, dummy_t)
+    return jax.eval_shape(
+        lambda rng, b: denoiser_lib.init_batch(denoiser, rng, b),
+        jax.random.key(0),
+        dummy_batch,
+    )
 
 
 def _load_run_and_variables(

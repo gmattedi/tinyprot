@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 import pathlib
 import shutil
 import subprocess
@@ -17,59 +18,74 @@ from tinyprot.training import _test_utils as test_utils
 from tinyprot.training import checkpoint
 from tinyprot.training import train as train_lib
 
+_ART = config_lib.ArtifactName
+_CKPT = config_lib.CheckpointName
+_FAST_SAMPLING = config_lib.SamplingConfig(num_steps=2, cfg_scale=1.5)
+
 
 def _read_fasta(path: pathlib.Path) -> list[tuple[str, str]]:
-    records: list[tuple[str, str]] = []
-    header: str | None = None
-    chunks: list[str] = []
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        if line.startswith(">"):
-            if header is not None:
-                records.append((header, "".join(chunks)))
-            header = line[1:]
-            chunks = []
-        else:
-            chunks.append(line)
-    if header is not None:
-        records.append((header, "".join(chunks)))
-    return records
+    return [
+        (lines[0], "".join(lines[1:]))
+        for block in path.read_text(encoding="utf-8").split(">")[1:]
+        if (lines := [line.strip() for line in block.splitlines() if line.strip()])
+    ]
+
+
+def _assert_canonical(seq: str, expected_len: int) -> None:
+    assert len(seq) == expected_len
+    assert vocab.is_canonical_sequence(seq)
 
 
 def _make_run_cfg(
-    root: pathlib.Path,
-    data_cfg: config_lib.DataConfig,
-    *,
-    sampling_cfg: config_lib.SamplingConfig | None = None,
-    num_steps: int = 1,
-    eval_every: int = 1,
-    val_num_samples: int = 0,
-    eval_batch_size: int = 4,
-    decay_steps: int = 2,
+    root: pathlib.Path, data_cfg: config_lib.DataConfig, *, decay_steps: int = 2, **kw: object
 ) -> config_lib.RunConfig:
+    train_cfg = test_utils.micro_train_config(
+        max_seq_len=64, warmup_steps=1, decay_steps=decay_steps, ema_decay=0.9
+    )
     return config_lib.RunConfig(
         data=data_cfg,
-        train=config_lib.TrainConfig(
-            model=test_utils.micro_model_config(max_seq_len=64),
-            learning_rate=1e-3,
-            warmup_steps=1,
-            decay_steps=decay_steps,
-            ema_decay=0.9,
-        ),
-        sampling=sampling_cfg or config_lib.SamplingConfig(num_steps=2),
+        train=train_cfg,
+        sampling=_FAST_SAMPLING,
         output_dir=root / "runs",
         batch_size=2,
-        eval_batch_size=eval_batch_size,
-        num_steps=num_steps,
+        eval_batch_size=4,
+        num_steps=1,
         log_every=1,
-        eval_every=eval_every,
-        checkpoint_every=eval_every,
+        eval_every=1,
+        checkpoint_every=1,
         val_num_t_draws=1,
-        val_num_samples=val_num_samples,
+        val_num_samples=0,
         seed=7,
-    )
+    ).model_copy(update=kw)
+
+
+def _make_eval_cfg(checkpoint_dir: pathlib.Path, **kw: object) -> config_lib.EvalConfig:
+    return config_lib.EvalConfig(
+        checkpoint_dir=checkpoint_dir,
+        sampling=_FAST_SAMPLING,
+        batch_size=4,
+        num_t_draws=1,
+        num_cond_samples=0,
+        num_uncond_samples=0,
+        num_inpaint_samples=0,
+        run_retrieval=False,
+        run_diversity=False,
+    ).model_copy(update=kw)
+
+
+def _sample_cfg(checkpoint_dir: pathlib.Path, **kw: object) -> config_lib.SampleConfig:
+    return config_lib.SampleConfig(
+        checkpoint_dir=checkpoint_dir, sampling=_FAST_SAMPLING
+    ).model_copy(update=kw)
+
+
+@pytest.fixture(scope="module")
+def trained_micro_run(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[pathlib.Path, config_lib.DataConfig]:
+    root = tmp_path_factory.mktemp("runner_micro")
+    data_cfg, _ = test_utils.create_synthetic_data_dir(root)
+    return runner.run_train(_make_run_cfg(root, data_cfg)), data_cfg
 
 
 def _verify_sample_modes(
@@ -78,10 +94,10 @@ def _verify_sample_modes(
     sampling_cfg: config_lib.SamplingConfig,
     tmp_path: pathlib.Path,
 ) -> None:
-    de_novo_fasta = tmp_path / "de_novo.fasta"
+    de_novo_fasta, motif_fasta = tmp_path / "de_novo.fasta", tmp_path / "motifs.fasta"
     de_novo_seqs = runner.run_sample(
-        config_lib.SampleConfig(
-            checkpoint_dir=run_dir,
+        _sample_cfg(
+            run_dir,
             sampling=sampling_cfg,
             length=22,
             num_samples=2,
@@ -89,107 +105,79 @@ def _verify_sample_modes(
             seed=19,
         )
     )
-    assert len(de_novo_seqs) == 2
     fasta_records = _read_fasta(de_novo_fasta)
-    assert len(fasta_records) == 2
+    assert len(de_novo_seqs) == len(fasta_records) == 2
     for header, seq in fasta_records:
-        assert "prompt=de_novo[22]" in header
-        assert "seed=19" in header
-        assert len(seq) == 22
-        assert vocab.is_canonical_sequence(seq)
+        assert {"prompt=de_novo[22]", "seed=19"} <= set(header.split())
+        _assert_canonical(seq, 22)
 
-    motif_fasta = tmp_path / "motifs.fasta"
-    motif_seqs = runner.run_sample(
-        config_lib.SampleConfig(
-            checkpoint_dir=run_dir,
-            metadata_path=data_cfg.metadata_path,
-            sampling=sampling_cfg,
-            prompts=("MKTLLV[8]GKLPA", "[6]MKTLLV[6]"),
-            num_samples=1,
-            superkingdom="Bacteria",
-            fold_family="PF00001",
-            gravy=0.4,
-            net_charge_per_res=0.05,
-            isoelectric_point=7.5,
-            aromaticity=0.1,
-            frac_charged=0.2,
-            output_fasta=motif_fasta,
-            seed=23,
-        )
+    motif_cfg = _sample_cfg(
+        run_dir,
+        metadata_path=data_cfg.metadata_path,
+        sampling=sampling_cfg,
+        prompts=("MKTLLV[8]GKLPA", "[6]MKTLLV[6]"),
+        num_samples=1,
+        superkingdom="Bacteria",
+        fold_family="PF00001",
+        gravy=0.4,
+        net_charge_per_res=0.05,
+        isoelectric_point=7.5,
+        aromaticity=0.1,
+        frac_charged=0.2,
+        output_fasta=motif_fasta,
+        seed=23,
     )
-    assert len(motif_seqs) == 2
-    motif_records = _read_fasta(motif_fasta)
-    assert len(motif_records) == 2
-
-    hdr_inpaint, seq_inpaint = motif_records[0]
-    assert "prompt=MKTLLV[8]GKLPA" in hdr_inpaint
-    assert "target_sk=Bacteria" in hdr_inpaint
-    assert "target_pfam=PF00001" in hdr_inpaint
-    assert len(seq_inpaint) == 19
-    assert seq_inpaint.startswith("MKTLLV")
-    assert seq_inpaint.endswith("GKLPA")
-    assert vocab.is_canonical_sequence(seq_inpaint)
-
-    hdr_outpaint, seq_outpaint = motif_records[1]
-    assert "prompt=[6]MKTLLV[6]" in hdr_outpaint
-    assert len(seq_outpaint) == 18
-    assert seq_outpaint[6:12] == "MKTLLV"
-    assert vocab.is_canonical_sequence(seq_outpaint)
+    assert len(runner.run_sample(motif_cfg)) == 2
+    (hdr_in, seq_in), (hdr_out, seq_out) = _read_fasta(motif_fasta)
+    assert {"prompt=MKTLLV[8]GKLPA", "target_sk=Bacteria", "target_pfam=PF00001"} <= set(
+        hdr_in.split()
+    )
+    _assert_canonical(seq_in, 19)
+    assert (seq_in[:6], seq_in[-5:]) == ("MKTLLV", "GKLPA")
+    assert "prompt=[6]MKTLLV[6]" in hdr_out
+    _assert_canonical(seq_out, 18)
+    assert seq_out[6:12] == "MKTLLV"
 
 
 def test_end_to_end_train_resume_eval_and_sample(tmp_path: pathlib.Path):
     data_cfg, _ = test_utils.create_synthetic_data_dir(tmp_path)
     sampling_cfg = config_lib.SamplingConfig(
-        sampler=config_lib.SamplerType.REMDM,
-        num_steps=3,
-        temperature=1.0,
-        cfg_scale=1.5,
-        remask_rate=0.1,
+        sampler=config_lib.SamplerType.REMDM, num_steps=3, cfg_scale=1.5, remask_rate=0.1
     )
     run_cfg = _make_run_cfg(
         tmp_path,
         data_cfg,
-        sampling_cfg=sampling_cfg,
+        sampling=sampling_cfg,
         num_steps=3,
         eval_every=3,
+        checkpoint_every=3,
         val_num_samples=4,
         decay_steps=5,
     )
 
-    # 1. Train for 3 steps with real Tier 2 validation callback.
+    # 1. Train 3 steps with real Tier 2 validation callback, then resume for 2 more steps.
     run_dir = runner.run_train(run_cfg)
-    ckpt_dir = run_dir / config_lib.ArtifactName.CHECKPOINTS_DIR
-    for path in (
-        run_dir / config_lib.ArtifactName.CONFIG,
-        run_dir / config_lib.ArtifactName.METRICS,
-        ckpt_dir / config_lib.CheckpointName.LATEST,
-        ckpt_dir / config_lib.CheckpointName.BEST,
-    ):
-        assert path.is_file()
-
-    # 2. Resume for 2 more steps (total 5).
-    resumed_dir = runner.run_train(
-        run_cfg.model_copy(update={"num_steps": 5, "eval_every": 5}), resume_dir=run_dir
+    ckpt_dir = run_dir / _ART.CHECKPOINTS_DIR
+    artifacts = (
+        run_dir / _ART.CONFIG,
+        run_dir / _ART.METRICS,
+        ckpt_dir / _CKPT.LATEST,
+        ckpt_dir / _CKPT.BEST,
     )
-    assert resumed_dir == run_dir
+    assert all(p.is_file() for p in artifacts)
+
+    resumed_cfg = run_cfg.model_copy(update={"num_steps": 5, "eval_every": 5})
+    assert runner.run_train(resumed_cfg, resume_dir=run_dir) == run_dir
     records = [
         json.loads(line)
-        for line in (run_dir / config_lib.ArtifactName.METRICS)
-        .read_text(encoding="utf-8")
-        .splitlines()
+        for line in (run_dir / _ART.METRICS).read_text(encoding="utf-8").splitlines()
     ]
     assert [rec["step"] for rec in records if rec["split"] == "val"] == [3, 5]
 
-    # 3. Tier 3 full test evaluation (including real pyhmmer retrieval & pyopal diversity).
-    eval_cfg = config_lib.EvalConfig(
-        checkpoint_dir=run_cfg.output_dir,
+    # 2. Tier 3 full test evaluation (real pyhmmer retrieval & pyopal diversity).
+    eval_cfg = _make_eval_cfg(
+        run_cfg.output_dir,
         sampling=sampling_cfg,
-        split=config_lib.Split.TEST,
-        checkpoint_name=config_lib.CheckpointName.BEST,
-        use_ema=True,
-        fast=False,
-        batch_size=4,
-        num_t_draws=1,
         num_uncond_samples=3,
         num_cond_samples=3,
         family_samples_per_family=1,
@@ -201,9 +189,8 @@ def test_end_to_end_train_resume_eval_and_sample(tmp_path: pathlib.Path):
         seed=11,
     )
     test_metrics = runner.run_eval(eval_cfg)
-    metrics_json_path = run_dir / config_lib.ArtifactName.TEST_METRICS
-    assert metrics_json_path.is_file()
-    assert json.loads(metrics_json_path.read_text(encoding="utf-8")).keys() == test_metrics.keys()
+    saved_keys = json.loads((run_dir / _ART.TEST_METRICS).read_text(encoding="utf-8")).keys()
+    assert saved_keys == test_metrics.keys()
     assert test_metrics["inpaint_sample/clamp_integrity"] == 1.0
     for key in (
         "nll_uncond",
@@ -217,7 +204,7 @@ def test_end_to_end_train_resume_eval_and_sample(tmp_path: pathlib.Path):
     ):
         assert math.isfinite(test_metrics[key])
 
-    # 4. Fast Tier 2 evaluation via --fast writing to a custom output path.
+    # 3. Fast Tier 2 evaluation via --fast writing to a custom output path.
     fast_out = tmp_path / "fast_val_metrics.json"
     fast_metrics = runner.run_eval(
         eval_cfg.model_copy(
@@ -232,86 +219,42 @@ def test_end_to_end_train_resume_eval_and_sample(tmp_path: pathlib.Path):
         )
     )
     assert fast_out.is_file()
-    assert {"nll_cond", "outpaint_n_init_M_acc"}.issubset(fast_metrics.keys())
+    assert {"nll_cond", "outpaint_n_init_M_acc"} <= fast_metrics.keys()
 
-    # 5. Sample in de novo, inpainting, outpainting, and conditioned modes.
+    # 4. Sample in de novo, inpainting, outpainting, and conditioned modes.
     _verify_sample_modes(run_dir, data_cfg, sampling_cfg, tmp_path)
 
 
 def test_run_eval_and_sample_ignore_stale_cwd_metadata_and_preserve_test_metrics(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ):
     custom_root = tmp_path / "custom_exp"
     data_cfg, _ = test_utils.create_synthetic_data_dir(custom_root)
-    sampling_cfg = config_lib.SamplingConfig(num_steps=2)
-    run_dir = runner.run_train(_make_run_cfg(custom_root, data_cfg, sampling_cfg=sampling_cfg))
+    run_dir = runner.run_train(_make_run_cfg(custom_root, data_cfg))
 
-    # Plant an unrelated/corrupt default data/metadata.json in CWD; both run_eval and
-    # run_sample must prefer saved_run_config.data instead of silently loading CWD data.
     cwd_dir = tmp_path / "workdir"
     (cwd_dir / "data").mkdir(parents=True)
     (cwd_dir / "data" / "metadata.json").write_text("{not valid json", encoding="utf-8")
     monkeypatch.chdir(cwd_dir)
 
-    test_metrics = runner.run_eval(
-        config_lib.EvalConfig(
-            checkpoint_dir=run_dir,
-            sampling=sampling_cfg,
-            split=config_lib.Split.TEST,
-            fast=False,
-            batch_size=4,
-            num_t_draws=1,
-            num_cond_samples=0,
-            num_uncond_samples=0,
-            num_inpaint_samples=0,
-            run_retrieval=False,
-            run_diversity=False,
-        )
-    )
-    test_metrics_path = run_dir / config_lib.ArtifactName.TEST_METRICS
-    assert test_metrics_path.is_file()
+    base_eval = _make_eval_cfg(run_dir)
+    assert "nll_full_cond" in runner.run_eval(base_eval)
+    test_metrics_path = run_dir / _ART.TEST_METRICS
     original_test_text = test_metrics_path.read_text(encoding="utf-8")
-    assert "nll_full_cond" in test_metrics
 
-    # Running --split VAL --fast without --output-path writes val_metrics_fast.json
-    # and does NOT clobber test_metrics.json.
-    fast_metrics = runner.run_eval(
-        config_lib.EvalConfig(
-            checkpoint_dir=run_dir,
-            sampling=sampling_cfg,
-            split=config_lib.Split.VAL,
-            fast=True,
-            batch_size=4,
-            num_t_draws=1,
-            num_cond_samples=0,
-            num_uncond_samples=0,
-        )
+    # --split VAL --fast writes val_metrics_fast.json and does NOT clobber test_metrics.json.
+    assert "nll_cond" in runner.run_eval(
+        base_eval.model_copy(update={"split": config_lib.Split.VAL, "fast": True})
     )
-    assert "nll_cond" in fast_metrics
     assert (run_dir / "val_metrics_fast.json").is_file()
     assert test_metrics_path.read_text(encoding="utf-8") == original_test_text
 
     # Sampling without explicit --metadata-path inherits custom metadata from config.json.
     sampled = runner.run_sample(
-        config_lib.SampleConfig(
-            checkpoint_dir=run_dir,
-            sampling=sampling_cfg,
-            length=16,
-            num_samples=1,
-            fold_family="PF00001",
-        )
+        _sample_cfg(run_dir, length=16, num_samples=1, fold_family="PF00001")
     )
     assert len(sampled) == 1
-    assert len(sampled[0]) == 16
-    assert vocab.is_canonical_sequence(sampled[0])
-
-    with pytest.raises(ValueError, match="Unknown superkingdom"):
-        runner.run_sample(
-            config_lib.SampleConfig(
-                checkpoint_dir=run_dir, length=16, num_samples=1, superkingdom="Atlantis"
-            )
-        )
+    _assert_canonical(sampled[0], 16)
 
 
 @pytest.mark.parametrize(
@@ -323,18 +266,10 @@ def test_run_eval_and_sample_ignore_stale_cwd_metadata_and_preserve_test_metrics
     ),
 )
 def test_cli_main_entrypoints_return_none(
-    monkeypatch: pytest.MonkeyPatch,
-    main_fn_name: str,
-    run_fn_name: str,
-    return_value: object,
+    monkeypatch: pytest.MonkeyPatch, main_fn_name: str, run_fn_name: str, return_value: object
 ):
     called: list[object] = []
-
-    def fake_run(cfg: object) -> object:
-        called.append(cfg)
-        return return_value
-
-    monkeypatch.setattr(runner, run_fn_name, fake_run)
+    monkeypatch.setattr(runner, run_fn_name, lambda cfg: (called.append(cfg), return_value)[1])
     assert getattr(runner, main_fn_name)([]) is None
     assert len(called) == 1
 
@@ -351,172 +286,161 @@ def test_cli_console_scripts_help(script_name: str):
 
 
 @pytest.mark.parametrize(
-    ("has_explicit", "has_bundle", "has_saved", "has_default", "expected_source"),
+    ("flags", "expected_source"),
     (
-        (True, True, True, True, "explicit"),
-        (True, False, False, False, "explicit"),
-        (False, True, True, True, "bundle"),
-        (False, False, True, True, "saved"),
-        (False, False, False, True, "default"),
+        ((True, True, True, True), "explicit"),
+        ((True, False, False, False), "explicit"),
+        ((False, True, True, True), "bundle"),
+        ((False, False, True, True), "saved"),
+        ((False, False, False, True), "default"),
+        ((False, False, False, False), None),
     ),
 )
-def test_resolve_sample_metadata_path_precedence(
+def test_resolve_sample_metadata_path_precedence_and_missing(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    has_explicit: bool,
-    has_bundle: bool,
-    has_saved: bool,
-    has_default: bool,
-    expected_source: str,
+    flags: tuple[bool, bool, bool, bool],
+    expected_source: str | None,
 ):
-    cwd_dir = tmp_path / "cwd"
+    cwd_dir, run_dir = tmp_path / "cwd", tmp_path / "run_bundle"
     cwd_dir.mkdir()
+    run_dir.mkdir()
     monkeypatch.chdir(cwd_dir)
 
-    run_dir = tmp_path / "run_bundle"
-    run_dir.mkdir()
-    explicit_path = tmp_path / "explicit_meta.json"
-    bundle_path = run_dir / config_lib.ArtifactName.METADATA
-    saved_path = tmp_path / "saved_meta.json"
-    default_path = config_lib.DEFAULT_DATA_CONFIG.metadata_path
-
-    if has_bundle:
-        bundle_path.write_text("{}", encoding="utf-8")
-    if has_saved:
-        saved_path.write_text("{}", encoding="utf-8")
-    if has_default:
-        default_path.parent.mkdir(parents=True, exist_ok=True)
-        default_path.write_text("{}", encoding="utf-8")
+    has_explicit, has_bundle, has_saved, has_default = flags
+    paths = {
+        "explicit": tmp_path / "explicit_meta.json",
+        "bundle": run_dir / _ART.METADATA,
+        "saved": tmp_path / "saved_meta.json",
+        "default": config_lib.DEFAULT_DATA_CONFIG.metadata_path,
+    }
+    for key, present in (("bundle", has_bundle), ("saved", has_saved), ("default", has_default)):
+        if present:
+            paths[key].parent.mkdir(parents=True, exist_ok=True)
+            paths[key].write_text("{}", encoding="utf-8")
 
     sample_cfg = config_lib.SampleConfig(
-        checkpoint_dir=run_dir,
-        metadata_path=explicit_path if has_explicit else None,
+        checkpoint_dir=run_dir, metadata_path=paths["explicit"] if has_explicit else None
     )
-    saved_cfg = config_lib.RunConfig(
-        data=config_lib.DataConfig(
-            metadata_path=saved_path,
-            buckets=(64,),
-            min_seq_len=8,
-            max_seq_len=62,
-        ),
-        train=config_lib.TrainConfig(model=test_utils.micro_model_config(max_seq_len=64)),
+    saved_cfg = config_lib.DEFAULT_RUN_CONFIG.model_copy(
+        update={"data": config_lib.DataConfig(metadata_path=paths["saved"])}
     )
-    resolved = runner._resolve_sample_metadata_path(sample_cfg, run_dir, saved_cfg)
-    expected = {
-        "explicit": explicit_path,
-        "bundle": bundle_path,
-        "saved": saved_path,
-        "default": default_path,
-    }[expected_source]
-    assert resolved == expected
-
-
-def test_resolve_sample_metadata_path_missing_raises_actionable_error(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-):
-    cwd_dir = tmp_path / "empty_cwd"
-    cwd_dir.mkdir()
-    monkeypatch.chdir(cwd_dir)
-
-    run_dir = tmp_path / "run_bundle"
-    run_dir.mkdir()
-    saved_cfg = config_lib.RunConfig(
-        data=config_lib.DataConfig(
-            metadata_path=tmp_path / "missing_saved.json",
-            buckets=(64,),
-            min_seq_len=8,
-            max_seq_len=62,
-        ),
-        train=config_lib.TrainConfig(model=test_utils.micro_model_config(max_seq_len=64)),
-    )
-    with pytest.raises(FileNotFoundError, match="--metadata-path") as exc_info:
-        runner._resolve_sample_metadata_path(
-            config_lib.SampleConfig(checkpoint_dir=run_dir),
-            run_dir,
-            saved_cfg,
+    if expected_source is None:
+        with pytest.raises(FileNotFoundError, match="--metadata-path") as exc_info:
+            runner._resolve_sample_metadata_path(sample_cfg, run_dir, saved_cfg)
+        assert str(paths["bundle"]) in str(exc_info.value)
+        assert str(paths["saved"]) in str(exc_info.value)
+    else:
+        assert (
+            runner._resolve_sample_metadata_path(sample_cfg, run_dir, saved_cfg)
+            == paths[expected_source]
         )
-    message = str(exc_info.value)
-    assert str(run_dir / config_lib.ArtifactName.METADATA) in message
-    assert str(saved_cfg.data.metadata_path) in message
 
 
 def test_run_sample_standalone_lean_checkpoint_bundle(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    trained_micro_run: tuple[pathlib.Path, config_lib.DataConfig],
 ):
-    data_cfg, _ = test_utils.create_synthetic_data_dir(tmp_path / "train_data")
-    sampling_cfg = config_lib.SamplingConfig(num_steps=2, cfg_scale=1.5)
-    run_cfg = _make_run_cfg(tmp_path / "train_out", data_cfg, sampling_cfg=sampling_cfg)
-    run_dir = runner.run_train(run_cfg)
+    run_dir, data_cfg = trained_micro_run
+    base_sample = _sample_cfg(run_dir, length=18, num_samples=2, fold_family="PF00001", seed=31)
+    ref_seqs = runner.run_sample(base_sample)
 
-    # Sample once from the full TrainState checkpoint as reference.
-    ref_seqs = runner.run_sample(
-        config_lib.SampleConfig(
-            checkpoint_dir=run_dir,
-            sampling=sampling_cfg,
-            length=18,
-            num_samples=2,
-            fold_family="PF00001",
-            seed=31,
-        )
-    )
-
-    # Export a lean inference-only checkpoint and assemble a self-contained bundle
-    # with config.json pointing to a nonexistent metadata path.
     saved_cfg = config_lib.RunConfig.model_validate_json(
-        (run_dir / config_lib.ArtifactName.CONFIG).read_text(encoding="utf-8")
+        (run_dir / _ART.CONFIG).read_text(encoding="utf-8")
     )
     denoiser = denoiser_lib.ProteinDenoiser(config=saved_cfg.train.model)
     bundle_dir = tmp_path / "standalone_bundle"
-    bundle_ckpt = (
-        bundle_dir / config_lib.ArtifactName.CHECKPOINTS_DIR / config_lib.CheckpointName.BEST
-    )
-    full_ckpt = run_dir / config_lib.ArtifactName.CHECKPOINTS_DIR / config_lib.CheckpointName.BEST
-    checkpoint.export_inference_checkpoint(
-        full_ckpt,
-        bundle_ckpt,
+    bundle_ckpt = checkpoint.export_inference_checkpoint(
+        run_dir / _ART.CHECKPOINTS_DIR / _CKPT.BEST,
+        bundle_dir / _ART.CHECKPOINTS_DIR / _CKPT.BEST,
         runner._build_variables_template(denoiser),
         use_ema=True,
     )
-    assert bundle_ckpt.stat().st_size < full_ckpt.stat().st_size
+    assert bundle_ckpt.stat().st_size < (run_dir / _ART.CHECKPOINTS_DIR / _CKPT.BEST).stat().st_size
 
-    portable_cfg = saved_cfg.model_copy(
-        update={
-            "data": saved_cfg.data.model_copy(
-                update={"metadata_path": pathlib.Path("/nonexistent/metadata.json")}
-            )
-        }
+    portable_data = saved_cfg.data.model_copy(
+        update={"metadata_path": pathlib.Path("/nonexistent/metadata.json")}
     )
-    (bundle_dir / config_lib.ArtifactName.CONFIG).write_text(
-        portable_cfg.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    (bundle_dir / _ART.CONFIG).write_text(
+        saved_cfg.model_copy(update={"data": portable_data}).model_dump_json(indent=2) + "\n",
+        encoding="utf-8",
     )
-    shutil.copy2(data_cfg.metadata_path, bundle_dir / config_lib.ArtifactName.METADATA)
+    shutil.copy2(data_cfg.metadata_path, bundle_dir / _ART.METADATA)
 
-    # Run from an empty working directory with no data/ directory and guard against
-    # any optimizer/TrainState allocation during inference loading.
     empty_cwd = tmp_path / "empty_workdir"
     empty_cwd.mkdir()
     monkeypatch.chdir(empty_cwd)
-
-    def _forbid_train_state_init(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("Inference must not allocate TrainState or optimizer state.")
-
-    monkeypatch.setattr(train_lib, "init_train_state", _forbid_train_state_init)
-
-    bundle_seqs = runner.run_sample(
-        config_lib.SampleConfig(
-            checkpoint_dir=bundle_dir,
-            sampling=sampling_cfg,
-            length=18,
-            num_samples=2,
-            fold_family="PF00001",
-            seed=31,
-        )
+    monkeypatch.setattr(
+        train_lib,
+        "init_train_state",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Must not allocate TrainState.")),
     )
+
+    bundle_seqs = runner.run_sample(base_sample.model_copy(update={"checkpoint_dir": bundle_dir}))
     assert bundle_seqs == ref_seqs
     for seq in bundle_seqs:
-        assert len(seq) == 18
-        assert vocab.is_canonical_sequence(seq)
+        _assert_canonical(seq, 18)
+
+
+@pytest.mark.parametrize(
+    ("kind", "extra", "exc_type", "match"),
+    (
+        ("missing_dir", {}, FileNotFoundError, "No checkpoints directory found"),
+        ("file_as_dir", {}, FileNotFoundError, "got a file"),
+        ("missing_config", {}, FileNotFoundError, "Saved run config not found"),
+        ("missing_ckpt", {}, FileNotFoundError, "Available checkpoints"),
+        ("run", {"metadata_path": pathlib.Path("/no.json")}, FileNotFoundError, "Dataset metadata"),
+        ("run", {"prompt": "mkt_invalid"}, ValueError, "Invalid prompt character"),
+        ("run", {"length": 16, "superkingdom": "Atlantis"}, ValueError, "Unknown superkingdom"),
+        ("run", {"length": 999}, ValueError, "exceeds max_seq_len"),
+    ),
+)
+def test_run_sample_user_facing_errors(
+    tmp_path: pathlib.Path,
+    trained_micro_run: tuple[pathlib.Path, config_lib.DataConfig],
+    kind: str,
+    extra: dict[str, object],
+    *,
+    exc_type: type[Exception],
+    match: str,
+):
+    run_dir, _ = trained_micro_run
+    if kind == "run":
+        target = run_dir
+    elif kind == "missing_dir":
+        target = tmp_path / "missing_run"
+    elif kind == "file_as_dir":
+        target = run_dir / _ART.CHECKPOINTS_DIR / _CKPT.BEST
+    else:
+        target = tmp_path / kind
+        (target / _ART.CHECKPOINTS_DIR).mkdir(parents=True)
+        if kind == "missing_ckpt":
+            shutil.copy2(run_dir / _ART.CONFIG, target / _ART.CONFIG)
+    with pytest.raises(exc_type, match=match):
+        runner.run_sample(_sample_cfg(target, **extra))
+
+
+def test_sample_has_no_optional_extra_or_gcloud_requirement(
+    trained_micro_run: tuple[pathlib.Path, config_lib.DataConfig],
+):
+    run_dir, _ = trained_micro_run
+    probe = (
+        "import pathlib, sys\n"
+        "for mod in ('pyhmmer', 'pyopal', 'httpx'): sys.modules[mod] = None\n"
+        "from tinyprot import config, runner\n"
+        "from tinyprot.data import vocab\n"
+        "seqs = runner.run_sample(config.SampleConfig(\n"
+        f"    checkpoint_dir=pathlib.Path({str(run_dir)!r}),\n"
+        "    sampling=config.SamplingConfig(num_steps=2, cfg_scale=1.0),\n"
+        "    length=12, num_samples=1, seed=5))\n"
+        "assert len(seqs) == 1 and len(seqs[0]) == 12 and vocab.is_canonical_sequence(seqs[0])\n"
+    )
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", probe],
+        env={**os.environ, "PATH": ""},
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr

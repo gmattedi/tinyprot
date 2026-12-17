@@ -99,18 +99,7 @@ def init_train_state(
 ) -> TrainState:
     """Initializes model parameters, EMA copy, optimizer state, and step RNG."""
     init_rng, state_rng = jax.random.split(rng)
-    dummy_t = jnp.full((sample_batch.tokens.shape[0],), 0.5, dtype=jnp.float32)
-    params = denoiser.init(
-        init_rng,
-        tokens=sample_batch.tokens,
-        seq_mask=sample_batch.seq_mask,
-        lengths=sample_batch.lengths,
-        t=dummy_t,
-        cond_cont=sample_batch.cond_cont,
-        cond_cont_mask=sample_batch.cond_cont_mask,
-        cond_cat=sample_batch.cond_cat,
-        training=False,
-    )
+    params = denoiser_lib.init_batch(denoiser, init_rng, sample_batch)
     ema_params = cast("flax_typing.VariableDict", jax.tree_util.tree_map(jnp.copy, params))
     return TrainState(
         step=jnp.zeros((), dtype=jnp.int32),

@@ -63,6 +63,11 @@ def _forward_logits(  # noqa: PLR0917
     return jnp.asarray(logits, dtype=jnp.float32)
 
 
+def _validate_temperature(temperature: float) -> None:
+    if not math.isfinite(temperature) or temperature <= 0.0:
+        raise ValueError(f"temperature must be finite and > 0.0, got {temperature}.")
+
+
 def _scale_log_probs(
     raw_log_probs: jt.Float[jt.Array, "batch seq 20"],
     temperature: float,
@@ -71,46 +76,6 @@ def _scale_log_probs(
     if temperature == 1.0:
         return raw_log_probs
     return jax.nn.log_softmax(raw_log_probs * jnp.float32(1.0 / temperature), axis=-1)
-
-
-def _guided_raw_log_probs(  # noqa: PLR0917
-    params: Mapping[str, Any],
-    denoiser: denoiser_lib.ProteinDenoiser,
-    tokens: jt.Int[jt.Array, "batch seq"],
-    seq_mask: jt.Bool[jt.Array, "batch seq"],
-    lengths: jt.Int[jt.Array, "batch"],  # noqa: F821
-    t: jt.Float[jt.Array, "batch"],  # noqa: F821
-    cond_cont: jt.Float[jt.Array, "batch num_cont"],
-    cond_cont_mask: jt.Bool[jt.Array, "batch num_cont"],
-    cond_cat: jt.Int[jt.Array, "batch 2"],
-    *,
-    cfg_scale: float = 1.0,
-) -> jt.Float[jt.Array, "batch seq 20"]:
-    """Computes un-tempered (T=1.0) 20-AA log-probabilities with log-space CFG."""
-    if not math.isfinite(cfg_scale) or cfg_scale < 0.0:
-        raise ValueError(f"cfg_scale must be finite and >= 0.0, got {cfg_scale}.")
-
-    def _run_uncond() -> jt.Float[jt.Array, "batch seq 20"]:
-        zc, zm, zcat = (
-            jnp.zeros_like(cond_cont),
-            jnp.zeros_like(cond_cont_mask),
-            jnp.zeros_like(cond_cat),
-        )
-        return _forward_logits(params, denoiser, tokens, seq_mask, lengths, t, zc, zm, zcat)
-
-    if cfg_scale == 0.0:
-        return jax.nn.log_softmax(_run_uncond(), axis=-1)
-
-    logits_cond = _forward_logits(
-        params, denoiser, tokens, seq_mask, lengths, t, cond_cont, cond_cont_mask, cond_cat
-    )
-    if cfg_scale == 1.0:
-        return jax.nn.log_softmax(logits_cond, axis=-1)
-
-    log_p_cond = jax.nn.log_softmax(logits_cond, axis=-1)
-    log_p_uncond = jax.nn.log_softmax(_run_uncond(), axis=-1)
-    guided = log_p_uncond + jnp.float32(cfg_scale) * (log_p_cond - log_p_uncond)
-    return jax.nn.log_softmax(guided, axis=-1)
 
 
 @jt.typed
@@ -149,20 +114,36 @@ def guided_log_probs(  # noqa: PLR0917
     Raises:
         ValueError: If ``temperature <= 0`` or ``cfg_scale < 0`` (or non-finite).
     """
-    if not math.isfinite(temperature) or temperature <= 0.0:
-        raise ValueError(f"temperature must be finite and > 0.0, got {temperature}.")
-    raw_log_probs = _guided_raw_log_probs(
-        params,
-        denoiser,
-        tokens,
-        seq_mask,
-        lengths,
-        t,
-        cond_cont,
-        cond_cont_mask,
-        cond_cat,
-        cfg_scale=cfg_scale,
-    )
+    _validate_temperature(temperature)
+    if not math.isfinite(cfg_scale) or cfg_scale < 0.0:
+        raise ValueError(f"cfg_scale must be finite and >= 0.0, got {cfg_scale}.")
+
+    def _run_uncond() -> jt.Float[jt.Array, "batch seq 20"]:
+        return _forward_logits(
+            params,
+            denoiser,
+            tokens,
+            seq_mask,
+            lengths,
+            t,
+            jnp.zeros_like(cond_cont),
+            jnp.zeros_like(cond_cont_mask),
+            jnp.zeros_like(cond_cat),
+        )
+
+    if cfg_scale == 0.0:
+        raw_log_probs = jax.nn.log_softmax(_run_uncond(), axis=-1)
+    else:
+        logits_cond = _forward_logits(
+            params, denoiser, tokens, seq_mask, lengths, t, cond_cont, cond_cont_mask, cond_cat
+        )
+        log_p_cond = jax.nn.log_softmax(logits_cond, axis=-1)
+        if cfg_scale == 1.0:
+            raw_log_probs = log_p_cond
+        else:
+            log_p_uncond = jax.nn.log_softmax(_run_uncond(), axis=-1)
+            guided = log_p_uncond + jnp.float32(cfg_scale) * (log_p_cond - log_p_uncond)
+            raw_log_probs = jax.nn.log_softmax(guided, axis=-1)
     return _scale_log_probs(raw_log_probs, temperature)
 
 
@@ -256,18 +237,16 @@ def sample_tokens(  # noqa: PLR0917
     Raises:
         ValueError: If ``sampler``, ``temperature``, or ``cfg_scale`` is invalid.
     """
-    if sampling_config.sampler not in tuple(config_lib.SamplerType):
-        raise ValueError(f"Unsupported sampler type: {sampling_config.sampler!r}.")
-    if not math.isfinite(sampling_config.temperature) or sampling_config.temperature <= 0.0:
-        raise ValueError(
-            f"temperature must be finite and > 0.0, got {sampling_config.temperature}."
-        )
+    _validate_temperature(sampling_config.temperature)
 
     batch_size = initial_tokens.shape[0]
     free_mask = (~clamp_mask) & residue_mask
     ts = schedule.sampling_timesteps(sampling_config.num_steps, noise_config)
-    is_ancestral = sampling_config.sampler is config_lib.SamplerType.ANCESTRAL
-    effective_remask = 0.0 if is_ancestral else sampling_config.remask_rate
+    effective_remask = (
+        0.0
+        if sampling_config.sampler is config_lib.SamplerType.ANCESTRAL
+        else sampling_config.remask_rate
+    )
     init_tokens = jnp.asarray(initial_tokens, dtype=jnp.int32)
     init_conf = jnp.where(init_tokens == vocab.MASK_ID, jnp.float32(0.0), jnp.float32(1.0))
 
@@ -278,7 +257,7 @@ def sample_tokens(  # noqa: PLR0917
         tokens, stored_conf = carry
         t, s = ts[step_idx], ts[step_idx + 1]
         t_batch = jnp.full((batch_size,), t, dtype=jnp.float32)
-        raw_log_probs = _guided_raw_log_probs(
+        raw_log_probs = guided_log_probs(
             params,
             denoiser,
             tokens,
@@ -289,6 +268,7 @@ def sample_tokens(  # noqa: PLR0917
             cond_cont_mask,
             cond_cat,
             cfg_scale=sampling_config.cfg_scale,
+            temperature=1.0,
         )
         sampling_log_probs = _scale_log_probs(raw_log_probs, sampling_config.temperature)
         return _remdm_step(
@@ -348,16 +328,9 @@ def _prepare_conditioning(
         cont = np.zeros((batch_size, num_cont), dtype=np.float32)
         cont_mask = np.zeros((batch_size, num_cont), dtype=bool)
         if property_stats is not None:
-            if num_cont != properties.NUM_CONT_PROPERTIES:
-                raise ValueError(
-                    f"property_stats expects {properties.NUM_CONT_PROPERTIES} continuous "
-                    f"properties, got model num_cont_props={num_cont}."
-                )
-            log_lengths = np.array([math.log(p.seq_len) for p in prompts], dtype=np.float32)
-            cont[:, 0] = (log_lengths - np.float32(property_stats.mean[0])) / np.float32(
-                property_stats.std[0]
-            )
+            cont[:, 0] = [math.log(p.seq_len) for p in prompts]
             cont_mask[:, 0] = True
+            cont = property_stats.normalize(cont, mask=cont_mask)
     else:
         cont = _broadcast_cond_array(cond_cont, batch_size, num_cont, np.float32, "cond_cont")
         cont_mask = (
@@ -447,19 +420,22 @@ def sample_prompts(
     if buckets is not None and pad_len is not None:
         raise ValueError("Specify at most one of buckets or pad_len.")
 
-    if any(np.asarray(p.tokens).ndim != 1 for p in prompts):
+    prompt_tokens = [np.asarray(p.tokens) for p in prompts]
+    if any(tok.ndim != 1 for tok in prompt_tokens):
         raise ValueError("All prompt tokens must be 1D arrays.")
-    max_token_len = max(int(np.asarray(p.tokens).shape[0]) for p in prompts)
-    if pad_len is not None and pad_len < max_token_len:
-        raise ValueError(
-            f"pad_len ({pad_len}) must be >= longest prompt token length ({max_token_len})."
-        )
+    max_token_len = max(int(tok.shape[0]) for tok in prompt_tokens)
     if pad_len is not None:
+        if pad_len < max_token_len:
+            raise ValueError(
+                f"pad_len ({pad_len}) must be >= longest prompt token length ({max_token_len})."
+            )
         resolved_pad_len = pad_len
-    elif buckets is not None:
-        resolved_pad_len = batch_lib.select_bucket(max_token_len, buckets)
     else:
-        resolved_pad_len = max_token_len
+        resolved_pad_len = (
+            batch_lib.select_bucket(max_token_len, buckets)
+            if buckets is not None
+            else max_token_len
+        )
 
     max_model_len = denoiser.config.trunk.max_seq_len
     if resolved_pad_len > max_model_len:

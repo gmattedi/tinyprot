@@ -32,20 +32,16 @@ _AA_ASCII_LUT: Final[np.ndarray] = _build_aa_lut()
 
 
 def _encode_ascii_aa(seq: str) -> np.ndarray:
-    """Encodes a sequence into canonical AA IDs ``0..19`` (``-1`` for non-canonical)."""
     if not seq:
         return np.empty(0, dtype=np.int16)
     return _AA_ASCII_LUT[np.frombuffer(seq.encode("ascii", errors="replace"), dtype=np.uint8)]
 
 
 def _normalize_counts(counts: np.ndarray) -> np.ndarray:
-    """Normalizes integer frequency counts to ``float64`` probabilities (or zeros)."""
     total = int(counts.sum())
-    return (
-        counts.astype(np.float64) / float(total)
-        if total > 0
-        else np.zeros(counts.shape, dtype=np.float64)
-    )
+    if total == 0:
+        return np.zeros(counts.shape, dtype=np.float64)
+    return counts.astype(np.float64) / float(total)
 
 
 def aa_frequencies_1mer(seqs: Sequence[str]) -> np.ndarray:
@@ -123,8 +119,7 @@ def homopolymer_rate(seqs: Sequence[str], min_run: int = 4) -> float:
     if min_run < _MIN_HOMOPOLYMER_RUN:
         raise ValueError(f"min_run must be >= {_MIN_HOMOPOLYMER_RUN}, got {min_run}.")
 
-    total_residues = 0
-    homopolymer_residues = 0
+    total_residues = homopolymer_residues = 0
     for seq in seqs:
         total_residues += len(seq)
         for _, group in itertools.groupby(seq):
@@ -193,8 +188,7 @@ def low_complexity_rate(
     c_log2_c = [0.0] + [c * math.log2(c) for c in range(1, window + 1)]
     log2_w = math.log2(window)
 
-    total_windows = 0
-    low_windows = 0
+    total_windows = low_windows = 0
     for seq in seqs:
         seq_low, seq_total = _count_low_complexity_windows(
             seq, window, entropy_threshold, c_log2_c, log2_w
@@ -372,19 +366,17 @@ def kmer_jaccard_diversity(seqs: Sequence[str], k: int = 3) -> dict[str, float]:
             total_kmers = len(seq) - k + 1
             kmers = {seq[i : i + k] for i in range(total_kmers)}
             distinct_ratios.append(len(kmers) / float(total_kmers))
-        elif seq:
-            kmers = {seq}
-            distinct_ratios.append(0.0)
         else:
-            kmers = set()
+            kmers = {seq} if seq else set()
             distinct_ratios.append(0.0)
         for kmer in kmers:
             rows.append(row_idx)
             cols.append(kmer_to_col.setdefault(kmer, len(kmer_to_col)))
 
-    data = np.ones(len(rows), dtype=np.int32)
     mat = sparse.csr_matrix(
-        (data, (rows, cols)), shape=(n, max(len(kmer_to_col), 1)), dtype=np.int32
+        (np.ones(len(rows), dtype=np.int32), (rows, cols)),
+        shape=(n, max(len(kmer_to_col), 1)),
+        dtype=np.int32,
     )
     inter = (mat @ mat.T).toarray()
     sizes = np.asarray(mat.sum(axis=1), dtype=np.int32).ravel()
