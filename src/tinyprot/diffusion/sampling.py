@@ -1,4 +1,4 @@
-"""Reverse discrete diffusion samplers (Ancestral MDLM, ReMDM-conf, ReMDM-cap) and CFG."""
+"""Reverse discrete diffusion samplers and classifier-free guidance."""
 
 from collections.abc import Mapping, Sequence
 import dataclasses
@@ -27,7 +27,7 @@ class SampleOutput:
     """Decoded protein sequences and final padded tokens produced by sampling.
 
     Attributes:
-        tokens: Padded final token ID array of shape ``(batch, pad_len)``.
+        tokens: Padded final token ID array for the batch.
         sequences: Decoded canonical amino acid sequences, one per prompt.
     """
 
@@ -46,7 +46,7 @@ def _forward_logits(  # noqa: PLR0917
     cond_cont_mask: jt.Bool[jt.Array, "batch num_cont"],
     cond_cat: jt.Int[jt.Array, "batch 2"],
 ) -> jt.Float[jt.Array, "batch seq 20"]:
-    """Runs one deterministic eval forward pass through ``denoiser`` in float32."""
+    """Runs one deterministic evaluation forward pass in float32."""
     logits = denoiser.apply(
         {"params": params},
         tokens,
@@ -72,7 +72,7 @@ def _scale_log_probs(
     raw_log_probs: jt.Float[jt.Array, "batch seq 20"],
     temperature: float,
 ) -> jt.Float[jt.Array, "batch seq 20"]:
-    """Applies validated softmax temperature ``temperature > 0`` to normalized log-probs."""
+    """Applies softmax temperature scaling to normalized log-probabilities."""
     if temperature == 1.0:
         return raw_log_probs
     return jax.nn.log_softmax(raw_log_probs * jnp.float32(1.0 / temperature), axis=-1)
@@ -93,26 +93,31 @@ def guided_log_probs(  # noqa: PLR0917
     cfg_scale: float = 1.0,
     temperature: float = 1.0,
 ) -> jt.Float[jt.Array, "batch seq 20"]:
-    """Computes temperature-scaled 20-AA log-probabilities with log-space CFG.
+    """Computes temperature-scaled amino-acid log-probabilities with CFG.
 
-    Uses 1 pass for ``cfg_scale`` in ``{0.0, 1.0}`` and 2 passes otherwise:
-    ``log_p_uncond + cfg_scale * (log_p_cond - log_p_uncond)``.
+    Uses one forward pass when guidance scale is 0.0 or 1.0 and two passes
+    otherwise, interpolating unconditional and conditional log-probabilities
+    in log space.
 
     Args:
-        params: Flax ``"params"`` PyTree for ``denoiser``.
-        denoiser: Configured ``ProteinDenoiser`` module.
-        tokens: Token IDs ``(batch, seq)``.
-        seq_mask: Valid-token mask ``(batch, seq)`` (``False`` on ``[PAD]``).
-        lengths: Unpadded token lengths including ``[BOS]``/``[EOS]``.
-        t: Per-example diffusion noise level in ``[0, 1]``.
-        cond_cont: Z-scored continuous property targets.
-        cond_cont_mask: Observation mask for ``cond_cont``.
-        cond_cat: Categorical targets ``[superkingdom_id, fold_family_id]``.
-        cfg_scale: Non-negative CFG guidance weight.
+        params: Flax parameter tree for the denoiser.
+        denoiser: Configured protein denoiser module.
+        tokens: Padded token IDs for the batch.
+        seq_mask: Boolean mask of valid non-padding tokens.
+        lengths: Unpadded token lengths including BOS and EOS tokens.
+        t: Per-example diffusion noise level in [0, 1].
+        cond_cont: Standardized continuous property targets.
+        cond_cont_mask: Boolean observation mask for continuous targets.
+        cond_cat: Categorical target IDs for superkingdom and fold family.
+        cfg_scale: Non-negative classifier-free guidance weight.
         temperature: Strictly positive softmax sampling temperature.
 
+    Returns:
+        Temperature-scaled log-probabilities over the 20 canonical amino acids.
+
     Raises:
-        ValueError: If ``temperature <= 0`` or ``cfg_scale < 0`` (or non-finite).
+        ValueError: If temperature is non-positive or cfg_scale is negative or
+            non-finite.
     """
     _validate_temperature(temperature)
     if not math.isfinite(cfg_scale) or cfg_scale < 0.0:
@@ -161,7 +166,7 @@ def _remdm_step(  # noqa: PLR0917
     *,
     sampler: config_lib.SamplerType = config_lib.SamplerType.REMDM,
 ) -> tuple[jt.Int[jt.Array, "batch seq"], jt.Float[jt.Array, "batch seq"]]:
-    """Executes one ancestral, ReMDM-conf, or ReMDM-cap reverse step ``t -> s``."""
+    """Executes one ancestral or ReMDM reverse diffusion step."""
     zero, one, eps = jnp.float32(0.0), jnp.float32(1.0), jnp.float32(_PROB_DENOM_EPS)
     cat_rng, unmask_rng, remask_rng = jax.random.split(step_rng, 3)
     candidates = jax.random.categorical(cat_rng, log_probs, axis=-1).astype(jnp.int32)
@@ -195,7 +200,7 @@ def _remdm_step(  # noqa: PLR0917
         u_remask = jax.random.uniform(remask_rng, shape=tokens.shape, dtype=jnp.float32)
         should_remask = unmasked_free & (u_remask < sigma_t) & (~is_final)
     else:
-        # Rank already-unmasked tokens strictly by stored_conf (never reading unmasked logits).
+        # Rank already-unmasked tokens strictly by stored confidence, never unmasked logits.
         jitter = jnp.float32(_REMASK_TIE_JITTER) * jax.random.uniform(
             remask_rng, shape=tokens.shape, dtype=jnp.float32
         )
@@ -228,14 +233,15 @@ def sample_tokens(  # noqa: PLR0917
     noise_config: config_lib.NoiseConfig = config_lib.DEFAULT_NOISE_CONFIG,
     sampling_config: config_lib.SamplingConfig = config_lib.DEFAULT_SAMPLING_CONFIG,
 ) -> jt.Int[jt.Array, "batch seq"]:
-    """Runs JIT-compatible reverse discrete diffusion sampling from ``initial_tokens``.
+    """Runs JIT-compatible reverse discrete diffusion sampling.
 
-    Clamped and non-residue positions (motifs, ``[BOS]``, ``[EOS]``, ``[PAD]``) are
-    never modified or remasked; every masked free residue finishes in ``0..19``.
-    See ``guided_log_probs`` for conditioning and mask tensor conventions.
+    Clamped and non-residue positions (motifs, BOS, EOS, PAD) are never
+    modified or remasked, and every masked free residue finishes as a canonical
+    amino acid. Uses the same conditioning and mask conventions as guided
+    log-probability evaluation.
 
     Raises:
-        ValueError: If ``temperature``, ``cfg_scale``, or ``num_steps`` is invalid.
+        ValueError: If temperature, guidance scale, or step count is invalid.
     """
     _validate_temperature(sampling_config.temperature)
 
@@ -298,7 +304,7 @@ def _broadcast_cond_array(
     dtype: npt.DTypeLike,
     name: str,
 ) -> np.ndarray:
-    """Validates and optionally broadcasts a 1D or 2D conditioning array to ``(B, D)``."""
+    """Validates and broadcasts a conditioning array to batch shape."""
     np_arr = np.asarray(arr, dtype=dtype)
     if np_arr.shape == (trailing_dim,):
         return np.broadcast_to(np_arr[None, :], (batch_size, trailing_dim)).copy()
@@ -319,7 +325,7 @@ def _prepare_conditioning(
     cond_cat: np.ndarray | jt.Array | None,
     property_stats: properties.PropertyStats | None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Builds validated ``(cond_cont, cond_cont_mask, cond_cat)`` host arrays."""
+    """Builds validated conditioning arrays on the host."""
     batch_size = len(prompts)
     if cond_cont is None and cond_cont_mask is not None:
         raise ValueError("cond_cont must be provided when cond_cont_mask is set.")
@@ -352,12 +358,13 @@ def collate_prompts(
     prompts: Sequence[prompts_lib.PromptSpec],
     pad_len: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Pads ``prompts`` into ``(tokens, clamp_mask, seq_mask, residue_mask, lengths)``.
+    """Pads prompts into batched token, mask, and length arrays.
 
-    Non-residue positions (``[BOS]``, ``[EOS]``, ``[PAD]``) are always clamped.
+    Non-residue positions (BOS, EOS, PAD) are always clamped.
 
     Raises:
-        ValueError: If any prompt has malformed shapes or exceeds ``pad_len``.
+        ValueError: If any prompt has malformed shapes or exceeds the target
+            padded length.
     """
     batch_size = len(prompts)
     initial_tokens = np.full((batch_size, pad_len), vocab.PAD_ID, dtype=np.int32)
@@ -435,15 +442,16 @@ def sample_prompts(
     noise_config: config_lib.NoiseConfig = config_lib.DEFAULT_NOISE_CONFIG,
     sampling_config: config_lib.SamplingConfig = config_lib.DEFAULT_SAMPLING_CONFIG,
 ) -> SampleOutput:
-    """Pads ``prompts``, runs reverse diffusion sampling, and decodes AA sequences.
+    """Pads prompts, runs reverse diffusion sampling, and decodes sequences.
 
-    Supports optional ``(B, D)`` or ``(D,)`` conditioning arrays, ``property_stats``
-    for automatic ``log_length`` fill when ``cond_cont`` is ``None``, and mutually
-    exclusive static padding via ``buckets`` or ``pad_len``.
+    Supports optional per-batch or broadcast conditioning arrays, automatic
+    log-length conditioning when continuous targets are omitted and property
+    statistics are provided, and mutually exclusive static padding via buckets
+    or an explicit padded length.
 
     Raises:
-        ValueError: If ``prompts`` is empty, both ``buckets`` and ``pad_len`` are set,
-            or prompt/padding lengths are invalid or exceed ``trunk.max_seq_len``.
+        ValueError: If prompts are empty, both buckets and padded length are
+            specified, or lengths are invalid or exceed the model limit.
     """
     if not prompts:
         raise ValueError("prompts must be non-empty.")

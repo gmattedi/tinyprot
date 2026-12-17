@@ -13,7 +13,7 @@ _WEIGHT_DENOM_EPS: Final = 1e-12
 
 
 def _as_float32(t: jt.Float[jt.Array, "..."] | float) -> jt.Float[jt.Array, "..."]:
-    """Converts scalar or array timestep input to ``float32``."""
+    """Converts a scalar or array timestep input to float32."""
     return jnp.asarray(t, dtype=jnp.float32)
 
 
@@ -21,20 +21,20 @@ def alpha(
     t: jt.Float[jt.Array, "..."] | float,
     noise_config: config_lib.NoiseConfig,
 ) -> jt.Float[jt.Array, "..."]:
-    """Evaluates the survival probability ``alpha(t)`` of staying unmasked.
+    """Evaluates the survival probability of staying unmasked.
 
     Supported schedules:
-      - ``LOG_LINEAR``: ``alpha(t) = 1 - (1 - eps) * t``
-      - ``COSINE``: ``alpha(t) = eps + (1 - eps) * cos(pi / 2 * t)^2``
+      - LOG_LINEAR: alpha(t) = 1 - (1 - eps) t
+      - COSINE: alpha(t) = eps + (1 - eps) cos(pi t / 2)^2
 
-    Both schedules satisfy ``alpha(0) = 1`` and ``alpha(1) = eps``.
+    Both schedules satisfy alpha(0) = 1 and alpha(1) = eps.
 
     Args:
-        t: Noise level in ``[0, 1]`` (scalar or array of arbitrary shape).
+        t: Noise level in [0, 1] as a scalar or array of arbitrary shape.
         noise_config: Noise schedule configuration.
 
     Returns:
-        ``float32`` array of the same shape as ``t`` giving ``alpha(t)``.
+        Float32 array of survival probabilities matching the input shape.
     """
     t_arr = _as_float32(t)
     one_minus_eps = jnp.float32(1.0 - noise_config.eps)
@@ -50,14 +50,17 @@ def mask_prob(
     t: jt.Float[jt.Array, "..."] | float,
     noise_config: config_lib.NoiseConfig,
 ) -> jt.Float[jt.Array, "..."]:
-    """Evaluates ``1 - alpha(t)`` directly without float32 cancellation near ``t = 0``.
+    """Evaluates mask probability directly without cancellation near zero.
+
+    Computes 1 - alpha(t) analytically to avoid float32 precision loss as the
+    noise level approaches zero.
 
     Args:
-        t: Noise level in ``[0, 1]`` (scalar or array of arbitrary shape).
+        t: Noise level in [0, 1] as a scalar or array of arbitrary shape.
         noise_config: Noise schedule configuration.
 
     Returns:
-        ``float32`` array of the same shape as ``t`` giving ``1 - alpha(t)``.
+        Float32 array of mask probabilities matching the input shape.
     """
     t_arr = _as_float32(t)
     one_minus_eps = jnp.float32(1.0 - noise_config.eps)
@@ -73,18 +76,18 @@ def dalpha_dt(
     t: jt.Float[jt.Array, "..."] | float,
     noise_config: config_lib.NoiseConfig,
 ) -> jt.Float[jt.Array, "..."]:
-    """Evaluates the analytical derivative ``alpha'(t)`` (strictly ``< 0`` on ``(0, 1)``).
+    """Evaluates the analytical schedule derivative alpha'(t).
 
-    Analytical derivatives:
-      - ``LOG_LINEAR``: ``alpha'(t) = -(1 - eps)``
-      - ``COSINE``: ``alpha'(t) = -(pi / 2) * (1 - eps) * sin(pi * t)``
+    Strictly negative on (0, 1):
+      - LOG_LINEAR: alpha'(t) = -(1 - eps)
+      - COSINE: alpha'(t) = -(pi / 2)(1 - eps) sin(pi t)
 
     Args:
-        t: Noise level in ``[0, 1]`` (scalar or array of arbitrary shape).
+        t: Noise level in [0, 1] as a scalar or array of arbitrary shape.
         noise_config: Noise schedule configuration.
 
     Returns:
-        ``float32`` array of the same shape as ``t`` giving ``alpha'(t)``.
+        Float32 array of derivative values matching the input shape.
     """
     t_arr = _as_float32(t)
     one_minus_eps = jnp.float32(1.0 - noise_config.eps)
@@ -102,16 +105,19 @@ def loss_weight(
     *,
     clip: bool = False,
 ) -> jt.Float[jt.Array, "..."]:
-    """Computes the exact continuous-time MDLM NELBO weight ``-alpha'(t) / (1 - alpha(t))``.
+    """Computes the continuous-time MDLM NELBO loss weight.
+
+    Evaluates -alpha'(t) / (1 - alpha(t)), optionally capped for training
+    gradient stability.
 
     Args:
-        t: Noise level in ``[t_min, 1]``.
+        t: Noise level in the configured schedule range.
         noise_config: Noise schedule configuration.
-        clip: When ``True``, caps the weight at ``noise_config.max_loss_weight``
-            for training gradient stability. Leave ``False`` for exact validation NELBO.
+        clip: Whether to cap the weight at the configured maximum for training
+            stability. Leave false for exact validation NELBO.
 
     Returns:
-        ``float32`` array of non-negative per-example NELBO weights.
+        Float32 array of non-negative per-example NELBO weights.
     """
     numer = -dalpha_dt(t, noise_config)
     denom = jnp.maximum(mask_prob(t, noise_config), jnp.float32(_WEIGHT_DENOM_EPS))
@@ -126,23 +132,25 @@ def sample_stratified_t(
     batch_size: int,
     noise_config: config_lib.NoiseConfig,
 ) -> jt.Float[jt.Array, "batch"]:  # noqa: F821
-    """Samples stratified noise levels across ``[t_min, 1.0]`` and permutes the batch.
+    """Samples stratified noise levels and randomly permutes the batch.
 
-    Draws ``u_b ~ U(0, 1)`` independently for ``b = 0, ..., B - 1``, computes
-    ``t_b = clip((b + u_b) / B, t_min, 1.0)`` to reduce gradient variance, and
-    randomly permutes the resulting vector so ordered batches do not correlate
-    example index with noise level.
+    Draws one uniform offset per stratum across the batch, clips each level to
+    the configured minimum noise level and 1.0 to reduce gradient variance, and
+    randomly permutes the batch so example order never correlates with noise
+    level.
 
     Args:
         rng: JAX PRNG key.
         batch_size: Positive number of examples in the batch.
-        noise_config: Noise schedule configuration supplying ``t_min``.
+        noise_config: Noise schedule configuration supplying the minimum noise
+            level.
 
     Returns:
-        1D ``float32`` array of shape ``(batch_size,)`` in ``[t_min, 1.0]``.
+        One-dimensional float32 array of per-example noise levels in the
+        configured range.
 
     Raises:
-        ValueError: If ``batch_size <= 0``.
+        ValueError: If batch_size is not positive.
     """
     if batch_size <= 0:
         raise ValueError(f"batch_size must be positive, got {batch_size}.")
@@ -157,22 +165,24 @@ def sampling_timesteps(
     num_steps: int,
     noise_config: config_lib.NoiseConfig,
 ) -> jt.Float[jt.Array, "steps_plus_one"]:  # noqa: F821
-    """Builds a strictly descending reverse-diffusion time grid of length ``num_steps + 1``.
+    """Builds a strictly descending reverse-diffusion time grid.
 
-    The ``num_steps`` model evaluation points ``ts[:-1]`` are spaced evenly across
-    ``(t_min, 1.0]`` (starting at ``1.0``), and the final target endpoint is
-    ``ts[-1] = 0.0`` so that ``alpha(0.0) = 1.0`` and the final ancestral unmask
-    probability ``(alpha(s) - alpha(t)) / (1 - alpha(t))`` equals ``1.0``.
+    Spaces the model evaluation points evenly from 1.0 down toward the
+    configured minimum noise level, then appends a final target endpoint of 0.0
+    so that survival reaches 1.0 and the final ancestral unmask probability
+    equals 1.0.
 
     Args:
         num_steps: Positive number of reverse diffusion transitions.
-        noise_config: Noise schedule configuration supplying ``t_min``.
+        noise_config: Noise schedule configuration supplying the minimum noise
+            level.
 
     Returns:
-        1D strictly descending ``float32`` array of shape ``(num_steps + 1,)``.
+        One-dimensional strictly descending float32 array of length
+        num_steps + 1.
 
     Raises:
-        ValueError: If ``num_steps <= 0``.
+        ValueError: If num_steps is not positive.
     """
     if num_steps <= 0:
         raise ValueError(f"num_steps must be positive, got {num_steps}.")

@@ -19,12 +19,16 @@ class MaskedInputs:
     """Corrupted diffusion batch produced by the forward absorbing-state process.
 
     Attributes:
-        noisy_tokens: Token IDs with ``masked_positions`` replaced by ``MASK_ID``.
-        masked_positions: ``True`` where a token was replaced with ``MASK_ID``.
-        active_mask: ``True`` where a token was eligible for noising.
-        is_active_region: ``True`` for examples using structured active-region
-            inpainting/outpainting masking; ``False`` for pure i.i.d. MDLM.
-        t: Per-example noise level in ``[t_min, 1.0]``.
+        noisy_tokens: Token IDs with masked positions replaced by the mask
+            token.
+        masked_positions: Boolean mask that is true where a token was replaced
+            by the mask token.
+        active_mask: Boolean mask that is true where a token was eligible for
+            noising.
+        is_active_region: Boolean indicator that is true for examples using
+            structured active-region inpainting or outpainting and false for
+            pure i.i.d. MDLM.
+        t: Per-example noise level within the configured schedule range.
     """
 
     noisy_tokens: jt.Int[jt.Array, "batch seq"]
@@ -35,7 +39,7 @@ class MaskedInputs:
 
 
 def _residue_counts(lengths: jt.Int[jt.Array, "batch"]) -> jt.Int[jt.Array, "batch"]:  # noqa: F821
-    """Returns canonical residue counts ``max(lengths - 2, 0)`` excluding BOS/EOS."""
+    """Returns canonical residue counts excluding BOS and EOS tokens."""
     return jnp.maximum(lengths - jnp.int32(2), jnp.int32(0))
 
 
@@ -43,7 +47,7 @@ def _span_lengths_from_frac(
     num_residues: jt.Int[jt.Array, "batch"],  # noqa: F821
     frac: jt.Float[jt.Array, "batch"] | float,  # noqa: F821
 ) -> jt.Int[jt.Array, "batch"]:  # noqa: F821
-    """Computes rounded span lengths clamped to ``[1, max(L_aa, 1)]``."""
+    """Computes rounded span lengths clamped between 1 and the residue count."""
     raw = jnp.rint(jnp.asarray(frac, dtype=jnp.float32) * num_residues.astype(jnp.float32))
     return jnp.clip(
         raw.astype(jnp.int32),
@@ -56,7 +60,7 @@ def _inpaint_span_length(
     num_residues: jt.Int[jt.Array, "batch"],  # noqa: F821
     span_len: jt.Int[jt.Array, "batch"],  # noqa: F821
 ) -> tuple[jt.Bool[jt.Array, "batch"], jt.Int[jt.Array, "batch"]]:  # noqa: F821
-    """Computes ``(has_flanks, inpaint_len)`` preserving flanking residues if ``L_aa >= 3``."""
+    """Computes flank availability and span length preserving terminal flanks."""
     has_flanks = num_residues >= jnp.int32(3)
     inpaint_max_len = jnp.maximum(num_residues - jnp.int32(2), jnp.int32(1))
     inpaint_len = jnp.where(
@@ -72,7 +76,7 @@ def _span_mask(
     start: jt.Int[jt.Array, "batch"] | jt.Int[jt.Array, ""],  # noqa: F821
     end: jt.Int[jt.Array, "batch"],  # noqa: F821
 ) -> jt.Bool[jt.Array, "batch seq"]:
-    """Builds a half-open ``[start, end)`` boolean mask intersected with ``residue_mask``."""
+    """Builds a half-open boolean span mask restricted to residue positions."""
     positions = jnp.arange(residue_mask.shape[1], dtype=jnp.int32)[None, :]
     start_col = start[:, None] if start.ndim > 0 else start
     return (positions >= start_col) & (positions < end[:, None]) & residue_mask
@@ -82,7 +86,7 @@ def _eval_span_setup(
     lengths: jt.Int[jt.Array, "batch"],  # noqa: F821
     frac: float,
 ) -> tuple[jt.Int[jt.Array, "batch"], jt.Int[jt.Array, "batch"]]:  # noqa: F821
-    """Validates ``frac`` and returns ``(num_residues, span_len)``."""
+    """Validates the span fraction and returns residue and span lengths."""
     if not 0.0 < frac <= 1.0:
         raise ValueError(f"frac must lie in (0, 1], got {frac}.")
     num_residues = _residue_counts(lengths)
@@ -96,25 +100,26 @@ def sample_active_region(
     lengths: jt.Int[jt.Array, "batch"],  # noqa: F821
     masking_config: config_lib.MaskingConfig,
 ) -> tuple[jt.Bool[jt.Array, "batch seq"], jt.Bool[jt.Array, "batch"]]:  # noqa: F821
-    """Samples the 80/20 pure-MDLM vs structured active-region mask (JIT-compatible).
+    """Samples the pure-MDLM versus structured active-region mask.
 
-    For each sequence with ``L_aa = max(lengths - 2, 0)`` residues occupying token
-    indices ``1..L_aa``:
-      - With probability ``1 - p_active_region``: ``active_mask = residue_mask``.
-      - With probability ``p_active_region``: selects one of:
-        * internal inpainting span (``p_inpaint``), leaving at least one flanking
-          residue on both N- and C-terminal sides whenever ``L_aa >= 3``;
-        * N-terminal prefix outpainting span (``p_outpaint_n``);
-        * C-terminal suffix outpainting span (``p_outpaint_c``).
+    For each sequence, selects pure i.i.d. masking over all canonical residues
+    with complement probability, or a structured active region with the
+    configured active-region probability. Structured regions are drawn from an
+    internal inpainting span (preserving at least one flanking residue on each
+    terminus when the sequence has at least three residues), an N-terminal
+    prefix outpainting span, or a C-terminal suffix outpainting span according
+    to the configured mixture weights.
 
     Args:
         rng: JAX PRNG key.
-        residue_mask: Boolean mask ``True`` on canonical residue positions only.
-        lengths: Unpadded token lengths including ``[BOS]`` and ``[EOS]``.
+        residue_mask: Boolean mask that is true on canonical residue positions
+            only.
+        lengths: Unpadded token lengths including BOS and EOS tokens.
         masking_config: Mixture probabilities and span-length fraction bounds.
 
     Returns:
-        Tuple ``(active_mask, is_active_region)``.
+        Pair of the boolean active-position mask and the per-example indicator
+        of whether structured active-region masking was applied.
     """
     batch_size = residue_mask.shape[0]
     k_use, k_kind, k_frac, k_start = jax.random.split(rng, 4)
@@ -175,22 +180,22 @@ def corrupt_batch(
     use_active_region: bool = True,
     t: jt.Float[jt.Array, "batch"] | None = None,  # noqa: F821
 ) -> MaskedInputs:
-    """Applies forward absorbing-state masking to a ``ProteinBatch``.
+    """Applies forward absorbing-state masking to a protein batch.
 
-    Never masks ``[BOS]``, ``[EOS]``, ``[PAD]``, or positions outside ``active_mask``.
+    Never masks BOS, EOS, PAD, or positions outside the active region.
 
     Args:
         rng: JAX PRNG key.
-        batch: Clean padded ``ProteinBatch``.
+        batch: Clean padded protein batch.
         noise_config: Diffusion noise schedule configuration.
         masking_config: Structured active-region mixture configuration.
-        use_active_region: If ``True``, applies the structured active-region mixture;
-            if ``False``, uses pure i.i.d. MDLM over all residues.
-        t: Optional explicit per-example noise levels of shape ``(batch,)``. When
-            ``None``, samples stratified timesteps via ``sample_stratified_t``.
+        use_active_region: Whether to apply the structured active-region
+            mixture instead of pure i.i.d. MDLM over all residues.
+        t: Optional explicit per-example noise levels. When omitted, stratified
+            timesteps are sampled from the noise schedule.
 
     Returns:
-        ``MaskedInputs`` PyTree containing corrupted tokens and masks.
+        Corrupted tokens, masking indicators, and noise levels for the batch.
     """
     batch_size = batch.tokens.shape[0]
     k_region, k_t, k_mask = jax.random.split(rng, 3)
@@ -231,18 +236,20 @@ def make_inpaint_span_mask(
     lengths: jt.Int[jt.Array, "batch"],  # noqa: F821
     frac: float = 0.25,
 ) -> jt.Bool[jt.Array, "batch seq"]:
-    """Creates a deterministic centered internal inpainting mask for evaluation.
+    """Creates a centered internal inpainting mask for evaluation.
 
     Leaves at least one N-terminal and one C-terminal flanking residue unmasked
-    whenever ``L_aa >= 3``.
+    whenever a sequence has at least three residues.
 
     Args:
-        residue_mask: Boolean mask ``True`` on canonical residue positions only.
-        lengths: Unpadded token lengths including ``[BOS]`` and ``[EOS]``.
-        frac: Target fraction of residues to mark active, in ``(0, 1]``.
+        residue_mask: Boolean mask that is true on canonical residue positions
+            only.
+        lengths: Unpadded token lengths including BOS and EOS tokens.
+        frac: Target fraction of residues to mark active, in the interval
+            (0, 1].
 
     Returns:
-        Boolean active mask of shape ``(batch, seq)``.
+        Boolean active mask matching the batch sequence shape.
     """
     num_residues, span_len = _eval_span_setup(lengths, frac)
     has_flanks, inpaint_len = _inpaint_span_length(num_residues, span_len)
@@ -260,15 +267,17 @@ def make_outpaint_prefix_mask(
     lengths: jt.Int[jt.Array, "batch"],  # noqa: F821
     frac: float = 0.25,
 ) -> jt.Bool[jt.Array, "batch seq"]:
-    """Creates a deterministic N-terminal prefix outpainting mask for evaluation.
+    """Creates an N-terminal prefix outpainting mask for evaluation.
 
     Args:
-        residue_mask: Boolean mask ``True`` on canonical residue positions only.
-        lengths: Unpadded token lengths including ``[BOS]`` and ``[EOS]``.
-        frac: Target fraction of leading residues to mark active, in ``(0, 1]``.
+        residue_mask: Boolean mask that is true on canonical residue positions
+            only.
+        lengths: Unpadded token lengths including BOS and EOS tokens.
+        frac: Target fraction of leading residues to mark active, in the
+            interval (0, 1].
 
     Returns:
-        Boolean active mask of shape ``(batch, seq)``.
+        Boolean active mask matching the batch sequence shape.
     """
     _, span_len = _eval_span_setup(lengths, frac)
     return _span_mask(residue_mask, jnp.int32(1), jnp.int32(1) + span_len)
@@ -280,15 +289,17 @@ def make_outpaint_suffix_mask(
     lengths: jt.Int[jt.Array, "batch"],  # noqa: F821
     frac: float = 0.25,
 ) -> jt.Bool[jt.Array, "batch seq"]:
-    """Creates a deterministic C-terminal suffix outpainting mask for evaluation.
+    """Creates a C-terminal suffix outpainting mask for evaluation.
 
     Args:
-        residue_mask: Boolean mask ``True`` on canonical residue positions only.
-        lengths: Unpadded token lengths including ``[BOS]`` and ``[EOS]``.
-        frac: Target fraction of trailing residues to mark active, in ``(0, 1]``.
+        residue_mask: Boolean mask that is true on canonical residue positions
+            only.
+        lengths: Unpadded token lengths including BOS and EOS tokens.
+        frac: Target fraction of trailing residues to mark active, in the
+            interval (0, 1].
 
     Returns:
-        Boolean active mask of shape ``(batch, seq)``.
+        Boolean active mask matching the batch sequence shape.
     """
     num_residues, span_len = _eval_span_setup(lengths, frac)
     c_end = jnp.int32(1) + num_residues
