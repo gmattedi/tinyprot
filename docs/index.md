@@ -18,26 +18,26 @@ flowchart LR
     H["ProteinDiffusionHead<br/>(Final Output Head: AdaLN-Zero + RMSNorm + float32 Linear)"] --> L["20-AA SUBS Logits<br/>(B, L, 20)"]
 ```
 
-## Pretrained Model (`base-35k-v2`)
+## Pretrained Model (`base-v0.1.0`)
 
 Try `tinyprot` on CPU or GPU in under a minute using the self-contained [`v0.1.0`](https://github.com/gmattedi/tinyprot/releases/tag/v0.1.0) GitHub Release bundle (~`150 MB`: lean EMA weights + `config.json` + `metadata.json` + `test_metrics.json`; inference only needs `uv sync --no-dev`, or `uv sync --no-dev --extra cuda12` on NVIDIA GPUs):
 
 ```bash
 uv sync --no-dev
 mkdir -p runs
-curl -fL https://github.com/gmattedi/tinyprot/releases/download/v0.1.0/tinyprot-base-35k-v2.tar.gz \
+curl -fL https://github.com/gmattedi/tinyprot/releases/download/v0.1.0/tinyprot-base-v0.1.0.tar.gz \
   | tar -xz -C runs
 
-# metadata.json is auto-discovered from runs/base-35k-v2/metadata.json
+# metadata.json is auto-discovered from runs/base-v0.1.0/metadata.json
 uv run --no-dev tinyprot-sample \
-  --checkpoint-dir runs/base-35k-v2 \
+  --checkpoint-dir runs/base-v0.1.0 \
   --prompt "[25]HE__H[25]" \
   --num-samples 4 \
   --seed 3 \
   --output-fasta outputs/scaffold.fasta
 ```
 
-Headline held-out `TEST` benchmarks (41.45M params, 35k steps, ~$3.85 on 1× Spot A100; see summary table and limitations in [`README.md`](https://github.com/gmattedi/tinyprot#pretrained-model-base-35k-v2)): `PPL = 15.13` full cond (`16.20` uncond), physicochemical steering `R²_mean = 0.9906`, `aa_jsd_2mer = 0.00098 (cond) / 0.00253 (uncond)`, `effective_50id = 1.000`, `clamp_integrity = 100%`, and `65.2%` Pfam precision among significant `phmmer` hits (`2.93%` Top-1 recall, `0.0%` exact train matches).
+Headline held-out `TEST` benchmarks (41.45M params, 35k steps, ~$3.85 on 1× Spot A100; see summary table and limitations in [`README.md`](https://github.com/gmattedi/tinyprot#pretrained-model)): `PPL = 15.13` full cond (`16.20` uncond), physicochemical steering `R²_mean = 0.9906`, `aa_jsd_2mer = 0.00098 (cond) / 0.00253 (uncond)`, `effective_50id = 1.000`, `clamp_integrity = 100%`, and `65.2%` Pfam precision among significant `phmmer` hits (`2.93%` Top-1 recall, `0.0%` exact train matches).
 
 ## Quickstart (Train from Scratch)
 
