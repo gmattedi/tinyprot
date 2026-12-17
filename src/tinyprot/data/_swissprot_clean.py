@@ -1,4 +1,4 @@
-"""UniProt Swiss-Prot download, column normalization, filtering, and FASTA export."""
+"""UniProt Swiss-Prot download, normalization, filtering, and FASTA export."""
 
 import collections
 from collections.abc import Sequence
@@ -55,7 +55,7 @@ def download_swissprot_tsv(
     url: str = SWISSPROT_STREAM_URL,
     timeout: float = DEFAULT_HTTP_TIMEOUT,
 ) -> pathlib.Path:
-    """Streams the UniProt Swiss-Prot TSV atomically to ``output_path``.
+    """Streams the UniProt Swiss-Prot TSV atomically to the destination path.
 
     Args:
         output_path: Destination path for the downloaded TSV file.
@@ -111,7 +111,7 @@ def _is_missing(value: object) -> bool:
 
 
 def _is_fragment(value: object) -> bool:
-    """Returns whether a UniProt ``fragment`` cell marks a fragment entry."""
+    """Returns whether a UniProt fragment cell marks a fragment entry."""
     if _is_missing(value):
         return False
     if isinstance(value, bool):
@@ -122,7 +122,7 @@ def _is_fragment(value: object) -> bool:
 
 
 def parse_lineage_superkingdom(lineage: object) -> int:
-    """Extracts the ``Superkingdom`` ID from a UniProt lineage string."""
+    """Extracts the superkingdom ID from a UniProt lineage string."""
     if _is_missing(lineage):
         return int(properties.Superkingdom.NULL)
     text = str(lineage).strip()
@@ -191,7 +191,7 @@ def _parse_clean_row(
     min_seq_len: int,
     max_seq_len: int,
 ) -> tuple[str, str, int, tuple[str, ...]] | None:
-    """Validates and parses one raw Swiss-Prot row, or returns ``None`` if filtered."""
+    """Validates and parses one raw Swiss-Prot row, or returns None if filtered."""
     if _is_fragment(raw_frag) or _is_missing(raw_acc) or _is_missing(raw_seq):
         return None
 
@@ -211,20 +211,20 @@ def clean_swissprot_table(
     min_seq_len: int = config.DEFAULT_DATA_CONFIG.min_seq_len,
     max_seq_len: int = config.DEFAULT_DATA_CONFIG.max_seq_len,
 ) -> pd.DataFrame:
-    """Filters fragments, invalid/out-of-range sequences, and exact duplicates.
+    """Filters fragments, invalid or out-of-range sequences, and duplicates.
 
     When multiple accessions share an identical sequence, keeps the entry with
     the largest number of Pfam annotations, breaking ties by lexicographically
     smallest accession.
 
     Args:
-        frame: Raw Swiss-Prot table (either UniProt TSV headers or field names).
+        frame: Raw Swiss-Prot table using UniProt TSV headers or field names.
         min_seq_len: Inclusive minimum residue length.
         max_seq_len: Inclusive maximum residue length.
 
     Returns:
-        Cleaned DataFrame with columns ``accession``, ``sequence``,
-        ``superkingdom_id``, and ``all_pfam_ids``, sorted by ``accession``.
+        Cleaned DataFrame with columns accession, sequence, superkingdom_id,
+        and all_pfam_ids, sorted by accession.
     """
     if min_seq_len < 1 or min_seq_len > max_seq_len:
         raise ValueError(

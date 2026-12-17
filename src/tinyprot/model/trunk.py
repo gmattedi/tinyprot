@@ -15,7 +15,7 @@ def _resolve_attention_impl(
     *,
     use_bf16: bool,
 ) -> Literal["cudnn", "xla"]:
-    """Resolves ``"auto"`` to ``"cudnn"`` on bf16 GPU, and ``"xla"`` otherwise."""
+    """Resolves auto attention to cudnn on bf16 GPU, and xla otherwise."""
     if attention_impl == "auto":
         return "cudnn" if (jax.default_backend() == "gpu" and use_bf16) else "xla"
     return attention_impl
@@ -30,7 +30,7 @@ def _precompute_rope(
     jt.Float[jt.Array, "1 seq 1 half_dim"],
     jt.Float[jt.Array, "1 seq 1 half_dim"],
 ]:
-    """Precomputes RoPE cosine and sine tables in ``float32``."""
+    """Precomputes RoPE cosine and sine tables in float32."""
     inv_freq = 1.0 / (rope_base ** (jnp.arange(0, head_dim, 2, dtype=jnp.float32) / head_dim))
     positions = jnp.arange(seq_len, dtype=jnp.float32)
     angles = positions[:, None] * inv_freq[None, :]
@@ -45,7 +45,7 @@ def _apply_rope(
     cos: jt.Float[jt.Array, "1 seq 1 half_dim"],
     sin: jt.Float[jt.Array, "1 seq 1 half_dim"],
 ) -> jt.Float[jt.Array, "batch seq heads head_dim"]:
-    """Applies rotary position embeddings in ``float32`` and restores dtype."""
+    """Applies rotary position embeddings in float32 and restores input dtype."""
     orig_dtype = x.dtype
     x1, x2 = jnp.split(x.astype(jnp.float32), 2, axis=-1)
     rotated = jnp.concatenate([x1 * cos - x2 * sin, x1 * sin + x2 * cos], axis=-1)
@@ -77,8 +77,8 @@ class DiTBlock(nn.Module):
         hidden_dim: Model residual stream dimension.
         num_heads: Number of attention heads.
         mlp_dim: Intermediate hidden dimension of the SwiGLU FFN.
-        use_bf16: Whether matmuls and attention execute in ``bfloat16``.
-        attention_impl: Backend selection for ``jax.nn.dot_product_attention``.
+        use_bf16: Whether matmuls and attention execute in bfloat16.
+        attention_impl: Backend selection for scaled dot-product attention.
         dropout_rate: Residual dropout probability for attention and FFN outputs.
         drop_path_rate: Stochastic depth drop probability for this block.
     """
@@ -233,7 +233,7 @@ class DiT1DTrunk(nn.Module):
         *,
         deterministic: bool = True,
     ) -> jt.Float[jt.Array, "batch seq hidden_dim"]:
-        """Transforms sequence representations ``x`` conditioned on ``c``."""
+        """Transforms sequence representations conditioned on a global vector."""
         batch_size, seq_len, hidden_dim = x.shape
         if hidden_dim != self.config.hidden_dim:
             raise ValueError(

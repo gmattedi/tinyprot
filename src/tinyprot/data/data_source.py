@@ -1,4 +1,4 @@
-"""Parquet dataset loader, dataset metadata, and cluster-balanced bucket iterator."""
+"""Parquet dataset loader, metadata, and cluster-balanced bucket iterator."""
 
 from collections.abc import Iterator, Sequence
 import math
@@ -66,7 +66,7 @@ class DatasetMetadata(pydantic.BaseModel):
         )
 
     def family_id_for_pfam(self, pfam_id: str | None) -> int:
-        """Maps a Pfam ID to ``0`` (NULL), ``1`` (OTHER), or ``2..K+1``."""
+        """Maps a Pfam ID to 0 (NULL), 1 (OTHER), or a vocabulary index 2..K+1."""
         if pfam_id is None:
             return FOLD_FAMILY_NULL_ID
         cleaned = pfam_id.strip()
@@ -88,14 +88,14 @@ class DatasetMetadata(pydantic.BaseModel):
 
 
 def _is_missing_scalar(value: object) -> bool:
-    """Returns whether ``value`` is None, ``pd.NA``, or a scalar NaN."""
+    """Returns whether a scalar value is None, pd.NA, or NaN."""
     if value is None or value is pd.NA:
         return True
     return isinstance(value, (float, np.floating)) and bool(np.isnan(value))
 
 
 def _parse_pfam_list(raw: object) -> tuple[str, ...]:
-    """Normalizes a Parquet ``all_pfam_ids`` cell into stripped strings."""
+    """Normalizes a Parquet Pfam list cell into stripped strings."""
     if _is_missing_scalar(raw):
         return ()
     if isinstance(raw, str):
@@ -177,8 +177,8 @@ def compute_cluster_weights(
 ) -> np.ndarray:
     """Computes normalized inverse-cluster-size sampling probabilities.
 
-    For ``gamma > 0``, assigns unnormalized weight
-    ``w_i = (|C_i| + pseudocount) ** (-gamma)``; for ``gamma == 0``, returns
+    For positive gamma, assigns unnormalized weight
+    (cluster_size + pseudocount) ** (-gamma); for gamma equal to zero, returns
     uniform probabilities.
 
     Args:
@@ -188,11 +188,11 @@ def compute_cluster_weights(
             singleton oversampling.
 
     Returns:
-        1D ``float64`` probability vector summing to ``1.0``.
+        1D float64 probability vector summing to 1.0.
 
     Raises:
-        ValueError: If ``cluster_sizes`` is empty or contains values ``< 1``,
-            or if ``gamma`` or ``pseudocount`` is non-finite or negative.
+        ValueError: If cluster sizes are empty or contain values below 1, or if
+            the exponent or pseudocount is non-finite or negative.
     """
     if not math.isfinite(gamma) or gamma < 0.0:
         raise ValueError(f"cluster_balance_gamma must be finite and non-negative, got {gamma}.")
@@ -213,14 +213,14 @@ def compute_cluster_weights(
 
 
 class BucketBatchIterator:
-    """Static-bucket batch iterator supporting cluster-balanced training and eval.
+    """Static-bucket batch iterator for cluster-balanced training and eval.
 
-    In training mode (``shuffle=True``), examples are drawn indefinitely with
-    smoothed inverse-cluster-size weights
-    ``w_i ~ (|C_i| + pseudocount) ** (-gamma)`` and accumulated into per-bucket
-    buffers, emitting a full batch of ``batch_size`` whenever a bucket fills up.
+    In training mode (shuffling enabled), examples are drawn indefinitely with
+    smoothed inverse-cluster-size weights proportional to
+    (cluster_size + pseudocount) ** (-gamma) and accumulated into per-bucket
+    buffers, emitting a full batch whenever a bucket fills up.
 
-    In evaluation mode (``shuffle=False``), sequences are grouped by bucket and
+    In evaluation mode (shuffling disabled), sequences are grouped by bucket and
     iterated deterministically so every sequence in the dataset is visited
     exactly once.
     """

@@ -11,7 +11,7 @@ def perturb_zero_leaves(
     key: jax.Array,
     scale: float = 0.05,
 ) -> dict[str, object]:
-    """Adds Gaussian noise to all-zero parameter leaves to activate AdaLN-Zero blocks.
+    """Adds Gaussian noise to all-zero parameter leaves to activate AdaLN-Zero.
 
     Args:
         params: Flax parameter PyTree mapping.
@@ -19,7 +19,7 @@ def perturb_zero_leaves(
         scale: Standard deviation of the perturbation added to zero leaves.
 
     Returns:
-        Copy of ``params`` with zero-initialized leaves perturbed.
+        Copy of the parameter mapping with zero-initialized leaves perturbed.
     """
     leaves, treedef = jax.tree_util.tree_flatten(params)
     keys = jax.random.split(key, len(leaves))

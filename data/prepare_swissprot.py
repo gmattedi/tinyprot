@@ -1,7 +1,7 @@
-"""UniProt Swiss-Prot download, cleaning, homology clustering, and split preparation.
+"""Swiss-Prot download, cleaning, homology clustering, and split preparation.
 
-Builds homology-free ``train.parquet``, ``val.parquet``, ``test.parquet``, and
-``metadata.json`` files conforming to ``tinyprot.data.data_source``.
+Builds homology-free train, validation, and test Parquet files alongside a
+metadata JSON file conforming to the tinyprot data loader schema.
 """
 
 import collections
@@ -103,11 +103,11 @@ def fit_fold_families(
     *,
     num_fold_families: int = DEFAULT_NUM_FOLD_FAMILIES,
 ) -> tuple[str, ...]:
-    """Fits Top-K Pfam vocabulary on ``train`` ranked by cluster count.
+    """Fits the Top-K Pfam vocabulary on train ranked by cluster count.
 
-    Ranks Pfam IDs by the number of distinct ``train`` ``cluster_id`` values in
-    which they appear (so large redundant clusters do not dominate), breaking
-    ties deterministically by lexicographically smallest Pfam ID.
+    Ranks Pfam IDs by the number of distinct training clusters in which they
+    appear so large redundant clusters do not dominate, breaking ties
+    deterministically by lexicographically smallest Pfam ID.
     """
     if num_fold_families < 0:
         raise ValueError(f"num_fold_families must be >= 0, got {num_fold_families}.")
@@ -124,16 +124,16 @@ def assign_fold_family_id(
     pfam_ids: Sequence[str],
     pfam_to_id: Mapping[str, int],
 ) -> int:
-    """Maps a sequence's ``all_pfam_ids`` to its primary ``fold_family_id``.
+    """Maps a sequence's Pfam annotations to its primary fold family ID.
 
     Mapping rule:
-        1. Among all Pfams in ``pfam_ids`` present in ``pfam_to_id`` (ordered
-           most-common to rarest, IDs ``2..K+1``), returns the largest ID
-           (most specific / rarest Top-K family) so ubiquitous domains do not
-           shadow rarer Top-K families.
-        2. Otherwise, if ``pfam_ids`` is non-empty, returns
-           ``FOLD_FAMILY_OTHER_ID`` (``1``).
-        3. Otherwise (no Pfam annotations), returns ``FOLD_FAMILY_NULL_ID`` (``0``).
+        1. Among all sequence Pfams present in the fitted vocabulary (ordered
+           most common to rarest, IDs 2..K+1), returns the largest ID (most
+           specific / rarest Top-K family) so ubiquitous domains do not shadow
+           rarer Top-K families.
+        2. Otherwise, if the sequence has any Pfam annotations, returns the
+           OTHER fold family ID (1).
+        3. Otherwise (no Pfam annotations), returns the NULL fold family ID (0).
     """
     if not pfam_ids:
         return data_source.FOLD_FAMILY_NULL_ID
@@ -142,17 +142,17 @@ def assign_fold_family_id(
 
 
 def _compute_split_properties(sequences: Sequence[str]) -> np.ndarray:
-    """Computes the 6 continuous properties for every sequence as ``float32``."""
+    """Computes the six continuous properties for every sequence as float32."""
     if not sequences:
         return np.empty((0, properties.NUM_CONT_PROPERTIES), dtype=np.float32)
     return np.stack([properties.compute_properties(seq) for seq in sequences], axis=0)
 
 
 def fit_property_stats(train_props: np.ndarray) -> properties.PropertyStats:
-    """Fits z-score ``PropertyStats`` strictly on ``train`` property values.
+    """Fits z-score normalization statistics strictly on training properties.
 
-    Any constant property (``std == 0.0``) falls back to ``std = 1.0`` so
-    z-scoring maps it cleanly to ``0.0``.
+    Any constant property (zero standard deviation) falls back to a standard
+    deviation of 1.0 so z-scoring maps it cleanly to 0.0.
     """
     if train_props.ndim != 2 or train_props.shape[1] != properties.NUM_CONT_PROPERTIES:  # noqa: PLR2004
         raise ValueError(
@@ -202,13 +202,13 @@ def finalize_and_write_splits(
     """Fits train-only metadata, computes properties, and writes split files.
 
     Args:
-        splits: Audited ``train``, ``val``, and ``test`` split tables.
-        output_dir: Directory where ``train.parquet``, ``val.parquet``,
-            ``test.parquet``, and ``metadata.json`` will be written.
+        splits: Audited train, val, and test split tables.
+        output_dir: Directory where train.parquet, val.parquet, test.parquet,
+            and metadata.json are written.
         num_fold_families: Maximum number of Top-K Pfam families to retain.
 
     Returns:
-        Saved ``DatasetMetadata`` instance.
+        Saved dataset metadata instance.
     """
     fold_families = fit_fold_families(
         [list(cell) for cell in splits.train["all_pfam_ids"].tolist()],
@@ -244,7 +244,7 @@ def finalize_and_write_splits(
 
 
 def _validate_prepare_config(cfg: PrepareConfig) -> None:
-    """Validates ``PrepareConfig`` bounds and buckets before running."""
+    """Validates preparation bounds and length buckets before running."""
     if cfg.min_seq_len < 1 or cfg.min_seq_len > cfg.max_seq_len:
         raise ValueError(
             f"Invalid length bounds: min_seq_len={cfg.min_seq_len}, max_seq_len={cfg.max_seq_len}."
@@ -330,7 +330,7 @@ def prepare_swissprot(cfg: PrepareConfig) -> data_source.DatasetMetadata:
 
 
 def main() -> None:
-    """CLI entry point for ``data/prepare_swissprot.py``."""
+    """CLI entry point for Swiss-Prot data preparation."""
     cfg = tyro.cli(PrepareConfig, config=(tyro.conf.EnumChoicesFromValues,))
     prepare_swissprot(cfg)
 

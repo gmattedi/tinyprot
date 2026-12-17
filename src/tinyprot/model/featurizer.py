@@ -20,14 +20,14 @@ _TIME_MAX_PERIOD: Final = 10_000.0
 @jt.typed
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class TrunkInputs:
-    """Domain-agnostic inputs produced by ``ProteinFeaturizer`` for the 1D trunk.
+    """Domain-agnostic inputs produced by the protein featurizer for the 1D trunk.
 
     Attributes:
-        x: Sequence token representations with PAD positions zeroed.
+        x: Sequence token representations with padding positions zeroed.
         c: Per-example conditioning vector summing time, continuous, and
-            categorical embeddings in ``float32``.
-        lengths: Unpadded token length per sequence including ``[BOS]``/``[EOS]``.
-        seq_mask: ``True`` on valid tokens, ``False`` on ``[PAD]``.
+            categorical embeddings in float32.
+        lengths: Unpadded token length per sequence including [BOS] and [EOS].
+        seq_mask: True on valid tokens, False on [PAD].
     """
 
     x: jt.Float[jt.Array, "batch seq hidden_dim"]
@@ -51,21 +51,21 @@ def apply_cfg_dropout(
     jt.Bool[jt.Array, "batch num_cont"],
     jt.Int[jt.Array, "batch 2"],
 ]:
-    """Applies joint/per-property CFG dropout and optional continuous z-score jitter.
+    """Applies joint and per-property CFG dropout with optional z-score jitter.
 
-    With probability ``p_uncond``, every continuous and categorical condition for
-    an example is jointly dropped. Independently, each continuous property and
-    each categorical property is dropped with probability ``p_prop_drop``.
-    When ``cont_jitter_std > 0.0``, additive Gaussian noise with standard
-    deviation ``cont_jitter_std`` is applied to surviving observed continuous
-    properties. Dropped or originally unobserved continuous values are strictly
-    zeroed (with their mask set to ``False``) and dropped categorical IDs are
-    set to ``0`` (``[NULL]``).
+    With the unconditional drop probability, every continuous and categorical
+    condition for an example is jointly dropped. Independently, each continuous
+    property and each categorical property is dropped with the per-property
+    drop probability. When the continuous jitter standard deviation is positive,
+    additive Gaussian noise with that standard deviation is applied to
+    surviving observed continuous properties. Dropped or originally unobserved
+    continuous values are strictly zeroed (with their mask set to False) and
+    dropped categorical IDs are set to 0 (the null token).
 
     Args:
         cond_cont: Z-scored continuous property values.
         cond_cont_mask: Boolean mask indicating observed continuous properties.
-        cond_cat: Categorical conditioning IDs ``[superkingdom, fold_family]``.
+        cond_cat: Categorical conditioning IDs for superkingdom and fold family.
         rng: JAX PRNG key.
         p_uncond: Probability of jointly dropping all conditions per example.
         p_prop_drop: Probability of independently dropping each property.
@@ -73,7 +73,8 @@ def apply_cfg_dropout(
             observed continuous entries.
 
     Returns:
-        Tuple ``(dropped_cont, dropped_cont_mask, dropped_cat)``.
+        Tuple of dropped continuous values, updated observation mask, and
+        dropped categorical IDs.
     """
     uncond_rng, cont_rng, cat_rng, jitter_rng = jax.random.split(rng, 4)
     batch_size = cond_cont.shape[0]
@@ -111,7 +112,7 @@ def _sinusoidal_time_embedding(
     t: jt.Float[jt.Array, "batch"],  # noqa: F821
     embed_dim: int,
 ) -> jt.Float[jt.Array, "batch embed_dim"]:
-    """Computes continuous-time sinusoidal embeddings for ``t in [0, 1]``."""
+    """Computes continuous-time sinusoidal embeddings for timesteps in [0, 1]."""
     half_dim = embed_dim // 2
     freqs = jnp.exp(
         -math.log(_TIME_MAX_PERIOD) * jnp.arange(half_dim, dtype=jnp.float32) / half_dim
@@ -121,7 +122,7 @@ def _sinusoidal_time_embedding(
 
 
 class ProteinFeaturizer(nn.Module):
-    """Embeds protein tokens, diffusion time, and continuous/categorical conditions.
+    """Embeds protein tokens, diffusion time, and continuous/categorical inputs.
 
     Attributes:
         config: Frozen featurizer configuration.
@@ -144,7 +145,7 @@ class ProteinFeaturizer(nn.Module):
         *,
         training: bool = False,
     ) -> TrunkInputs:
-        """Converts raw token and conditioning tensors into ``TrunkInputs``."""
+        """Converts raw token and conditioning tensors into trunk inputs."""
         if cond_cont.shape[-1] != self.config.num_cont_props:
             raise ValueError(
                 f"Expected {self.config.num_cont_props} continuous properties, "

@@ -1,4 +1,4 @@
-"""MMseqs2 homology clustering and stratified train/val/test split construction."""
+"""MMseqs2 homology clustering and stratified split construction."""
 
 import collections
 from collections.abc import Mapping, Sequence
@@ -43,7 +43,7 @@ _MMSEQS_CLUSTER_MISSING_MSG: Final = (
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class SplitTables:
-    """Unfinalized ``train``, ``val``, and ``test`` split tables."""
+    """Unfinalized train, validation, and test split tables."""
 
     train: pd.DataFrame
     val: pd.DataFrame
@@ -61,7 +61,7 @@ class _CleanedRow:
 
 
 def require_mmseqs_bin(error_message: str) -> str:
-    """Returns the ``mmseqs`` executable path or raises ``RuntimeError``."""
+    """Returns the mmseqs executable path or raises RuntimeError."""
     mmseqs_bin = shutil.which("mmseqs")
     if mmseqs_bin is None:
         raise RuntimeError(error_message)
@@ -88,13 +88,15 @@ def run_mmseqs(
 
 
 def load_clusters_tsv(clusters_tsv: pathlib.Path) -> immutabledict.immutabledict[str, str]:
-    """Loads a 2-column ``(rep_accession, member_accession)`` cluster TSV.
+    """Loads a two-column representative-to-member cluster TSV.
 
     Args:
-        clusters_tsv: Path to an MMseqs2 ``*_cluster.tsv`` (or compatible) file.
+        clusters_tsv: Path to an MMseqs2 cluster TSV file (or compatible
+            two-column file with representative and member accessions).
 
     Returns:
-        Immutable mapping from each ``member_accession`` to its ``rep_accession``.
+        Immutable mapping from each member accession to its representative
+        accession.
 
     Raises:
         ValueError: If a non-empty line is malformed or assigns conflicting
@@ -136,22 +138,23 @@ def cluster_with_mmseqs(
     cov_mode: int = DEFAULT_COV_MODE,
     threads: int = DEFAULT_THREADS,
 ) -> immutabledict.immutabledict[str, str]:
-    """Clusters protein sequences with ``mmseqs easy-cluster``.
+    """Clusters protein sequences with MMseqs2 easy-cluster.
 
     Args:
         fasta_path: Input FASTA path containing cleaned protein sequences.
         work_dir: Working directory for MMseqs2 outputs and temporary files.
-        min_seq_id: Minimum sequence identity threshold (``--min-seq-id``).
-        coverage: Minimum alignment coverage fraction (``-c``).
-        cov_mode: MMseqs2 coverage mode (``--cov-mode``, default ``1`` for
-            target coverage so single-domain entries merge with multi-domain parents).
+        min_seq_id: Minimum sequence identity threshold (--min-seq-id).
+        coverage: Minimum alignment coverage fraction (-c).
+        cov_mode: MMseqs2 coverage mode (--cov-mode, default 1 for target
+            coverage so single-domain entries merge with multi-domain parents).
         threads: Number of CPU threads.
 
     Returns:
-        Immutable mapping from each ``member_accession`` to its cluster representative.
+        Immutable mapping from each member accession to its cluster
+        representative.
 
     Raises:
-        RuntimeError: If the ``mmseqs`` binary is not on ``PATH`` or fails.
+        RuntimeError: If the mmseqs binary is not on PATH or fails.
     """
     mmseqs_bin = require_mmseqs_bin(_MMSEQS_CLUSTER_MISSING_MSG)
     tmp_dir = work_dir / "tmp"
@@ -212,7 +215,7 @@ def _stratified_sample_clusters(
     target_count: int,
     rng: np.random.Generator,
 ) -> tuple[frozenset[str], immutabledict.immutabledict[tuple[int, int], tuple[str, ...]]]:
-    """Draws ``target_count`` clusters proportionally across strata."""
+    """Draws a target number of clusters proportionally across strata."""
     total_available = sum(len(members) for members in strata_to_clusters.values())
     if target_count < 0 or target_count > total_available:
         raise ValueError(f"target_count ({target_count}) must be in [0, {total_available}].")
@@ -282,7 +285,7 @@ def _group_rows_by_cluster(
 
 
 def _select_cluster_rep(cluster_id: str, members: Sequence[_CleanedRow]) -> _CleanedRow:
-    """Returns the representative row for ``cluster_id``."""
+    """Returns the representative row for a cluster."""
     for member in members:
         if member.accession == cluster_id:
             return member
@@ -320,21 +323,24 @@ def build_splits(
 ) -> SplitTables:
     """Constructs homology-free stratified train, val, and test splits.
 
-    Each cluster is stratified by ``(length_bucket, superkingdom_id)`` of its
-    representative sequence. ``val`` and ``test`` receive 1 representative per
-    selected cluster; ``train`` retains all members of all remaining clusters
-    along with accurate ``cluster_id`` and ``cluster_size`` columns.
+    Each cluster is stratified by the length bucket and superkingdom of its
+    representative sequence. The validation and test splits receive one
+    representative per selected cluster, while the training split retains all
+    members of all remaining clusters with accurate cluster_id and cluster_size
+    columns.
 
     Args:
-        cleaned: Output of ``clean_swissprot_table``.
-        member_to_rep: Mapping from member accession to representative accession.
+        cleaned: Cleaned Swiss-Prot table with accession, sequence,
+            superkingdom, and Pfam columns.
+        member_to_rep: Mapping from member accession to representative
+            accession.
         buckets: Strictly ascending static token-length buckets.
-        val_size: Number of clusters to assign to ``val``.
-        test_size: Number of clusters to assign to ``test``.
+        val_size: Number of clusters to assign to the validation split.
+        test_size: Number of clusters to assign to the test split.
         seed: Random seed for stratified cluster sampling.
 
     Returns:
-        ``SplitTables`` holding ``train``, ``val``, and ``test`` DataFrames.
+        SplitTables holding train, val, and test DataFrames.
     """
     if val_size < 0 or test_size < 0:
         raise ValueError(f"val_size ({val_size}) and test_size ({test_size}) must be >= 0.")

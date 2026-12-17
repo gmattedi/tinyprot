@@ -20,8 +20,8 @@ def validate_buckets(buckets: Sequence[int]) -> tuple[int, ...]:
         Validated bucket lengths as a tuple.
 
     Raises:
-        ValueError: If ``buckets`` is empty, contains non-positive lengths, or
-            is not strictly sorted in ascending order.
+        ValueError: If the bucket sequence is empty, contains non-positive
+            lengths, or is not strictly sorted in ascending order.
     """
     bucket_tuple = tuple(buckets)
     if not bucket_tuple:

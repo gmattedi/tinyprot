@@ -19,21 +19,22 @@ _SPECIAL_SKIP_IDS: Final = frozenset({PAD_ID, BOS_ID, EOS_ID})
 
 
 def is_canonical_sequence(seq: str) -> bool:
-    """Returns whether ``seq`` is non-empty and uses only canonical 20 AAs."""
+    """Returns whether a sequence is non-empty and uses only canonical 20 AAs."""
     return bool(seq) and all(ch in AA_TO_ID for ch in seq)
 
 
 def encode_sequence(seq: str) -> np.ndarray:
-    """Encodes a canonical protein sequence as ``[BOS] + aa_ids + [EOS]``.
+    """Encodes a canonical protein sequence with [BOS] and [EOS] boundary tokens.
 
     Args:
         seq: Uppercase sequence of canonical 20 amino acids.
 
     Returns:
-        1D ``int32`` NumPy array of length ``len(seq) + 2``.
+        1D int32 NumPy array of length equal to the sequence length plus 2.
 
     Raises:
-        ValueError: If ``seq`` is empty or contains non-canonical characters.
+        ValueError: If the sequence is empty or contains non-canonical
+            characters.
     """
     if not seq:
         raise ValueError("Protein sequence must be non-empty.")
@@ -55,8 +56,8 @@ def encode_sequence(seq: str) -> np.ndarray:
 def decode_tokens(tokens: np.ndarray) -> str:
     """Decodes a 1D token ID array to a protein sequence string.
 
-    ``[BOS]``, ``[EOS]``, and ``[PAD]`` tokens are stripped; ``[MASK]`` is
-    rendered as ``'X'``.
+    Special [BOS], [EOS], and [PAD] tokens are stripped; [MASK] is rendered as
+    X.
 
     Args:
         tokens: 1D integer array of vocabulary token IDs.
@@ -65,7 +66,8 @@ def decode_tokens(tokens: np.ndarray) -> str:
         Decoded sequence string.
 
     Raises:
-        ValueError: If ``tokens`` is not 1D or contains out-of-range token IDs.
+        ValueError: If the input array is not 1D or contains out-of-range token
+            IDs.
     """
     arr = np.asarray(tokens)
     if arr.ndim != 1:

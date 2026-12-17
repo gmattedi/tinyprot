@@ -1,4 +1,4 @@
-"""Top-level ProteinDenoiser composing featurizer, 1D DiT trunk, and SUBS head."""
+"""Top-level protein denoiser composing featurizer, 1D DiT trunk, and head."""
 
 from collections.abc import Mapping
 from typing import Any, override
@@ -99,17 +99,17 @@ def init_batch(
     protein_batch: batch.ProteinBatch,
     t: jt.Float[jt.Array, "batch"] | None = None,
 ) -> flax_typing.VariableDict:
-    """Initializes ``denoiser`` variables from a collated ``ProteinBatch``.
+    """Initializes denoiser variables from a collated protein batch.
 
     Args:
-        denoiser: Configured ``ProteinDenoiser`` module.
+        denoiser: Configured protein denoiser module.
         rng: JAX PRNG key for parameter initialization.
         protein_batch: Collated protein batch providing input shapes and masks.
-        t: Optional continuous diffusion timesteps in ``[0, 1]`` per batch
-            example; defaults to ``0.5`` for every example when ``None``.
+        t: Optional continuous diffusion timesteps in [0, 1] per batch example;
+            defaults to 0.5 for every example when omitted.
 
     Returns:
-        Initialized Flax variable dictionary (e.g. ``{"params": params}``).
+        Initialized Flax variable dictionary (containing the params collection).
     """
     t_vals = jnp.full((protein_batch.tokens.shape[0],), 0.5, dtype=jnp.float32) if t is None else t
     return denoiser.init(
@@ -137,20 +137,23 @@ def forward_batch(
     cfg_rng: jax.Array | None = None,
     dropout_rng: jax.Array | None = None,
 ) -> jt.Float[jt.Array, "batch seq 20"]:
-    """Applies ``denoiser`` to a ``ProteinBatch`` with optional noised token override.
+    """Applies a denoiser to a protein batch with optional noised token override.
 
     Args:
-        denoiser: Configured ``ProteinDenoiser`` module.
-        variables: Flax variable dictionary (e.g. ``{"params": params}``).
+        denoiser: Configured protein denoiser module.
+        variables: Flax variable dictionary (containing the params collection).
         protein_batch: Collated protein batch providing masks and conditioning.
-        t: Continuous diffusion timesteps in ``[0, 1]`` per batch example.
-        tokens: Optional noised token array overriding ``protein_batch.tokens``.
-        training: Whether to enable CFG dropout, continuous jitter, and trunk dropout.
-        cfg_rng: Optional PRNG key for CFG dropout and continuous jitter during training.
-        dropout_rng: Optional PRNG key for Flax ``"dropout"`` RNG stream during training.
+        t: Continuous diffusion timesteps in [0, 1] per batch example.
+        tokens: Optional noised token array overriding the batch tokens.
+        training: Whether to enable CFG dropout, continuous jitter, and trunk
+            dropout.
+        cfg_rng: Optional PRNG key for CFG dropout and continuous jitter during
+            training.
+        dropout_rng: Optional PRNG key for the Flax dropout RNG stream during
+            training.
 
     Returns:
-        Per-position canonical 20-AA logits in ``float32``.
+        Per-position canonical 20-AA logits in float32.
     """
     input_tokens = protein_batch.tokens if tokens is None else tokens
     rngs = {"dropout": dropout_rng} if (training and dropout_rng is not None) else None
