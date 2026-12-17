@@ -38,7 +38,7 @@ uv run tinyprot-eval \
   --retrieval-cpus 12
 ```
 
-Default Tier 3 `TEST` evaluation uses `num_t_draws=8`, `num_uncond_samples=512`, `num_cond_samples=512`, `family_samples_per_family=2`, and `num_inpaint_samples=128` (completing in ~15–16 min on a Spot A100 with `--retrieval-cpus` matched to the machine's vCPUs).
+Default Tier 3 `TEST` evaluation uses `num_t_draws=8`, `num_uncond_samples=512`, `num_cond_samples=512`, `family_samples_per_family=2`, `num_inpaint_samples=128`, `num_within_cond_targets=32`, and `within_cond_k=16` (the local CLI defaults to `retrieval_cpus=1`; setting `--retrieval-cpus` to match machine vCPUs completes in ~15–16 min on a Spot A100).
 
 Fast Tier 2 validation pass (skips `pyhmmer` retrieval and `pyopal` diversity):
 
@@ -127,7 +127,7 @@ Computed on `ema_params` by [`evaluate_validation`](api/training.md#tinyprot.tra
 
 ### Tier 3 — Full Post-Training Test Evaluation (`tinyprot-eval`)
 
-Computed by [`evaluate_test`](api/training.md#tinyprot.training.eval.evaluate_test) on the held-out `test` split (adds to Tier 2):
+Computed by [`evaluate_test`](api/training.md#tinyprot.training.eval.evaluate_test) on the held-out `test` split — extends Tier 2 while replacing unsuffixed `nll_cond`/`ppl_cond` with paired ablations (`*_full_cond`, `*_physchem_only`, `*_family_only`) and replacing the single 25% span eval with `{15%, 30%, 50%}` suffixed spans:
 
 - **Conditioning Attribution:** Paired exact NELBO and perplexity across 4 ablations (`uncond`, `physchem_only`, `family_only`, `full_cond`) with `delta_nll_physchem`, `delta_nll_family`, and `delta_nll_full_cond`.
 - **Multi-Fraction Spans:** Deterministic `inpaint`, `outpaint_n`, and `outpaint_c` likelihoods and accuracies across `{15%, 30%, 50%}` span fractions.

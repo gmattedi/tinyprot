@@ -1,5 +1,5 @@
 site_name: tinyprot
-site_description: Compact JAX/Flax discrete diffusion model for 1D protein sequence generation.
+site_description: Compact JAX/Flax discrete diffusion model for protein sequence generation.
 repo_url: https://github.com/gmattedi/tinyprot
 repo_name: gmattedi/tinyprot
 
