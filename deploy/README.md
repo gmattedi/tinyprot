@@ -8,7 +8,7 @@ All deploy CLIs are typed Python scripts powered by `tyro` (run `--help` on any 
 
 - **Single-region co-location (`us-central1`):** GCS bucket, Artifact Registry, and Vertex AI workers all live in `us-central1` for **$0.00** intra-region egress.
 - **Lean image (~3.5–4 GB):** `python:3.12-slim` + `uv` + `jax[cuda12]` wheels (no 15+ GB CUDA-devel base image) with a strict `.dockerignore` (< 1 MB Cloud Build upload).
-- **Automatic cleanup policies:** Artifact Registry keeps only the 3 most recent tagged images and purges untagged layers after 1 day; GCS aborts incomplete multipart uploads after 1 day and purges `tmp/` after 7 days; the Cloud Build bucket purges tarballs after 7 days.
+- **Automatic cleanup policies:** Artifact Registry keeps only the 3 most recent versions and purges older tagged and untagged images after 1 day; GCS aborts incomplete multipart uploads after 1 day and purges `tmp/` after 7 days; the Cloud Build bucket purges tarballs after 7 days.
 - **Spot + atomic auto-resume + persistent XLA cache:** Defaults to `scheduling.strategy: SPOT` (~65–70% cheaper than On-Demand) with a hard `scheduling.timeout`. `deploy/entrypoint.py` stages the ~95 MB dataset once into `/tmp/tinyprot_data` and automatically detects the latest `checkpoints/latest.msgpack` under `TINYPROT_AUTO_RESUME_ROOT` on Spot restart. `JAX_COMPILATION_CACHE_DIR` points to `/gcs/<bucket>/tmp/jax_cache` (inside the 7-day auto-expiring `tmp/` prefix) so Spot restarts skip XLA recompilation.
 - **Fail-fast GPU guard:** Every Vertex AI job sets `TINYPROT_REQUIRE_GPU=1`, so `deploy/entrypoint.py` checks `jax.default_backend() == "gpu"` at startup and exits non-zero immediately if CUDA fails to initialize rather than burning GPU VM billing on CPU fallback.
 
@@ -23,9 +23,11 @@ export GCP_PROJECT="your-gcp-project-id"
 export GCP_REGION="us-central1"
 export GCS_BUCKET="${GCP_PROJECT}-tinyprot"
 
-uv run python deploy/setup_gcp.py --dry-run
-uv run python deploy/setup_gcp.py
+uv run python deploy/setup_gcp.py --region "${GCP_REGION}" --dry-run
+uv run python deploy/setup_gcp.py --region "${GCP_REGION}"
 ```
+
+> **Note:** `deploy/setup_gcp.py` and `deploy/submit_vertex.py` read `GCP_PROJECT` and `GCS_BUCKET` from the environment, but default `--region` to `us-central1` rather than reading `GCP_REGION` — always pass `--region "${GCP_REGION}"` explicitly if you override the default region.
 
 This idempotently enables APIs (`aiplatform`, `artifactregistry`, `cloudbuild`, `storage`), creates the `us-central1` Standard GCS bucket + lifecycle rules, creates the `tinyprot` Artifact Registry repo + 3-version cleanup policy, and attaches a 7-day lifecycle rule to `gs://${GCP_PROJECT}_cloudbuild`.
 
@@ -63,10 +65,10 @@ Always verify CUDA/cuDNN, `/tmp/tinyprot_data` staging, production `batch_size=2
 
 ```bash
 # Preview generated Vertex AI config.yaml and cost ceiling without submitting
-uv run python deploy/submit_vertex.py --mode smoke --dry-run
+uv run python deploy/submit_vertex.py --mode smoke --region "${GCP_REGION}" --dry-run
 
 # Submit 30-step Spot A100 smoke test (batch_size=256, hard timeout: 1800s; typical runtime: 5-8 min, < $0.25)
-uv run python deploy/submit_vertex.py --mode smoke
+uv run python deploy/submit_vertex.py --mode smoke --region "${GCP_REGION}"
 ```
 
 ## 5. Full Spot A100 Training (~$3.50–$4.00)
@@ -74,8 +76,8 @@ uv run python deploy/submit_vertex.py --mode smoke
 Launch the full 35k-step `tinyprot-base` run (`batch_size=256`, `eval_every=2500`, `checkpoint_every=2500`, `timeout_s=21600`):
 
 ```bash
-uv run python deploy/submit_vertex.py --mode train --run-name tinyprot-base --dry-run
-uv run python deploy/submit_vertex.py --mode train --run-name tinyprot-base
+uv run python deploy/submit_vertex.py --mode train --run-name tinyprot-base --region "${GCP_REGION}" --dry-run
+uv run python deploy/submit_vertex.py --mode train --run-name tinyprot-base --region "${GCP_REGION}"
 ```
 
 GPU and strategy options:
@@ -94,8 +96,8 @@ Pass extra `tinyprot-train` or `tinyprot-eval` flags after `--` (e.g., `-- --see
 Run full `tinyprot-eval` (conditioning attribution, `pyhmmer` novelty/Pfam retrieval, `pyopal` diversity) on the saved `BEST` checkpoint (`--retrieval-cpus` automatically matches the selected GPU preset's vCPUs; typical runtime ~15 min on Spot A100):
 
 ```bash
-uv run python deploy/submit_vertex.py --mode eval --run-name tinyprot-base --dry-run
-uv run python deploy/submit_vertex.py --mode eval --run-name tinyprot-base
+uv run python deploy/submit_vertex.py --mode eval --run-name tinyprot-base --region "${GCP_REGION}" --dry-run
+uv run python deploy/submit_vertex.py --mode eval --run-name tinyprot-base --region "${GCP_REGION}"
 ```
 
 ## 7. Monitor & Pull Artifacts
@@ -107,7 +109,7 @@ gcloud ai custom-jobs list --region="${GCP_REGION}" --project="${GCP_PROJECT}"
 gcloud ai custom-jobs stream-logs <JOB_ID> --region="${GCP_REGION}" --project="${GCP_PROJECT}"
 ```
 
-Download `best.msgpack`, `config.json`, and `metrics.jsonl` locally for sampling and inspection:
+Download `best.msgpack`, `config.json`, `metrics.jsonl`, and `test_metrics.json` locally for sampling and inspection (note: recursive `cp -r` also pulls `checkpoints/latest.msgpack`; full training checkpoints are ~633 MB each before lean inference export):
 
 ```bash
 gcloud storage cp -r \

@@ -22,13 +22,14 @@ The preparation pipeline guarantees clean sequence boundaries and homology-free 
    Target-coverage mode (`--cov-mode 1`, $\ge 80\%$ target coverage) groups single-domain proteins with multi-domain parents so homologous domains cannot leak across splits.
 3. **Stratified 3-Way Split:**
    Clusters are stratified by `(length_bucket, superkingdom_id)` of their cluster representative:
-   - `val.parquet`: 4,000 clusters (**1 representative per cluster**, `cluster_size = 1`).
-   - `test.parquet`: 4,000 clusters (**1 representative per cluster**, `cluster_size = 1`).
+   - `val.parquet`: `4,000` clusters pre-audit default quota (**1 representative per cluster**, `cluster_size = 1`).
+   - `test.parquet`: `4,000` clusters pre-audit default quota (**1 representative per cluster**, `cluster_size = 1`).
    - `train.parquet`: all remaining clusters (**all members retained**, with `cluster_id` and `cluster_size` stored for inverse-cluster-size weighting).
+   *(On UniProtKB/Swiss-Prot, the default `-s 7.5` post-split leakage audit below yields `316,766` train / `2,970` val / `3,021` test sequences.)*
 4. **Post-Split Leakage Audit (`--leakage-audit-backend {auto,mmseqs,pyhmmer}`):**
    Enabled by default (`--run-leakage-audit`), `auto` runs fast `mmseqs easy-search -s 7.5` when `mmseqs` is on `PATH` and falls back to `pyhmmer.hmmer.phmmer` otherwise. It drops any `val` or `test` sequence with an exact match in `train` or a local hit satisfying $\text{identity} \ge 0.30$ and shorter-sequence coverage $\ge 0.80$ ($\max(\text{qcov}, \text{tcov}) \ge 0.80$ for MMseqs2; $\text{aligned\_len} / \min(L_q, L_t) \ge 0.80$ for `pyhmmer`).
 5. **Train-Only Metadata (`metadata.json`):**
-   Fits both the cluster-ranked Top-256 Pfam family vocabulary (ranked strictly by distinct `train` `cluster_id` count, tie-breaking by Pfam ID ascending) and the z-score `PropertyStats` (`mean`, `std`) strictly on `train` so held-out statistics never leak into normalization. Each sequence's primary `fold_family_id` picks the **rarest (highest-rank)** Top-256 Pfam in `all_pfam_ids` so common ubiquitous domains do not shadow rarer Top-256 families.
+   Fits both the cluster-ranked Top-256 Pfam family vocabulary (ranked strictly by distinct `train` `cluster_id` count, tie-breaking by Pfam ID ascending) and the z-score `PropertyStats` (`mean`, `std`) strictly on `train` so held-out statistics never leak into normalization. Each sequence's primary `fold_family_id` picks the **rarest (largest-ID, most specific Top-K family)** Top-256 Pfam in `all_pfam_ids` so common ubiquitous domains do not shadow rarer Top-256 families.
 
 ## Tokenization & Static Length Buckets
 
@@ -44,7 +45,7 @@ The preparation pipeline guarantees clean sequence boundaries and homology-free 
 
 Sequences are encoded as `[BOS] + aa_ids + [EOS]` and padded to the smallest static bucket in `(128, 256, 384, 512)` via [`select_bucket`](api/data.md#tinyprot.data.batch.select_bucket) and [`BucketBatchIterator`](api/data.md#tinyprot.data.data_source.BucketBatchIterator). This caps JAX/XLA recompilation to at most 4 static shapes while minimizing padding waste.
 
-During training (`shuffle=True`), `BucketBatchIterator` samples examples indefinitely with smoothed inverse-cluster-size probabilities $w_i \propto (|C_i| + c)^{-\gamma}$ (defaults `cluster_balance_gamma = 0.50`, `cluster_balance_pseudocount = 2.0`) and yields full batches of `batch_size` as each per-bucket buffer fills. During evaluation (`shuffle=False`), every sequence is visited deterministically once.
+During training (`shuffle=True`), `BucketBatchIterator` samples examples indefinitely with smoothed inverse-cluster-size probabilities $w_i \propto (|C_i| + c)^{-\gamma}$ (`DataConfig` defaults forwarded during training: `cluster_balance_gamma = 0.50`, `cluster_balance_pseudocount = 2.0`; calling `BucketBatchIterator` or `compute_cluster_weights` directly defaults `cluster_balance_pseudocount = 0.0`) and yields full batches of `batch_size` as each per-bucket buffer fills. During evaluation (`shuffle=False`), every sequence is visited deterministically once.
 
 ## Conditioning Signals
 
