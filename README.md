@@ -2,7 +2,7 @@
 
 # tinyprot
 
-<p><strong>Compact, hackable absorbing-state discrete diffusion (MDLM) for protein sequence generation in JAX/Flax.</strong></p>
+<p><strong>Compact, hackable masked discrete diffusion (MDLM) for protein sequence generation in JAX/Flax.</strong></p>
 
 <p>
   <img src="https://img.shields.io/badge/python-3.12--3.13-3776ab?style=flat-square" alt="Python 3.12–3.13">
@@ -13,13 +13,16 @@
 
 <p>
   <a href="#quickstart">Quickstart</a> ·
-  <a href="#pretrained-model">Results</a> ·
-  <a href="#example-outputs">Examples</a> ·
-  <a href="#training-evaluation-and-data">CLI</a> ·
-  <a href="#documentation-and-development">Docs</a>
+  <a href="#pretrained-model">Pretrained Model</a> ·
+  <a href="#examples">Examples</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#training-and-evaluation">Train &amp; Eval</a> ·
+  <a href="#documentation">Docs</a>
 </p>
 
 </div>
+
+Generate de novo protein sequences, steer physicochemical properties with classifier-free guidance, scaffold fixed catalytic motifs, or outpaint N- and C-terminal extensions — all from a single ~41M-parameter Diffusion Transformer.
 
 <p align="center">
   <img src="docs/assets/capabilities.svg" alt="tinyprot discrete protein diffusion capabilities overview" width="100%">
@@ -27,26 +30,25 @@
 
 ## Quickstart
 
-Run inference locally:
+Install dependencies, download the pretrained checkpoint, and sample sequences locally:
 
 ```bash
-# 1. Install core runtime dependencies (add --extra cuda12 on NVIDIA GPUs)
+# 1. Install runtime dependencies (add --extra cuda12 on NVIDIA GPUs)
 uv sync --no-dev
 
-# 2. Download the self-contained v0.1.0 bundle (weights, config, metadata, test_metrics)
+# 2. Download the v0.1.0 pretrained checkpoint
 mkdir -p runs
 curl -fL https://github.com/gmattedi/tinyprot/releases/download/v0.1.0/tinyprot-base-v0.1.0.tar.gz \
   | tar -xz -C runs
 
-# 3. Sample (metadata.json is auto-discovered from runs/base-v0.1.0/)
-# Motif scaffolding: clamp catalytic HE__H with 25-AA flanks
+# 3. Scaffold around a catalytic HE__H motif with 25-residue flanks
 uv run --no-dev tinyprot-sample \
   --checkpoint-dir runs/base-v0.1.0 \
   --prompt "[25]HE__H[25]" \
   --num-samples 4 --seed 3 \
   --output-fasta outputs/scaffold.fasta
 
-# Property-steered generation with classifier-free guidance
+# 4. Steer physicochemical properties with classifier-free guidance
 uv run --no-dev tinyprot-sample \
   --checkpoint-dir runs/base-v0.1.0 \
   --length 80 --num-samples 4 \
@@ -57,37 +59,38 @@ uv run --no-dev tinyprot-sample \
 
 ## Pretrained Model
 
-Evaluated on the homology-free 30%-ID Swiss-Prot `TEST` split (`N = 3,021`). Full metrics are bundled in `runs/base-v0.1.0/test_metrics.json` inside the [`v0.1.0`](https://github.com/gmattedi/tinyprot/releases/tag/v0.1.0) tarball; see [`docs/cli.md`](docs/cli.md) for the evaluation protocol.
+Summary of the [`v0.1.0`](https://github.com/gmattedi/tinyprot/releases/tag/v0.1.0) checkpoint evaluated on a homology-filtered 30%-identity Swiss-Prot test split (`N = 3,021`; see [`docs/cli.md`](docs/cli.md) for the evaluation protocol):
 
-| Benchmark | `base-v0.1.0` (`TEST`) |
+| Metric | `v0.1.0` |
 | :--- | :--- |
-| **Model** | `41.45M` params, `35k` steps on Swiss-Prot |
-| **Perplexity (`TEST`, `N = 3,021`)** | `15.1` cond / `16.2` uncond *(vs. `18.2` unigram)* |
-| **Property Steering** | `R² = 0.99` across 5 physicochemical properties (`GRAVY MAE 0.02`, `pI MAE 0.25`) |
-| **Motif & Span Editing** | `100%` clamp integrity, `50%` Pfam retention on 30% masked spans |
-| **Novelty & Diversity** | `0%` exact train matches (`0%` `>80%` ID), `99%` initiator-Met, `2.9%` one-shot Pfam `phmmer` recall (`65%` precision given hit) |
+| **Model** | `41.45M` parameters, `35k` steps on Swiss-Prot |
+| **Test perplexity** | `15.1` conditioned / `16.2` unconditioned *(vs. `18.2` unigram)* |
+| **Property steering** | `R² = 0.99` across 5 physicochemical properties (`GRAVY MAE 0.02`, `pI MAE 0.25`) |
+| **Motif & span editing** | `100%` motif preservation, `50%` Pfam retention on `30%` masked spans |
+| **Novelty** | `0%` exact training matches (`0%` above `80%` sequence identity) |
 
-> [!NOTE]
-> **Scope & Limitations:** `tinyprot` is a sequence-only educational proof-of-concept (`<= 510` AA) without 3D structure folding (ESMFold / AlphaFold) or wet-lab validation yet. Treat Pfam conditioning as a soft steering signal rather than reliable one-shot homolog generation.
+`tinyprot` is a compact, sequence-only research project focused on clean discrete diffusion baselines for proteins.
 
-## Example Outputs
+## Examples
 
-Verified local CPU draws from `base-v0.1.0`:
+Sample outputs from the pretrained checkpoint:
 
 - **Motif scaffolding (`[25]HE__H[25]`):**
-  `GTVEKDSQIPPERLKCSVCKPHGMW` **`HERYH`** `CDNSSCRACNARKAPHVREQECGPR` *(flanked by `CSVC`/`CDNSSC` cysteines)*
-- **Property steering (`80` AA):**
-  `GRAVY +1.20` → realized `+1.200`; `GRAVY -1.00, pI 4.5` → realized `-1.01, pI 4.0`
+  `GTVEKDSQIPPERLKCSVCKPHGMW` **`HERYH`** `CDNSSCRACNARKAPHVREQECGPR` *(flanked by `CSVC` / `CDNSSC` cysteines)*
+- **Property steering (`80` residues):**
+  `GRAVY +1.20` → `+1.200` · `GRAVY -1.00, pI 4.5` → `-1.01, pI 4.0`
 
 ## Architecture
 
-- **`ProteinFeaturizer`:** 24-token AA vocabulary, sinusoidal time embeddings, 6 continuous physicochemical properties with observation masks, and categorical superkingdom / Top-256 Pfam embeddings with CFG dropout.
-- **`DiT1DTrunk`:** 12-layer domain-agnostic 1D Diffusion Transformer with Pre-RMSNorm, QK-RMSNorm, 1D RoPE, AdaLN-Single, SwiGLU, and static length buckets.
-- **`ProteinDiffusionHead` & Diffusion Loop:** Exact continuous-time absorbing-state MDLM (SUBS) with `Ancestral` (default) and `ReMDM-cap` reverse samplers, log-prob CFG, and a unified prompt DSL. See [`docs/architecture.md`](docs/architecture.md) for formulas and hyperparameters.
+- **Conditioning & embeddings:** 24-token amino acid vocabulary, sinusoidal diffusion-time embeddings, 6 continuous physicochemical properties, and categorical superkingdom / top-256 Pfam embeddings trained for classifier-free guidance.
+- **Backbone:** 12-layer Diffusion Transformer (DiT) with Pre-RMSNorm, QK-RMSNorm, RoPE, AdaLN-Single, and SwiGLU.
+- **Discrete diffusion:** Continuous-time absorbing-state MDLM (SUBS parameterization) with ancestral (default) and ReMDM-cap reverse samplers, log-probability CFG, and a unified prompt DSL for inpainting, scaffolding, and outpainting.
 
-## Training, Evaluation, and Data
+See [`docs/architecture.md`](docs/architecture.md) for equations, hyperparameters, and module details.
 
-Install full extras (`uv sync --extra eval --extra data --extra docs`) to prepare Swiss-Prot splits, train locally, or run Tier 2/3 evaluation (see [`deploy/README.md`](deploy/README.md) for Vertex AI Spot GPU training):
+## Training and Evaluation
+
+Install the full extras (`uv sync --extra eval --extra data --extra docs`) to build Swiss-Prot splits, train from scratch, or run the evaluation suite (see [`deploy/README.md`](deploy/README.md) for cloud GPU training):
 
 ```bash
 uv run python data/prepare_swissprot.py --output-dir data --threads 8
@@ -95,9 +98,9 @@ uv run tinyprot-train --output-dir runs/base
 uv run tinyprot-eval --checkpoint-dir runs/base --split TEST --checkpoint-name BEST
 ```
 
-## Documentation and Development
+## Documentation
 
-Run `make check` for formatting, linting, type checks, tests, and strict docs build, or `uv run mkdocs serve` to preview the documentation site locally.
+Run `make check` (see [`Makefile`](Makefile)) for formatting, linting, type checks, tests, and docs builds, or `uv run mkdocs serve` to preview the documentation site locally.
 
 - **Guides:** [Architecture](docs/architecture.md) · [Data & Conditioning](docs/data.md) · [CLI & Evaluation](docs/cli.md) · [Cloud Training](deploy/README.md)
-- **Package READMEs:** [`tinyprot`](src/tinyprot/README.md) · [`data`](src/tinyprot/data/README.md) · [`model`](src/tinyprot/model/README.md) · [`diffusion`](src/tinyprot/diffusion/README.md) · [`training`](src/tinyprot/training/README.md) · [`data/`](data/README.md) · [`deploy/`](deploy/README.md)
+- **Packages:** [`tinyprot`](src/tinyprot/README.md) · [`tinyprot.data`](src/tinyprot/data/README.md) · [`tinyprot.model`](src/tinyprot/model/README.md) · [`tinyprot.diffusion`](src/tinyprot/diffusion/README.md) · [`tinyprot.training`](src/tinyprot/training/README.md) · [`data/`](data/README.md)
