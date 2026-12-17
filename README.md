@@ -61,7 +61,7 @@ Evaluated on the homology-free 30%-ID Swiss-Prot `TEST` split (`N = 3,021`). Ful
 
 | Benchmark | `base-v0.1.0` (`TEST`) |
 | :--- | :--- |
-| **Model & Cost** | `41.45M` params, `35k` steps on Swiss-Prot (`~$3.85` on 1× Spot A100) |
+| **Model** | `41.45M` params, `35k` steps on Swiss-Prot |
 | **Perplexity (`TEST`, `N = 3,021`)** | `15.1` cond / `16.2` uncond *(vs. `18.2` unigram)* |
 | **Property Steering** | `R² = 0.99` across 5 physicochemical properties (`GRAVY MAE 0.02`, `pI MAE 0.25`) |
 | **Motif & Span Editing** | `100%` clamp integrity, `50%` Pfam retention on 30% masked spans |
