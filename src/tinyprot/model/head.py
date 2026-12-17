@@ -27,7 +27,7 @@ class ProteinDiffusionHead(nn.Module):
         h: jt.Float[jt.Array, "batch seq hidden_dim"],
         c: jt.Float[jt.Array, "batch hidden_dim"],
     ) -> jt.Float[jt.Array, "batch seq 20"]:
-        """Projects trunk hidden states ``h`` conditioned on ``c`` to ``float32`` AA logits."""
+        """Projects trunk hidden states ``h`` conditioned on ``c`` to 20-AA logits."""
         mod = nn.Dense(
             2 * self.hidden_dim,
             kernel_init=nn.initializers.zeros,

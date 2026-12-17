@@ -10,6 +10,7 @@ import tempfile
 from typing import Final
 
 import httpx
+import immutabledict
 import numpy as np
 import pandas as pd
 import rich.progress
@@ -17,33 +18,35 @@ import rich.progress
 from tinyprot import config
 from tinyprot.data import properties, vocab
 
-SWISSPROT_STREAM_URL: Final[str] = (
+SWISSPROT_STREAM_URL: Final = (
     "https://rest.uniprot.org/uniprotkb/stream"
     "?query=reviewed:true&format=tsv&fields=accession,sequence,fragment,lineage,xref_pfam"
 )
-DEFAULT_HTTP_TIMEOUT: Final[float] = 60.0
-_DOWNLOAD_CHUNK_BYTES: Final[int] = 65_536
+DEFAULT_HTTP_TIMEOUT: Final = 60.0
+_DOWNLOAD_CHUNK_BYTES: Final = 65_536
 
-_COLUMN_ALIASES: Final[dict[str, str]] = {
-    "entry": "accession",
-    "accession": "accession",
-    "sequence": "sequence",
-    "fragment": "fragment",
-    "taxonomic lineage": "lineage",
-    "lineage": "lineage",
-    "pfam": "xref_pfam",
-    "xref_pfam": "xref_pfam",
-}
-_REQUIRED_CLEAN_COLUMNS: Final[tuple[str, ...]] = ("accession", "sequence")
-_CLEANED_COLUMNS: Final[tuple[str, ...]] = (
+_COLUMN_ALIASES: Final = immutabledict.immutabledict(
+    {
+        "entry": "accession",
+        "accession": "accession",
+        "sequence": "sequence",
+        "fragment": "fragment",
+        "taxonomic lineage": "lineage",
+        "lineage": "lineage",
+        "pfam": "xref_pfam",
+        "xref_pfam": "xref_pfam",
+    }
+)
+_REQUIRED_CLEAN_COLUMNS: Final = ("accession", "sequence")
+_CLEANED_COLUMNS: Final = (
     "accession",
     "sequence",
     "superkingdom_id",
     "all_pfam_ids",
 )
-_FALSY_FRAGMENT_VALUES: Final[frozenset[str]] = frozenset({"", "false", "0", "no", "none", "nan"})
-_PFAM_PATTERN: Final[re.Pattern[str]] = re.compile(r"^PF\d+$")
-_LINEAGE_RANK_SUFFIX: Final[re.Pattern[str]] = re.compile(r"\s*\([^)]*\)\s*$")
+_FALSY_FRAGMENT_VALUES: Final = frozenset({"", "false", "0", "no", "none", "nan"})
+_PFAM_PATTERN: Final = re.compile(r"^PF\d+$")
+_LINEAGE_RANK_SUFFIX: Final = re.compile(r"\s*\([^)]*\)\s*$")
 
 
 def download_swissprot_tsv(
@@ -101,7 +104,7 @@ def download_swissprot_tsv(
 
 
 def _is_missing(value: object) -> bool:
-    """Returns whether a tabular cell represents a missing value (None, pd.NA, or NaN)."""
+    """Returns whether a cell represents a missing value (None, pd.NA, or NaN)."""
     if value is None or value is pd.NA:
         return True
     return isinstance(value, (float, np.floating)) and math.isnan(float(value))
@@ -119,7 +122,7 @@ def _is_fragment(value: object) -> bool:
 
 
 def parse_lineage_superkingdom(lineage: object) -> int:
-    """Extracts the ``Superkingdom`` ID from a UniProt taxonomic lineage string."""
+    """Extracts the ``Superkingdom`` ID from a UniProt lineage string."""
     if _is_missing(lineage):
         return int(properties.Superkingdom.NULL)
     text = str(lineage).strip()
@@ -134,10 +137,10 @@ def parse_lineage_superkingdom(lineage: object) -> int:
     return int(properties.Superkingdom.NULL)
 
 
-def parse_pfam_ids(raw_pfam: object) -> list[str]:
-    """Parses semicolon-delimited Pfam accessions into a sorted unique list."""
+def parse_pfam_ids(raw_pfam: object) -> tuple[str, ...]:
+    """Parses semicolon-delimited Pfam accessions into a sorted unique tuple."""
     if _is_missing(raw_pfam):
-        return []
+        return ()
     if isinstance(raw_pfam, (list, tuple, np.ndarray)):
         raw_tokens = [str(item) for item in raw_pfam if not _is_missing(item)]
     else:
@@ -148,11 +151,11 @@ def parse_pfam_ids(raw_pfam: object) -> list[str]:
         for token in raw_tokens
         if (cleaned := token.strip().upper()) and _PFAM_PATTERN.match(cleaned)
     }
-    return sorted(pfams)
+    return tuple(sorted(pfams))
 
 
 def _normalize_input_columns(frame: pd.DataFrame) -> pd.DataFrame:
-    """Normalizes UniProt TSV headers or API field names to canonical column names."""
+    """Normalizes UniProt TSV headers or field names to canonical column names."""
     sources_by_canonical: dict[str, list[str]] = collections.defaultdict(list)
     rename_map: dict[str, str] = {}
     for col in frame.columns:
@@ -187,8 +190,8 @@ def _parse_clean_row(
     *,
     min_seq_len: int,
     max_seq_len: int,
-) -> tuple[str, str, int, list[str]] | None:
-    """Validates and parses one raw Swiss-Prot row, returning ``None`` if filtered out."""
+) -> tuple[str, str, int, tuple[str, ...]] | None:
+    """Validates and parses one raw Swiss-Prot row, or returns ``None`` if filtered."""
     if _is_fragment(raw_frag) or _is_missing(raw_acc) or _is_missing(raw_seq):
         return None
 
@@ -208,7 +211,7 @@ def clean_swissprot_table(
     min_seq_len: int = config.DEFAULT_DATA_CONFIG.min_seq_len,
     max_seq_len: int = config.DEFAULT_DATA_CONFIG.max_seq_len,
 ) -> pd.DataFrame:
-    """Filters fragments, non-canonical or out-of-range sequences, and exact duplicates.
+    """Filters fragments, invalid/out-of-range sequences, and exact duplicates.
 
     When multiple accessions share an identical sequence, keeps the entry with
     the largest number of Pfam annotations, breaking ties by lexicographically
@@ -236,7 +239,7 @@ def clean_swissprot_table(
         normalized["xref_pfam"].tolist() if "xref_pfam" in normalized else [None] * num_rows
     )
 
-    best_by_seq: dict[str, tuple[str, int, list[str]]] = {}
+    best_by_seq: dict[str, tuple[str, int, tuple[str, ...]]] = {}
     for raw_acc, raw_seq, raw_frag, raw_lin, raw_pfam in zip(
         normalized["accession"].tolist(),
         normalized["sequence"].tolist(),
@@ -266,7 +269,7 @@ def clean_swissprot_table(
             "accession": acc,
             "sequence": seq,
             "superkingdom_id": sk_id,
-            "all_pfam_ids": pfams,
+            "all_pfam_ids": list(pfams),
         }
         for seq, (acc, sk_id, pfams) in best_by_seq.items()
     ]

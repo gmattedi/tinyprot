@@ -11,7 +11,7 @@ import pydantic
 
 from tinyprot.data import vocab
 
-CONT_PROPERTY_NAMES: Final[tuple[str, ...]] = (
+CONT_PROPERTY_NAMES: Final = (
     "log_length",
     "net_charge_per_res",
     "gravy",
@@ -19,12 +19,12 @@ CONT_PROPERTY_NAMES: Final[tuple[str, ...]] = (
     "aromaticity",
     "frac_charged",
 )
-NUM_CONT_PROPERTIES: Final[int] = len(CONT_PROPERTY_NAMES)
+NUM_CONT_PROPERTIES: Final = len(CONT_PROPERTY_NAMES)
 
 # Standard side-chain and terminal pKa constants for Henderson-Hasselbalch charge.
-N_TERM_PKA: Final[float] = 8.6
-C_TERM_PKA: Final[float] = 3.6
-ACIDIC_PKAS: Final[immutabledict.immutabledict[str, float]] = immutabledict.immutabledict(
+N_TERM_PKA: Final = 8.6
+C_TERM_PKA: Final = 3.6
+ACIDIC_PKAS: Final = immutabledict.immutabledict(
     {
         "D": 3.9,
         "E": 4.1,
@@ -32,7 +32,7 @@ ACIDIC_PKAS: Final[immutabledict.immutabledict[str, float]] = immutabledict.immu
         "Y": 10.1,
     }
 )
-BASIC_PKAS: Final[immutabledict.immutabledict[str, float]] = immutabledict.immutabledict(
+BASIC_PKAS: Final = immutabledict.immutabledict(
     {
         "H": 6.0,
         "K": 10.8,
@@ -41,7 +41,7 @@ BASIC_PKAS: Final[immutabledict.immutabledict[str, float]] = immutabledict.immut
 )
 
 # Kyte & Doolittle (1982) hydropathy index for the 20 canonical amino acids.
-KYTE_DOOLITTLE: Final[immutabledict.immutabledict[str, float]] = immutabledict.immutabledict(
+KYTE_DOOLITTLE: Final = immutabledict.immutabledict(
     {
         "A": 1.8,
         "C": 2.5,
@@ -66,12 +66,12 @@ KYTE_DOOLITTLE: Final[immutabledict.immutabledict[str, float]] = immutabledict.i
     }
 )
 
-AROMATIC_AAS: Final[frozenset[str]] = frozenset({"F", "W", "Y"})
-CHARGED_AAS: Final[frozenset[str]] = frozenset({"D", "E", "K", "R"})
-PHYSIOLOGICAL_PH: Final[float] = 7.4
-_PI_MIN_PH: Final[float] = 0.0
-_PI_MAX_PH: Final[float] = 14.0
-_PI_TOL: Final[float] = 1e-4
+AROMATIC_AAS: Final = frozenset({"F", "W", "Y"})
+CHARGED_AAS: Final = frozenset({"D", "E", "K", "R"})
+PHYSIOLOGICAL_PH: Final = 7.4
+_PI_MIN_PH: Final = 0.0
+_PI_MAX_PH: Final = 14.0
+_PI_TOL: Final = 1e-4
 
 
 class Superkingdom(enum.IntEnum):
@@ -84,20 +84,18 @@ class Superkingdom(enum.IntEnum):
     VIRUSES = 4
 
 
-_SUPERKINGDOM_BY_NAME: Final[immutabledict.immutabledict[str, Superkingdom]] = (
-    immutabledict.immutabledict(
-        {
-            "bacteria": Superkingdom.BACTERIA,
-            "archaea": Superkingdom.ARCHAEA,
-            "eukaryota": Superkingdom.EUKARYOTA,
-            "viruses": Superkingdom.VIRUSES,
-        }
-    )
+_SUPERKINGDOM_BY_NAME: Final = immutabledict.immutabledict(
+    {
+        "bacteria": Superkingdom.BACTERIA,
+        "archaea": Superkingdom.ARCHAEA,
+        "eukaryota": Superkingdom.EUKARYOTA,
+        "viruses": Superkingdom.VIRUSES,
+    }
 )
 
 
 def parse_superkingdom(label: str | None) -> int:
-    """Maps a superkingdom name to its integer ID, defaulting unknown values to ``NULL``."""
+    """Maps a superkingdom name to its ID, defaulting unknown values to ``NULL``."""
     if label is None:
         return int(Superkingdom.NULL)
     normalized = label.strip().lower()
@@ -147,7 +145,7 @@ def net_charge(seq: str, ph: float = PHYSIOLOGICAL_PH) -> float:
 
 
 def _isoelectric_point_from_counts(counts: collections.Counter[str]) -> float:
-    """Finds the root of ``net_charge(seq, pH) == 0`` on ``[0.0, 14.0]`` via bisection."""
+    """Finds ``net_charge(seq, pH) == 0`` on ``[0.0, 14.0]`` via bisection."""
     lo = _PI_MIN_PH
     hi = _PI_MAX_PH
     while hi - lo > _PI_TOL:
@@ -159,14 +157,14 @@ def _isoelectric_point_from_counts(counts: collections.Counter[str]) -> float:
     return 0.5 * (lo + hi)
 
 
-def compute_properties_dict(seq: str) -> dict[str, float]:
-    """Computes all six continuous physicochemical properties as a named dict.
+def compute_properties_dict(seq: str) -> immutabledict.immutabledict[str, float]:
+    """Computes all six continuous physicochemical properties as a mapping.
 
     Args:
         seq: Canonical uppercase protein sequence.
 
     Returns:
-        Dictionary mapping each name in ``CONT_PROPERTY_NAMES`` to its float value.
+        Immutable mapping from each name in ``CONT_PROPERTY_NAMES`` to its float value.
     """
     _validate_sequence(seq)
     length = len(seq)
@@ -178,14 +176,16 @@ def compute_properties_dict(seq: str) -> dict[str, float]:
     aromaticity = sum(counts[aa] for aa in AROMATIC_AAS) / length
     frac_charged = sum(counts[aa] for aa in CHARGED_AAS) / length
 
-    return {
-        "log_length": math.log(length),
-        "net_charge_per_res": charge_at_74 / length,
-        "gravy": gravy,
-        "isoelectric_point": pi,
-        "aromaticity": aromaticity,
-        "frac_charged": frac_charged,
-    }
+    return immutabledict.immutabledict(
+        {
+            "log_length": math.log(length),
+            "net_charge_per_res": charge_at_74 / length,
+            "gravy": gravy,
+            "isoelectric_point": pi,
+            "aromaticity": aromaticity,
+            "frac_charged": frac_charged,
+        }
+    )
 
 
 def compute_properties(seq: str) -> np.ndarray:

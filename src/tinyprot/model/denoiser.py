@@ -15,7 +15,7 @@ from tinyprot.model import featurizer, head, trunk
 
 
 class ProteinDenoiser(nn.Module):
-    """Full discrete diffusion denoiser mapping noised tokens and conditions to AA logits.
+    """Full discrete diffusion denoiser mapping tokens and conditions to logits.
 
     Attributes:
         config: Frozen model configuration for featurizer and trunk.
@@ -99,7 +99,18 @@ def init_batch(
     protein_batch: batch.ProteinBatch,
     t: jt.Float[jt.Array, "batch"] | None = None,
 ) -> flax_typing.VariableDict:
-    """Initializes ``denoiser`` variables from a collated ``ProteinBatch``."""
+    """Initializes ``denoiser`` variables from a collated ``ProteinBatch``.
+
+    Args:
+        denoiser: Configured ``ProteinDenoiser`` module.
+        rng: JAX PRNG key for parameter initialization.
+        protein_batch: Collated protein batch providing input shapes and masks.
+        t: Optional continuous diffusion timesteps in ``[0, 1]`` per batch
+            example; defaults to ``0.5`` for every example when ``None``.
+
+    Returns:
+        Initialized Flax variable dictionary (e.g. ``{"params": params}``).
+    """
     t_vals = jnp.full((protein_batch.tokens.shape[0],), 0.5, dtype=jnp.float32) if t is None else t
     return denoiser.init(
         rng,

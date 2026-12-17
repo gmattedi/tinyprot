@@ -30,5 +30,6 @@ def perturb_zero_leaves(
         for leaf, k in zip(leaves, keys, strict=True)
     ]
     result = jax.tree_util.tree_unflatten(treedef, perturbed)
-    assert isinstance(result, Mapping)
+    if not isinstance(result, Mapping):
+        raise TypeError(f"Expected Mapping after unflattening params, got {type(result).__name__}.")
     return {str(k): v for k, v in result.items()}

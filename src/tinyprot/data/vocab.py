@@ -5,19 +5,17 @@ from typing import Final
 import immutabledict
 import numpy as np
 
-AMINO_ACIDS: Final[str] = "ACDEFGHIKLMNPQRSTVWY"
-NUM_AA: Final[int] = len(AMINO_ACIDS)
-MASK_ID: Final[int] = 20
-PAD_ID: Final[int] = 21
-BOS_ID: Final[int] = 22
-EOS_ID: Final[int] = 23
-VOCAB_SIZE: Final[int] = 24
+AMINO_ACIDS: Final = "ACDEFGHIKLMNPQRSTVWY"
+NUM_AA: Final = len(AMINO_ACIDS)
+MASK_ID: Final = 20
+PAD_ID: Final = 21
+BOS_ID: Final = 22
+EOS_ID: Final = 23
+VOCAB_SIZE: Final = 24
 
-AA_TO_ID: Final[immutabledict.immutabledict[str, int]] = immutabledict.immutabledict(
-    {aa: idx for idx, aa in enumerate(AMINO_ACIDS)}
-)
-ID_TO_AA: Final[tuple[str, ...]] = tuple(AMINO_ACIDS)
-_SPECIAL_SKIP_IDS: Final[frozenset[int]] = frozenset({PAD_ID, BOS_ID, EOS_ID})
+AA_TO_ID: Final = immutabledict.immutabledict({aa: idx for idx, aa in enumerate(AMINO_ACIDS)})
+ID_TO_AA: Final = tuple(AMINO_ACIDS)
+_SPECIAL_SKIP_IDS: Final = frozenset({PAD_ID, BOS_ID, EOS_ID})
 
 
 def is_canonical_sequence(seq: str) -> bool:

@@ -15,15 +15,15 @@ import pyhmmer
 
 from tinyprot.data import _swissprot_clean, _swissprot_split
 
-DEFAULT_LEAKAGE_MIN_IDENTITY: Final[float] = 0.30
-DEFAULT_LEAKAGE_MIN_COVERAGE: Final[float] = 0.80
+DEFAULT_LEAKAGE_MIN_IDENTITY: Final = 0.30
+DEFAULT_LEAKAGE_MIN_COVERAGE: Final = 0.80
 
-_PHMMER_EVALUE: Final[float] = 10.0
-_MMSEQS_AUDIT_SENSITIVITY: Final[float] = 7.5
-_MMSEQS_AUDIT_EVALUE: Final[str] = "1e-3"
-_MMSEQS_AUDIT_FORMAT_OUTPUT: Final[str] = "query,target,fident,alnlen,qlen,tlen,qcov,tcov,evalue"
-_MIN_MMSEQS_HITS_COLS: Final[int] = 9
-_MMSEQS_AUDIT_MISSING_MSG: Final[str] = (
+_PHMMER_EVALUE: Final = 10.0
+_MMSEQS_AUDIT_SENSITIVITY: Final = 7.5
+_MMSEQS_AUDIT_EVALUE: Final = "1e-3"
+_MMSEQS_AUDIT_FORMAT_OUTPUT: Final = "query,target,fident,alnlen,qlen,tlen,qcov,tcov,evalue"
+_MIN_MMSEQS_HITS_COLS: Final = 9
+_MMSEQS_AUDIT_MISSING_MSG: Final = (
     "MMseqs2 ('mmseqs') was not found on PATH for leakage auditing. Install MMseqs2 "
     "or pass --leakage-audit-backend pyhmmer."
 )
@@ -32,9 +32,9 @@ _MMSEQS_AUDIT_MISSING_MSG: Final[str] = (
 class LeakageAuditBackend(enum.StrEnum):
     """Search backend used for post-split train-vs-eval leakage auditing."""
 
-    AUTO = "auto"
-    MMSEQS = "mmseqs"
-    PYHMMER = "pyhmmer"
+    AUTO = enum.auto()
+    MMSEQS = enum.auto()
+    PYHMMER = enum.auto()
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -47,7 +47,7 @@ class LeakageAuditResult:
 
 
 class _AlignmentLike(Protocol):
-    """Minimal alignment interface shared by ``pyhmmer.plan7.Alignment`` and test doubles."""
+    """Minimal alignment interface shared by pyhmmer and test doubles."""
 
     @property
     def hmm_length(self) -> int: ...
@@ -63,7 +63,7 @@ class _AlignmentLike(Protocol):
 
 
 def _alignment_identity_and_coverage(alignment: _AlignmentLike) -> tuple[float, float]:
-    """Computes alignment column identity and shorter-sequence coverage in ``[0, 1]``.
+    """Computes alignment column identity and shorter-sequence coverage.
 
     Uses ``len(alignment.hmm_sequence)`` (total alignment columns including gaps)
     rather than ``len(alignment)`` because ``pyhmmer``'s ``Alignment.__len__``
@@ -95,7 +95,7 @@ def _alignment_exceeds_leakage(
     min_identity: float,
     min_coverage: float,
 ) -> bool:
-    """Returns whether a local ``phmmer`` alignment crosses identity and coverage cutoffs."""
+    """Returns whether a local alignment crosses identity and coverage cutoffs."""
     identity, coverage = _alignment_identity_and_coverage(alignment)
     return identity >= min_identity and coverage >= min_coverage
 
@@ -109,10 +109,10 @@ def _find_leaking_accessions(
     min_identity: float,
     min_coverage: float,
     threads: int,
-) -> set[str]:
-    """Identifies held-out accessions with a leaking local hit in ``train_block``."""
+) -> frozenset[str]:
+    """Finds held-out accessions with a leaking local hit in ``train_block``."""
     if held_out.empty or len(train_block) == 0:
-        return set()
+        return frozenset()
 
     leaking: set[str] = set()
     queries: list[pyhmmer.easel.DigitalSequence] = []
@@ -126,7 +126,7 @@ def _find_leaking_accessions(
         )
 
     if not queries:
-        return leaking
+        return frozenset(leaking)
 
     for top_hits in pyhmmer.hmmer.phmmer(
         queries,
@@ -148,11 +148,11 @@ def _find_leaking_accessions(
             ):
                 leaking.add(query_name)
                 break
-    return leaking
+    return frozenset(leaking)
 
 
 def _resolve_leakage_backend(backend: LeakageAuditBackend) -> LeakageAuditBackend:
-    """Resolves ``AUTO`` to ``MMSEQS`` when ``mmseqs`` is on PATH, else ``PYHMMER``."""
+    """Resolves ``AUTO`` to ``MMSEQS`` if ``mmseqs`` is on PATH, else ``PYHMMER``."""
     if backend is LeakageAuditBackend.AUTO:
         return (
             LeakageAuditBackend.MMSEQS
@@ -179,7 +179,7 @@ def _parse_mmseqs_leakage_hits(
     *,
     min_identity: float,
     min_coverage: float,
-) -> set[str]:
+) -> frozenset[str]:
     """Parses MMseqs2 ``easy-search`` TSV hits exceeding leakage cutoffs."""
     leaking: set[str] = set()
     with hits_tsv.open("r", encoding="utf-8") as handle:
@@ -197,7 +197,7 @@ def _parse_mmseqs_leakage_hits(
             fident, qcov, tcov = float(parts[2]), float(parts[6]), float(parts[7])
             if fident >= min_identity and max(qcov, tcov) >= min_coverage:
                 leaking.add(parts[0].strip())
-    return leaking
+    return frozenset(leaking)
 
 
 def _run_mmseqs_leakage_search(
@@ -211,8 +211,8 @@ def _run_mmseqs_leakage_search(
     min_identity: float,
     min_coverage: float,
     threads: int,
-) -> set[str]:
-    """Runs ``mmseqs easy-search`` on held-out queries against ``train`` and parses leaks."""
+) -> frozenset[str]:
+    """Runs ``mmseqs easy-search`` against ``train`` and parses leaking hits."""
     train_fasta = _swissprot_clean.write_fasta(
         train_accessions, train_sequences, audit_dir / "train.fasta"
     )
@@ -262,8 +262,8 @@ def _find_leaking_accessions_mmseqs(
     min_coverage: float,
     threads: int,
     work_dir: pathlib.Path | None,
-) -> tuple[set[str], set[str]]:
-    """Identifies leaking ``val`` and ``test`` accessions via ``mmseqs easy-search``."""
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Finds leaking ``val`` and ``test`` accessions via ``mmseqs easy-search``."""
     mmseqs_bin = _swissprot_split.require_mmseqs_bin(_MMSEQS_AUDIT_MISSING_MSG)
     val_accs = [str(acc) for acc in splits.val["accession"].tolist()]
     val_seqs = [str(seq) for seq in splits.val["sequence"].tolist()]
@@ -298,7 +298,7 @@ def _find_leaking_accessions_mmseqs(
                     threads=threads,
                 )
             )
-    return leaking & set(val_accs), leaking & set(test_accs)
+    return frozenset(leaking.intersection(val_accs)), frozenset(leaking.intersection(test_accs))
 
 
 def _find_leaking_accessions_pyhmmer(
@@ -310,8 +310,8 @@ def _find_leaking_accessions_pyhmmer(
     min_identity: float,
     min_coverage: float,
     threads: int,
-) -> tuple[set[str], set[str]]:
-    """Identifies leaking ``val`` and ``test`` accessions via ``pyhmmer.hmmer.phmmer``."""
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Finds leaking ``val`` and ``test`` accessions via ``pyhmmer.hmmer.phmmer``."""
     alphabet: pyhmmer.easel.Alphabet = pyhmmer.easel.Alphabet.amino()
     train_block: pyhmmer.easel.DigitalSequenceBlock = pyhmmer.easel.DigitalSequenceBlock(
         alphabet,
@@ -339,6 +339,18 @@ def _find_leaking_accessions_pyhmmer(
         threads=threads,
     )
     return dropped_val, dropped_test
+
+
+def _drop_accessions(frame: pd.DataFrame, dropped: frozenset[str]) -> pd.DataFrame:
+    """Drops rows whose ``accession`` is in ``dropped`` and resets the index."""
+    out = (
+        frame.loc[~frame["accession"].isin(dropped)].reset_index(drop=True)
+        if dropped
+        else frame.reset_index(drop=True)
+    )
+    if not isinstance(out, pd.DataFrame):
+        raise TypeError(f"Expected DataFrame after filtering, got {type(out).__name__}.")
+    return out
 
 
 def audit_split_leakage(
@@ -401,20 +413,11 @@ def audit_split_leakage(
     else:
         raise ValueError(f"Unsupported leakage audit backend: {resolved_backend!r}.")
 
-    def _drop(frame: pd.DataFrame, dropped: set[str]) -> pd.DataFrame:
-        out = (
-            frame.loc[~frame["accession"].isin(dropped)].reset_index(drop=True)
-            if dropped
-            else frame.reset_index(drop=True)
-        )
-        assert isinstance(out, pd.DataFrame)
-        return out
-
     return LeakageAuditResult(
         splits=_swissprot_split.SplitTables(
             train=splits.train.reset_index(drop=True),
-            val=_drop(splits.val, dropped_val),
-            test=_drop(splits.test, dropped_test),
+            val=_drop_accessions(splits.val, dropped_val),
+            test=_drop_accessions(splits.test, dropped_test),
         ),
         dropped_val=tuple(sorted(dropped_val)),
         dropped_test=tuple(sorted(dropped_test)),

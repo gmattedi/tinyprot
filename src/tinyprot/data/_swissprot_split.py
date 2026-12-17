@@ -9,21 +9,22 @@ import shutil
 import subprocess
 from typing import Final
 
+import immutabledict
 import numpy as np
 import pandas as pd
 
 from tinyprot import config
 from tinyprot.data import batch
 
-DEFAULT_MIN_SEQ_ID: Final[float] = 0.30
-DEFAULT_COVERAGE: Final[float] = 0.80
-DEFAULT_COV_MODE: Final[int] = 1
-DEFAULT_VAL_SIZE: Final[int] = 4_000
-DEFAULT_TEST_SIZE: Final[int] = 4_000
-DEFAULT_THREADS: Final[int] = 4
+DEFAULT_MIN_SEQ_ID: Final = 0.30
+DEFAULT_COVERAGE: Final = 0.80
+DEFAULT_COV_MODE: Final = 1
+DEFAULT_VAL_SIZE: Final = 4_000
+DEFAULT_TEST_SIZE: Final = 4_000
+DEFAULT_THREADS: Final = 4
 
-_MIN_CLUSTER_TSV_COLS: Final[int] = 2
-_SPLIT_COLUMNS: Final[tuple[str, ...]] = (
+_MIN_CLUSTER_TSV_COLS: Final = 2
+_SPLIT_COLUMNS: Final = (
     "accession",
     "sequence",
     "superkingdom_id",
@@ -31,7 +32,7 @@ _SPLIT_COLUMNS: Final[tuple[str, ...]] = (
     "cluster_id",
     "cluster_size",
 )
-_MMSEQS_CLUSTER_MISSING_MSG: Final[str] = (
+_MMSEQS_CLUSTER_MISSING_MSG: Final = (
     "MMseqs2 ('mmseqs') was not found on PATH. Install it via:\n"
     "  - conda/mamba: conda install -c bioconda mmseqs2\n"
     "  - Homebrew:    brew install mmseqs2\n"
@@ -68,13 +69,13 @@ def require_mmseqs_bin(error_message: str) -> str:
 
 
 def run_mmseqs(
-    cmd: list[str],
+    cmd: Sequence[str],
     *,
     subcommand: str,
     expected_output: pathlib.Path,
     output_label: str,
 ) -> None:
-    """Executes an MMseqs2 subcommand and verifies its expected output file exists."""
+    """Runs an MMseqs2 subcommand and checks that its output file exists."""
     try:
         # Arguments are constructed strictly from validated local paths and numeric flags.
         subprocess.run(cmd, check=True)  # noqa: S603
@@ -86,14 +87,14 @@ def run_mmseqs(
         )
 
 
-def load_clusters_tsv(clusters_tsv: pathlib.Path) -> dict[str, str]:
+def load_clusters_tsv(clusters_tsv: pathlib.Path) -> immutabledict.immutabledict[str, str]:
     """Loads a 2-column ``(rep_accession, member_accession)`` cluster TSV.
 
     Args:
         clusters_tsv: Path to an MMseqs2 ``*_cluster.tsv`` (or compatible) file.
 
     Returns:
-        Dictionary mapping each ``member_accession`` to its ``rep_accession``.
+        Immutable mapping from each ``member_accession`` to its ``rep_accession``.
 
     Raises:
         ValueError: If a non-empty line is malformed or assigns conflicting
@@ -123,7 +124,7 @@ def load_clusters_tsv(clusters_tsv: pathlib.Path) -> dict[str, str]:
                     f"Conflicting clusters for member {member_acc!r}: {prev_rep!r} vs {rep_acc!r}."
                 )
             member_to_rep[member_acc] = rep_acc
-    return member_to_rep
+    return immutabledict.immutabledict(member_to_rep)
 
 
 def cluster_with_mmseqs(
@@ -134,7 +135,7 @@ def cluster_with_mmseqs(
     coverage: float = DEFAULT_COVERAGE,
     cov_mode: int = DEFAULT_COV_MODE,
     threads: int = DEFAULT_THREADS,
-) -> dict[str, str]:
+) -> immutabledict.immutabledict[str, str]:
     """Clusters protein sequences with ``mmseqs easy-cluster``.
 
     Args:
@@ -147,7 +148,7 @@ def cluster_with_mmseqs(
         threads: Number of CPU threads.
 
     Returns:
-        Dictionary mapping each ``member_accession`` to its cluster representative.
+        Immutable mapping from each ``member_accession`` to its cluster representative.
 
     Raises:
         RuntimeError: If the ``mmseqs`` binary is not on ``PATH`` or fails.
@@ -187,7 +188,7 @@ def _compute_stratum_allocations(
     sorted_keys: Sequence[tuple[int, int]],
     target_count: int,
     total_available: int,
-) -> dict[tuple[int, int], int]:
+) -> immutabledict.immutabledict[tuple[int, int], int]:
     """Computes largest-remainder proportional integer quotas across strata."""
     allocations: dict[tuple[int, int], int] = {}
     remainders: list[tuple[float, tuple[int, int]]] = []
@@ -203,28 +204,33 @@ def _compute_stratum_allocations(
     remainders.sort(key=lambda item: (-item[0], item[1]))
     for _, key in remainders[:leftover]:
         allocations[key] += 1
-    return allocations
+    return immutabledict.immutabledict(allocations)
 
 
 def _stratified_sample_clusters(
     strata_to_clusters: Mapping[tuple[int, int], Sequence[str]],
     target_count: int,
     rng: np.random.Generator,
-) -> tuple[set[str], dict[tuple[int, int], list[str]]]:
-    """Draws ``target_count`` clusters proportionally across strata without replacement."""
+) -> tuple[frozenset[str], immutabledict.immutabledict[tuple[int, int], tuple[str, ...]]]:
+    """Draws ``target_count`` clusters proportionally across strata."""
     total_available = sum(len(members) for members in strata_to_clusters.values())
     if target_count < 0 or target_count > total_available:
         raise ValueError(f"target_count ({target_count}) must be in [0, {total_available}].")
 
     sorted_keys = sorted(strata_to_clusters)
     if target_count == 0:
-        return set(), {key: sorted(strata_to_clusters[key]) for key in sorted_keys}
+        return (
+            frozenset(),
+            immutabledict.immutabledict(
+                {key: tuple(sorted(strata_to_clusters[key])) for key in sorted_keys}
+            ),
+        )
 
     allocations = _compute_stratum_allocations(
         strata_to_clusters, sorted_keys, target_count, total_available
     )
     selected: set[str] = set()
-    remaining: dict[tuple[int, int], list[str]] = {}
+    remaining: dict[tuple[int, int], tuple[str, ...]] = {}
     for key in sorted_keys:
         ordered = sorted(strata_to_clusters[key])
         if not ordered:
@@ -232,16 +238,16 @@ def _stratified_sample_clusters(
         alloc = allocations[key]
         perm = rng.permutation(len(ordered)).tolist()
         selected.update(ordered[int(idx)] for idx in perm[:alloc])
-        left = [ordered[int(idx)] for idx in perm[alloc:]]
+        left = tuple(ordered[int(idx)] for idx in perm[alloc:])
         if left:
             remaining[key] = left
-    return selected, remaining
+    return frozenset(selected), immutabledict.immutabledict(remaining)
 
 
 def _group_rows_by_cluster(
     cleaned: pd.DataFrame,
     member_to_rep: Mapping[str, str],
-) -> dict[str, list[_CleanedRow]]:
+) -> immutabledict.immutabledict[str, tuple[_CleanedRow, ...]]:
     """Groups cleaned sequence rows by their cluster representative ID."""
     clusters: dict[str, list[_CleanedRow]] = collections.defaultdict(list)
     missing_accessions: list[str] = []
@@ -272,11 +278,11 @@ def _group_rows_by_cluster(
             f"{len(missing_accessions)} cleaned accession(s) missing from cluster mapping "
             f"(first few: {preview})."
         )
-    return clusters
+    return immutabledict.immutabledict({cid: tuple(rows) for cid, rows in clusters.items()})
 
 
 def _select_cluster_rep(cluster_id: str, members: Sequence[_CleanedRow]) -> _CleanedRow:
-    """Returns the representative row for ``cluster_id``, falling back deterministically."""
+    """Returns the representative row for ``cluster_id``."""
     for member in members:
         if member.accession == cluster_id:
             return member
@@ -284,7 +290,7 @@ def _select_cluster_rep(cluster_id: str, members: Sequence[_CleanedRow]) -> _Cle
 
 
 def _rows_to_split_frame(items: Sequence[tuple[_CleanedRow, str, int]]) -> pd.DataFrame:
-    """Builds an accession-sorted split DataFrame from ``(row, cluster_id, cluster_size)`` items."""
+    """Builds an accession-sorted split DataFrame from grouped cluster rows."""
     if not items:
         return pd.DataFrame(columns=list(_SPLIT_COLUMNS))
     ordered = sorted(items, key=lambda item: item[0].accession)
@@ -312,7 +318,7 @@ def build_splits(
     test_size: int = DEFAULT_TEST_SIZE,
     seed: int = 0,
 ) -> SplitTables:
-    """Constructs homology-free stratified ``train``, ``val``, and ``test`` splits.
+    """Constructs homology-free stratified train, val, and test splits.
 
     Each cluster is stratified by ``(length_bucket, superkingdom_id)`` of its
     representative sequence. ``val`` and ``test`` receive 1 representative per

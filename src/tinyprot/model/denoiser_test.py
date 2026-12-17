@@ -50,15 +50,6 @@ def _make_batch(pad_len: int) -> batch.ProteinBatch:
     return batch.collate_examples(examples, pad_len=pad_len)
 
 
-def _init_denoiser(
-    model: denoiser.ProteinDenoiser,
-    key: jax.Array,
-    pb: batch.ProteinBatch,
-    t: jax.Array,
-) -> Mapping[str, Any]:
-    return denoiser.init_batch(model, key, pb, t)
-
-
 def _residue_nll_loss(
     model: denoiser.ProteinDenoiser,
     params: Mapping[str, object],
@@ -86,7 +77,7 @@ def test_denoiser_shapes_dtypes_and_forward_batch(*, use_bf16: bool):
     protein_batch = _make_batch(pad_len=16)
     t = jnp.array([0.25, 0.75], dtype=jnp.float32)
 
-    variables = _init_denoiser(model, jax.random.PRNGKey(0), protein_batch, t)
+    variables = denoiser.init_batch(model, jax.random.PRNGKey(0), protein_batch, t)
     assert all(leaf.dtype == jnp.float32 for leaf in jax.tree_util.tree_leaves(variables["params"]))
 
     logits = denoiser.forward_batch(model, variables, protein_batch, t)
@@ -104,7 +95,7 @@ def test_denoiser_pad_invariance_mutated_tokens_and_bucket_length():
     batch16, batch32 = _make_batch(pad_len=16), _make_batch(pad_len=32)
     t = jnp.array([0.3, 0.7], dtype=jnp.float32)
 
-    variables = _init_denoiser(model, jax.random.PRNGKey(1), batch16, t)
+    variables = denoiser.init_batch(model, jax.random.PRNGKey(1), batch16, t)
     active_vars = {
         "params": _test_utils.perturb_zero_leaves(variables["params"], jax.random.PRNGKey(2))
     }
@@ -140,7 +131,7 @@ def test_denoiser_cfg_null_vs_zero_separation_and_training_flag():
         zero_obs, cond_cont_mask=jnp.zeros_like(protein_batch.cond_cont_mask)
     )
 
-    variables = _init_denoiser(model, jax.random.PRNGKey(3), zero_obs, t)
+    variables = denoiser.init_batch(model, jax.random.PRNGKey(3), zero_obs, t)
     active_vars = {
         "params": _test_utils.perturb_zero_leaves(variables["params"], jax.random.PRNGKey(4))
     }
@@ -175,7 +166,7 @@ def test_denoiser_bf16_active_blocks_and_gradients():
     protein_batch = _make_batch(pad_len=16)
     t = jnp.array([0.25, 0.75], dtype=jnp.float32)
 
-    variables = _init_denoiser(model, jax.random.PRNGKey(20), protein_batch, t)
+    variables = denoiser.init_batch(model, jax.random.PRNGKey(20), protein_batch, t)
     active_params = _test_utils.perturb_zero_leaves(variables["params"], jax.random.PRNGKey(21))
 
     loss, grads = jax.jit(
@@ -190,7 +181,7 @@ def test_denoiser_identity_init_and_jit_value_and_grad():
     protein_batch = _make_batch(pad_len=16)
     t = jnp.array([0.2, 0.6], dtype=jnp.float32)
 
-    params = _init_denoiser(model, jax.random.PRNGKey(5), protein_batch, t)["params"]
+    params = denoiser.init_batch(model, jax.random.PRNGKey(5), protein_batch, t)["params"]
     assert isinstance(params, Mapping)
     assert np.all(np.asarray(params["trunk"]["adaln_proj"]["kernel"]) == 0.0)
     assert np.all(np.asarray(params["trunk"]["block_0"]["adaln_table"]) == 0.0)
@@ -230,8 +221,8 @@ def test_denoiser_v2_regularization_zero_new_params_and_stochastic_train(*, rema
     protein_batch = _make_batch(pad_len=16)
     t = jnp.array([0.25, 0.75], dtype=jnp.float32)
 
-    vars_plain = _init_denoiser(plain_model, jax.random.PRNGKey(70), protein_batch, t)
-    vars_reg = _init_denoiser(reg_model, jax.random.PRNGKey(70), protein_batch, t)
+    vars_plain = denoiser.init_batch(plain_model, jax.random.PRNGKey(70), protein_batch, t)
+    vars_reg = denoiser.init_batch(reg_model, jax.random.PRNGKey(70), protein_batch, t)
     assert jax.tree_util.tree_structure(vars_plain) == jax.tree_util.tree_structure(vars_reg)
     plain_count = sum(leaf.size for leaf in jax.tree_util.tree_leaves(vars_plain))
     reg_count = sum(leaf.size for leaf in jax.tree_util.tree_leaves(vars_reg))

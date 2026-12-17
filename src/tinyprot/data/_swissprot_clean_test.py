@@ -151,6 +151,19 @@ def test_clean_swissprot_table_validation(
         _swissprot_clean.clean_swissprot_table(frame, **kwargs)
 
 
+@pytest.mark.parametrize(
+    ("raw_pfam", "expected"),
+    (
+        (None, ()),
+        ("", ()),
+        ("PF00400; pf00069 ; invalid; PF00069;", ("PF00069", "PF00400")),
+        (["PF00100", None, "PF00010", "PF00100"], ("PF00010", "PF00100")),
+    ),
+)
+def test_parse_pfam_ids(raw_pfam: object, expected: tuple[str, ...]) -> None:
+    assert _swissprot_clean.parse_pfam_ids(raw_pfam) == expected
+
+
 def test_write_fasta(tmp_path: pathlib.Path) -> None:
     out = _swissprot_clean.write_fasta(["P1", "P2"], ["MKT", "ACDE"], tmp_path / "sub" / "seq.fa")
     assert out.read_text(encoding="utf-8") == ">P1\nMKT\n>P2\nACDE\n"
