@@ -27,17 +27,17 @@ from tinyprot.data import (
     properties,
 )
 
-SWISSPROT_STREAM_URL: Final[str] = _swissprot_clean.SWISSPROT_STREAM_URL
-DEFAULT_MIN_SEQ_ID: Final[float] = _swissprot_split.DEFAULT_MIN_SEQ_ID
-DEFAULT_COVERAGE: Final[float] = _swissprot_split.DEFAULT_COVERAGE
-DEFAULT_COV_MODE: Final[int] = _swissprot_split.DEFAULT_COV_MODE
-DEFAULT_VAL_SIZE: Final[int] = _swissprot_split.DEFAULT_VAL_SIZE
-DEFAULT_TEST_SIZE: Final[int] = _swissprot_split.DEFAULT_TEST_SIZE
-DEFAULT_NUM_FOLD_FAMILIES: Final[int] = 256
-DEFAULT_LEAKAGE_MIN_IDENTITY: Final[float] = _swissprot_audit.DEFAULT_LEAKAGE_MIN_IDENTITY
-DEFAULT_LEAKAGE_MIN_COVERAGE: Final[float] = _swissprot_audit.DEFAULT_LEAKAGE_MIN_COVERAGE
-DEFAULT_THREADS: Final[int] = _swissprot_split.DEFAULT_THREADS
-DEFAULT_HTTP_TIMEOUT: Final[float] = _swissprot_clean.DEFAULT_HTTP_TIMEOUT
+SWISSPROT_STREAM_URL: Final = _swissprot_clean.SWISSPROT_STREAM_URL
+DEFAULT_MIN_SEQ_ID: Final = _swissprot_split.DEFAULT_MIN_SEQ_ID
+DEFAULT_COVERAGE: Final = _swissprot_split.DEFAULT_COVERAGE
+DEFAULT_COV_MODE: Final = _swissprot_split.DEFAULT_COV_MODE
+DEFAULT_VAL_SIZE: Final = _swissprot_split.DEFAULT_VAL_SIZE
+DEFAULT_TEST_SIZE: Final = _swissprot_split.DEFAULT_TEST_SIZE
+DEFAULT_NUM_FOLD_FAMILIES: Final = 256
+DEFAULT_LEAKAGE_MIN_IDENTITY: Final = _swissprot_audit.DEFAULT_LEAKAGE_MIN_IDENTITY
+DEFAULT_LEAKAGE_MIN_COVERAGE: Final = _swissprot_audit.DEFAULT_LEAKAGE_MIN_COVERAGE
+DEFAULT_THREADS: Final = _swissprot_split.DEFAULT_THREADS
+DEFAULT_HTTP_TIMEOUT: Final = _swissprot_clean.DEFAULT_HTTP_TIMEOUT
 
 LeakageAuditBackend = _swissprot_audit.LeakageAuditBackend
 SplitTables = _swissprot_split.SplitTables
@@ -55,7 +55,7 @@ build_splits = _swissprot_split.build_splits
 
 audit_split_leakage = _swissprot_audit.audit_split_leakage
 
-_PARQUET_SCHEMA: Final[pa.Schema] = pa.schema(
+_PARQUET_SCHEMA: Final = pa.schema(
     [
         ("accession", pa.string()),
         ("sequence", pa.string()),
@@ -103,7 +103,7 @@ def fit_fold_families(
     *,
     num_fold_families: int = DEFAULT_NUM_FOLD_FAMILIES,
 ) -> tuple[str, ...]:
-    """Fits the Top-K Pfam vocabulary strictly on ``train`` ranked by cluster count.
+    """Fits Top-K Pfam vocabulary on ``train`` ranked by cluster count.
 
     Ranks Pfam IDs by the number of distinct ``train`` ``cluster_id`` values in
     which they appear (so large redundant clusters do not dominate), breaking
@@ -142,7 +142,7 @@ def assign_fold_family_id(
 
 
 def _compute_split_properties(sequences: Sequence[str]) -> np.ndarray:
-    """Computes the 6 continuous properties for every sequence as ``(N, 6)`` float32."""
+    """Computes the 6 continuous properties for every sequence as ``float32``."""
     if not sequences:
         return np.empty((0, properties.NUM_CONT_PROPERTIES), dtype=np.float32)
     return np.stack([properties.compute_properties(seq) for seq in sequences], axis=0)
@@ -199,7 +199,7 @@ def finalize_and_write_splits(
     *,
     num_fold_families: int = DEFAULT_NUM_FOLD_FAMILIES,
 ) -> data_source.DatasetMetadata:
-    """Fits train-only metadata, computes properties, and writes Parquet + JSON outputs.
+    """Fits train-only metadata, computes properties, and writes split files.
 
     Args:
         splits: Audited ``train``, ``val``, and ``test`` split tables.
@@ -244,7 +244,7 @@ def finalize_and_write_splits(
 
 
 def _validate_prepare_config(cfg: PrepareConfig) -> None:
-    """Validates ``PrepareConfig`` bounds and buckets before starting expensive work."""
+    """Validates ``PrepareConfig`` bounds and buckets before running."""
     if cfg.min_seq_len < 1 or cfg.min_seq_len > cfg.max_seq_len:
         raise ValueError(
             f"Invalid length bounds: min_seq_len={cfg.min_seq_len}, max_seq_len={cfg.max_seq_len}."

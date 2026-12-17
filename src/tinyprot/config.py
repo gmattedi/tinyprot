@@ -11,7 +11,7 @@ import pydantic
 
 
 def validate_buckets(buckets: Sequence[int]) -> tuple[int, ...]:
-    """Validates that static length buckets are non-empty, positive, and strictly ascending.
+    """Validates static length buckets are non-empty, positive, and ascending.
 
     Args:
         buckets: Candidate sequence of static bucket lengths.
@@ -42,9 +42,9 @@ class _FrozenConfig(pydantic.BaseModel):
 class Split(enum.StrEnum):
     """Dataset split identifiers."""
 
-    TRAIN = "train"
-    VAL = "val"
-    TEST = "test"
+    TRAIN = enum.auto()
+    VAL = enum.auto()
+    TEST = enum.auto()
 
 
 class CheckpointName(enum.StrEnum):
@@ -67,16 +67,16 @@ class ArtifactName(enum.StrEnum):
 class ScheduleType(enum.StrEnum):
     """Forward masking noise schedules."""
 
-    LOG_LINEAR = "log_linear"
-    COSINE = "cosine"
+    LOG_LINEAR = enum.auto()
+    COSINE = enum.auto()
 
 
 class SamplerType(enum.StrEnum):
     """Reverse discrete diffusion samplers."""
 
-    ANCESTRAL = "ancestral"
-    REMDM = "remdm"
-    REMDM_CAP = "remdm_cap"
+    ANCESTRAL = enum.auto()
+    REMDM = enum.auto()
+    REMDM_CAP = enum.auto()
 
 
 class FeaturizerConfig(_FrozenConfig):
@@ -336,17 +336,17 @@ class SampleConfig(_FrozenConfig):
         return self
 
 
-DEFAULT_FEATURIZER_CONFIG: Final[FeaturizerConfig] = FeaturizerConfig()
-DEFAULT_TRUNK_CONFIG: Final[TrunkConfig] = TrunkConfig()
-DEFAULT_MODEL_CONFIG: Final[ModelConfig] = ModelConfig()
-DEFAULT_NOISE_CONFIG: Final[NoiseConfig] = NoiseConfig()
-DEFAULT_MASKING_CONFIG: Final[MaskingConfig] = MaskingConfig()
-DEFAULT_SAMPLING_CONFIG: Final[SamplingConfig] = SamplingConfig()
-DEFAULT_DATA_CONFIG: Final[DataConfig] = DataConfig()
-DEFAULT_TRAIN_CONFIG: Final[TrainConfig] = TrainConfig()
-DEFAULT_RUN_CONFIG: Final[RunConfig] = RunConfig()
-DEFAULT_EVAL_CONFIG: Final[EvalConfig] = EvalConfig()
-DEFAULT_SAMPLE_CONFIG: Final[SampleConfig] = SampleConfig()
+DEFAULT_FEATURIZER_CONFIG: Final = FeaturizerConfig()
+DEFAULT_TRUNK_CONFIG: Final = TrunkConfig()
+DEFAULT_MODEL_CONFIG: Final = ModelConfig()
+DEFAULT_NOISE_CONFIG: Final = NoiseConfig()
+DEFAULT_MASKING_CONFIG: Final = MaskingConfig()
+DEFAULT_SAMPLING_CONFIG: Final = SamplingConfig()
+DEFAULT_DATA_CONFIG: Final = DataConfig()
+DEFAULT_TRAIN_CONFIG: Final = TrainConfig()
+DEFAULT_RUN_CONFIG: Final = RunConfig()
+DEFAULT_EVAL_CONFIG: Final = EvalConfig()
+DEFAULT_SAMPLE_CONFIG: Final = SampleConfig()
 
 
 def tiny_model_config() -> ModelConfig:

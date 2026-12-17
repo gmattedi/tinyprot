@@ -79,6 +79,34 @@ def select_bucket(token_len: int, buckets: Sequence[int]) -> int:
     raise ValueError(f"token_len ({token_len}) exceeds largest bucket ({validated_buckets[-1]}).")
 
 
+def _extract_example_arrays(
+    example: ProteinExample,
+    *,
+    idx: int,
+    pad_len: int,
+    num_cont: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Validates and converts one ``ProteinExample`` into typed NumPy arrays."""
+    tok = np.asarray(example.tokens, dtype=np.int32)
+    if tok.ndim != 1:
+        raise ValueError(f"Example {idx} tokens must be 1D, got shape {tok.shape}.")
+    length = tok.shape[0]
+    if length == 0 or length > pad_len:
+        raise ValueError(f"Example {idx} token length ({length}) must be in [1, {pad_len}].")
+
+    cont = np.asarray(example.cond_cont, dtype=np.float32)
+    cont_mask = np.asarray(example.cond_cont_mask, dtype=bool)
+    cat = np.asarray(example.cond_cat, dtype=np.int32)
+    if cont.shape != (num_cont,) or cont_mask.shape != (num_cont,):
+        raise ValueError(
+            f"Example {idx} cond_cont/mask shapes {cont.shape}/{cont_mask.shape} "
+            f"do not match expected ({num_cont},)."
+        )
+    if cat.shape != (2,):
+        raise ValueError(f"Example {idx} cond_cat must have shape (2,), got {cat.shape}.")
+    return tok, cont, cont_mask, cat
+
+
 def collate_examples(examples: Sequence[ProteinExample], pad_len: int) -> ProteinBatch:
     """Pads a sequence of ``ProteinExample`` instances into a ``ProteinBatch``.
 
@@ -112,24 +140,10 @@ def collate_examples(examples: Sequence[ProteinExample], pad_len: int) -> Protei
     cond_cat = np.empty((batch_size, 2), dtype=np.int32)
 
     for idx, example in enumerate(examples):
-        tok = np.asarray(example.tokens, dtype=np.int32)
-        if tok.ndim != 1:
-            raise ValueError(f"Example {idx} tokens must be 1D, got shape {tok.shape}.")
+        tok, cont, cont_mask, cat = _extract_example_arrays(
+            example, idx=idx, pad_len=pad_len, num_cont=num_cont
+        )
         length = tok.shape[0]
-        if length == 0 or length > pad_len:
-            raise ValueError(f"Example {idx} token length ({length}) must be in [1, {pad_len}].")
-
-        cont = np.asarray(example.cond_cont, dtype=np.float32)
-        cont_mask = np.asarray(example.cond_cont_mask, dtype=bool)
-        cat = np.asarray(example.cond_cat, dtype=np.int32)
-        if cont.shape != (num_cont,) or cont_mask.shape != (num_cont,):
-            raise ValueError(
-                f"Example {idx} cond_cont/mask shapes {cont.shape}/{cont_mask.shape} "
-                f"do not match expected ({num_cont},)."
-            )
-        if cat.shape != (2,):
-            raise ValueError(f"Example {idx} cond_cat must have shape (2,), got {cat.shape}.")
-
         tokens[idx, :length] = tok
         seq_mask[idx, :length] = True
         lengths[idx] = length

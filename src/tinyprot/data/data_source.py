@@ -5,6 +5,7 @@ import math
 import pathlib
 from typing import Final, Self, override
 
+import immutabledict
 import numpy as np
 import pandas as pd
 import pydantic
@@ -12,11 +13,11 @@ import pydantic
 from tinyprot import config as config_lib
 from tinyprot.data import batch, properties, vocab
 
-FOLD_FAMILY_NULL_ID: Final[int] = 0
-FOLD_FAMILY_OTHER_ID: Final[int] = 1
-FOLD_FAMILY_OFFSET: Final[int] = 2
+FOLD_FAMILY_NULL_ID: Final = 0
+FOLD_FAMILY_OTHER_ID: Final = 1
+FOLD_FAMILY_OFFSET: Final = 2
 
-REQUIRED_PARQUET_COLUMNS: Final[tuple[str, ...]] = (
+REQUIRED_PARQUET_COLUMNS: Final = (
     "accession",
     "sequence",
     "superkingdom_id",
@@ -38,7 +39,9 @@ class DatasetMetadata(pydantic.BaseModel):
     num_val: int = pydantic.Field(ge=0)
     num_test: int = pydantic.Field(ge=0)
 
-    _pfam_to_id: dict[str, int] = pydantic.PrivateAttr(default_factory=dict)
+    _pfam_to_id: immutabledict.immutabledict[str, int] = pydantic.PrivateAttr(
+        default_factory=immutabledict.immutabledict
+    )
 
     @pydantic.model_validator(mode="after")
     def _validate_fold_families(self) -> Self:
@@ -58,9 +61,9 @@ class DatasetMetadata(pydantic.BaseModel):
     def model_post_init(self, context: object, /) -> None:
         """Builds the internal Pfam-to-ID lookup table after validation."""
         del context  # Unused.
-        self._pfam_to_id = {
-            pfam_id: FOLD_FAMILY_OFFSET + idx for idx, pfam_id in enumerate(self.fold_families)
-        }
+        self._pfam_to_id = immutabledict.immutabledict(
+            {pfam_id: FOLD_FAMILY_OFFSET + idx for idx, pfam_id in enumerate(self.fold_families)}
+        )
 
     def family_id_for_pfam(self, pfam_id: str | None) -> int:
         """Maps a Pfam ID to ``0`` (NULL), ``1`` (OTHER), or ``2..K+1``."""
@@ -92,7 +95,7 @@ def _is_missing_scalar(value: object) -> bool:
 
 
 def _parse_pfam_list(raw: object) -> tuple[str, ...]:
-    """Normalizes a Parquet ``all_pfam_ids`` cell into a tuple of stripped strings."""
+    """Normalizes a Parquet ``all_pfam_ids`` cell into stripped strings."""
     if _is_missing_scalar(raw):
         return ()
     if isinstance(raw, str):
@@ -105,6 +108,15 @@ def _parse_pfam_list(raw: object) -> tuple[str, ...]:
             if not _is_missing_scalar(item) and (cleaned := str(item).strip())
         )
     raise TypeError(f"Unsupported all_pfam_ids cell type: {type(raw).__name__}.")
+
+
+def _load_raw_properties(frame: pd.DataFrame, sequences: Sequence[str]) -> np.ndarray:
+    """Extracts precomputed continuous properties or computes them on the fly."""
+    if all(col in frame.columns for col in properties.CONT_PROPERTY_NAMES):
+        return frame[list(properties.CONT_PROPERTY_NAMES)].to_numpy(dtype=np.float32)
+    if sequences:
+        return np.stack([properties.compute_properties(seq) for seq in sequences], axis=0)
+    return np.empty((0, properties.NUM_CONT_PROPERTIES), dtype=np.float32)
 
 
 class ProteinDataset:
@@ -135,17 +147,7 @@ class ProteinDataset:
             dtype=np.int32,
         )
 
-        has_precomputed = all(col in frame.columns for col in properties.CONT_PROPERTY_NAMES)
-        if has_precomputed:
-            raw_props = frame[list(properties.CONT_PROPERTY_NAMES)].to_numpy(dtype=np.float32)
-        elif self.sequences:
-            raw_props = np.stack(
-                [properties.compute_properties(seq) for seq in self.sequences],
-                axis=0,
-            )
-        else:
-            raw_props = np.empty((0, properties.NUM_CONT_PROPERTIES), dtype=np.float32)
-
+        raw_props = _load_raw_properties(frame, self.sequences)
         self.raw_properties: np.ndarray = raw_props
         self.cond_cont_mask: np.ndarray = np.isfinite(raw_props)
         safe_props = np.where(self.cond_cont_mask, raw_props, np.float32(0.0))

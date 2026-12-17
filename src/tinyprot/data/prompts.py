@@ -1,5 +1,6 @@
 """Prompt DSL parser for de novo generation, inpainting, outpainting, and motifs."""
 
+from collections.abc import Sequence
 import dataclasses
 from typing import Final
 
@@ -7,7 +8,7 @@ import numpy as np
 
 from tinyprot.data import vocab
 
-WILDCARD_CHARS: Final[frozenset[str]] = frozenset({"_", "X"})
+WILDCARD_CHARS: Final = frozenset({"_", "X"})
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -38,8 +39,8 @@ def _validate_length(seq_len: int, max_seq_len: int) -> None:
 
 
 def _build_prompt_spec(
-    residue_tokens: list[int],
-    residue_clamped: list[bool],
+    residue_tokens: Sequence[int],
+    residue_clamped: Sequence[bool],
     max_seq_len: int,
 ) -> PromptSpec:
     seq_len = len(residue_tokens)

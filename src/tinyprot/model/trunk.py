@@ -15,7 +15,7 @@ def _resolve_attention_impl(
     *,
     use_bf16: bool,
 ) -> Literal["cudnn", "xla"]:
-    """Resolves ``"auto"`` to ``"cudnn"`` on GPU with bf16, and ``"xla"`` otherwise."""
+    """Resolves ``"auto"`` to ``"cudnn"`` on bf16 GPU, and ``"xla"`` otherwise."""
     if attention_impl == "auto":
         return "cudnn" if (jax.default_backend() == "gpu" and use_bf16) else "xla"
     return attention_impl
@@ -91,6 +91,32 @@ class DiTBlock(nn.Module):
     dropout_rate: float = 0.0
     drop_path_rate: float = 0.0
 
+    def _apply_gated_residual(
+        self,
+        x: jt.Float[jt.Array, "batch seq hidden_dim"],
+        sub_out: jt.Float[jt.Array, "batch seq hidden_dim"],
+        gate: jt.Float[jt.Array, "batch hidden_dim"],
+        seq_mask: jt.Bool[jt.Array, "batch seq"],
+        *,
+        dropout_name: str,
+        deterministic: bool,
+    ) -> jt.Float[jt.Array, "batch seq hidden_dim"]:
+        """Applies dropout, AdaLN gating, stochastic depth, and masked residual add."""
+        out_f32 = sub_out.astype(jnp.float32)
+        if self.dropout_rate > 0.0:
+            out_f32 = nn.Dropout(rate=self.dropout_rate, name=dropout_name)(
+                out_f32, deterministic=deterministic
+            )
+        residual = gate[:, None, :] * out_f32
+        if not deterministic and self.drop_path_rate > 0.0:
+            residual = _drop_path(
+                residual,
+                drop_prob=self.drop_path_rate,
+                deterministic=deterministic,
+                rng=self.make_rng("dropout"),
+            )
+        return jnp.where(seq_mask[..., None], x + residual, jnp.float32(0.0))
+
     @override
     @nn.compact
     @jt.typed
@@ -119,12 +145,7 @@ class DiTBlock(nn.Module):
             jnp.float32,
         )
         mod = shared_mod + adaln_table[None, :, :]
-        shift_msa = mod[:, 0, :]
-        scale_msa = mod[:, 1, :]
-        gate_msa = mod[:, 2, :]
-        shift_mlp = mod[:, 3, :]
-        scale_mlp = mod[:, 4, :]
-        gate_mlp = mod[:, 5, :]
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = jnp.moveaxis(mod, 1, 0)
 
         norm1 = nn.RMSNorm(dtype=jnp.float32, param_dtype=jnp.float32, name="norm1")(x)
         h_attn = (1.0 + scale_msa[:, None, :]) * norm1 + shift_msa[:, None, :]
@@ -159,20 +180,14 @@ class DiTBlock(nn.Module):
             param_dtype=jnp.float32,
             name="out_proj",
         )(attn)
-        attn_out_f32 = attn_out.astype(jnp.float32)
-        if self.dropout_rate > 0.0:
-            attn_out_f32 = nn.Dropout(rate=self.dropout_rate, name="attn_dropout")(
-                attn_out_f32, deterministic=deterministic
-            )
-        attn_residual = gate_msa[:, None, :] * attn_out_f32
-        if not deterministic and self.drop_path_rate > 0.0:
-            attn_residual = _drop_path(
-                attn_residual,
-                drop_prob=self.drop_path_rate,
-                deterministic=deterministic,
-                rng=self.make_rng("dropout"),
-            )
-        x = jnp.where(seq_mask[..., None], x + attn_residual, jnp.float32(0.0))
+        x = self._apply_gated_residual(
+            x,
+            attn_out,
+            gate_msa,
+            seq_mask,
+            dropout_name="attn_dropout",
+            deterministic=deterministic,
+        )
 
         norm2 = nn.RMSNorm(dtype=jnp.float32, param_dtype=jnp.float32, name="norm2")(x)
         h_mlp = (1.0 + scale_mlp[:, None, :]) * norm2 + shift_mlp[:, None, :]
@@ -192,20 +207,9 @@ class DiTBlock(nn.Module):
             param_dtype=jnp.float32,
             name="ffn_down",
         )(ffn_hidden)
-        ffn_out_f32 = ffn_out.astype(jnp.float32)
-        if self.dropout_rate > 0.0:
-            ffn_out_f32 = nn.Dropout(rate=self.dropout_rate, name="ffn_dropout")(
-                ffn_out_f32, deterministic=deterministic
-            )
-        ffn_residual = gate_mlp[:, None, :] * ffn_out_f32
-        if not deterministic and self.drop_path_rate > 0.0:
-            ffn_residual = _drop_path(
-                ffn_residual,
-                drop_prob=self.drop_path_rate,
-                deterministic=deterministic,
-                rng=self.make_rng("dropout"),
-            )
-        return jnp.where(seq_mask[..., None], x + ffn_residual, jnp.float32(0.0))
+        return self._apply_gated_residual(
+            x, ffn_out, gate_mlp, seq_mask, dropout_name="ffn_dropout", deterministic=deterministic
+        )
 
 
 class DiT1DTrunk(nn.Module):

@@ -12,8 +12,8 @@ from tinyprot import config as config_lib
 from tinyprot import jaxtypes as jt
 from tinyprot.data import vocab
 
-_TIME_SCALE: Final[float] = 1_000.0
-_TIME_MAX_PERIOD: Final[float] = 10_000.0
+_TIME_SCALE: Final = 1_000.0
+_TIME_MAX_PERIOD: Final = 10_000.0
 
 
 @jax.tree_util.register_dataclass
@@ -111,7 +111,7 @@ def _sinusoidal_time_embedding(
     t: jt.Float[jt.Array, "batch"],  # noqa: F821
     embed_dim: int,
 ) -> jt.Float[jt.Array, "batch embed_dim"]:
-    """Computes continuous-time sinusoidal Fourier embeddings for ``t in [0, 1]``."""
+    """Computes continuous-time sinusoidal embeddings for ``t in [0, 1]``."""
     half_dim = embed_dim // 2
     freqs = jnp.exp(
         -math.log(_TIME_MAX_PERIOD) * jnp.arange(half_dim, dtype=jnp.float32) / half_dim
