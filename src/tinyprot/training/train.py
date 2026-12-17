@@ -12,6 +12,7 @@ import time
 from typing import Final, cast
 
 from flax import typing as flax_typing
+import immutabledict
 import jax
 import jax.numpy as jnp
 import optax
@@ -29,7 +30,7 @@ from tinyprot.training import checkpoint, selection
 
 _LOGGER: Final = logging.getLogger(__name__)
 _MIN_ELAPSED_SEC: Final = 1e-6
-_MIN_WEIGHT_DECAY_NDIM: Final[int] = 2
+_MIN_WEIGHT_DECAY_NDIM: Final = 2
 
 
 @jax.tree_util.register_dataclass
@@ -273,7 +274,7 @@ class _StepWindow:
         finally:
             self.start_time += time.perf_counter() - paused_at
 
-    def flush_metrics(self, step_out: TrainStepOutput) -> dict[str, float]:
+    def flush_metrics(self, step_out: TrainStepOutput) -> immutabledict.immutabledict[str, float]:
         loss_t, loss_m, loss_a, loss_z, g_sum, g_max, g_clip, lr, real_aa, pad = jax.device_get(
             (
                 self.loss_total_sum,
@@ -290,18 +291,20 @@ class _StepWindow:
         )
         elapsed_s = max(time.perf_counter() - self.start_time, _MIN_ELAPSED_SEC)
         denom = max(self.num_steps, 1)
-        metrics = {
-            "loss_total": float(loss_t) / denom,
-            "loss_mdlm": float(loss_m) / denom,
-            "loss_active_region": float(loss_a) / denom,
-            "loss_z": float(loss_z) / denom,
-            "grad_norm": float(g_sum) / denom,
-            "grad_norm_max": float(g_max),
-            "grad_clip_frac": int(g_clip) / denom,
-            "lr": float(lr),
-            "real_aa_per_sec": int(real_aa) / elapsed_s,
-            "pad_frac": int(pad) / max(self.total_tokens, 1),
-        }
+        metrics = immutabledict.immutabledict(
+            {
+                "loss_total": float(loss_t) / denom,
+                "loss_mdlm": float(loss_m) / denom,
+                "loss_active_region": float(loss_a) / denom,
+                "loss_z": float(loss_z) / denom,
+                "grad_norm": float(g_sum) / denom,
+                "grad_norm_max": float(g_max),
+                "grad_clip_frac": int(g_clip) / denom,
+                "lr": float(lr),
+                "real_aa_per_sec": int(real_aa) / elapsed_s,
+                "pad_frac": int(pad) / max(self.total_tokens, 1),
+            }
+        )
         zero_i, zero_f = jnp.int32(0), jnp.float32(0.0)
         self.real_aa = self.pad_tokens = self.grad_clip_count = zero_i
         self.loss_total_sum = self.loss_mdlm_sum = self.loss_active_region_sum = zero_f

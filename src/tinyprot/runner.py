@@ -5,9 +5,10 @@ import json
 import logging
 import math
 import pathlib
-from typing import Final, Literal
+from typing import Final
 
 from flax import typing as flax_typing
+import immutabledict
 import jax
 import numpy as np
 from rich import console as rich_console
@@ -25,9 +26,9 @@ from tinyprot.training import eval as eval_lib
 from tinyprot.training import train as train_lib
 
 _LOGGER: Final = logging.getLogger(__name__)
-_SEQ_PREVIEW_LEN: Final[int] = 48
-_DUMMY_BATCH_MIN_PAD: Final[int] = 8
-_SAMPLE_COLUMNS: Final[tuple[tuple[str, Literal["left", "right"]], ...]] = (
+_SEQ_PREVIEW_LEN: Final = 48
+_DUMMY_BATCH_MIN_PAD: Final = 8
+_SAMPLE_COLUMNS: Final = (
     ("#", "right"),
     ("Prompt", "left"),
     ("Len", "right"),
@@ -202,24 +203,27 @@ def _print_sample_table(rows: Sequence[tuple[str, str, Mapping[str, float]]]) ->
 
 def _build_sample_prompts(
     sample_config: config_lib.SampleConfig, max_aa_len: int
-) -> tuple[list[prompts_lib.PromptSpec], list[str]]:
+) -> tuple[tuple[prompts_lib.PromptSpec, ...], tuple[str, ...]]:
     """Constructs prompt specifications and human-readable labels from ``SampleConfig``."""
     raw = sample_config.prompts or (
         (sample_config.prompt,) if sample_config.prompt is not None else ()
     )
     base = (
-        [(prompts_lib.parse_prompt(text, max_seq_len=max_aa_len), text) for text in raw]
+        tuple((prompts_lib.parse_prompt(text, max_seq_len=max_aa_len), text) for text in raw)
         if raw
-        else [
+        else (
             (
                 prompts_lib.de_novo_prompt(sample_config.length, max_seq_len=max_aa_len),
                 f"de_novo[{sample_config.length}]",
-            )
-        ]
+            ),
+        )
     )
-    specs = [spec for spec, _ in base for _ in range(sample_config.num_samples)]
-    labels = [label for _, label in base for _ in range(sample_config.num_samples)]
-    return specs, labels
+    specs: list[prompts_lib.PromptSpec] = []
+    labels: list[str] = []
+    for spec, label in base:
+        specs.extend((spec,) * sample_config.num_samples)
+        labels.extend((label,) * sample_config.num_samples)
+    return tuple(specs), tuple(labels)
 
 
 def _build_sample_conditioning(
@@ -289,7 +293,7 @@ def run_train(
     )
 
 
-def run_eval(eval_config: config_lib.EvalConfig) -> dict[str, float]:
+def run_eval(eval_config: config_lib.EvalConfig) -> immutabledict.immutabledict[str, float]:
     """Loads a trained checkpoint, runs Tier 2 or Tier 3 evaluation, and saves JSON."""
     run_dir, saved_cfg, denoiser, variables = _load_run_and_variables(
         eval_config.checkpoint_dir, eval_config.checkpoint_name, use_ema=eval_config.use_ema
@@ -344,7 +348,9 @@ def run_eval(eval_config: config_lib.EvalConfig) -> dict[str, float]:
 
     out_path = eval_config.output_path or _default_eval_output_path(run_dir, eval_config)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(metrics_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    out_path.write_text(
+        json.dumps(dict(metrics_dict), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
     _print_eval_table(
         metrics_dict, title=f"tinyprot Eval ({eval_config.split}, {eval_config.checkpoint_name})"
     )

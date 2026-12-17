@@ -17,6 +17,7 @@ Features:
 """
 
 from collections.abc import Mapping, Sequence
+import operator
 import os
 import pathlib
 import shutil
@@ -24,16 +25,16 @@ import subprocess
 import sys
 from typing import Final
 
-DATA_FILES: Final[tuple[str, ...]] = (
+DATA_FILES: Final = (
     "train.parquet",
     "val.parquet",
     "test.parquet",
     "metadata.json",
 )
-DEFAULT_LOCAL_DATA_DIR: Final[pathlib.Path] = pathlib.Path("/tmp/tinyprot_data")
-DEFAULT_JAX_CACHE_DIR: Final[pathlib.Path] = pathlib.Path("/tmp/jax_cache")
-_CHECKPOINTS_RELPATH: Final[pathlib.Path] = pathlib.Path("checkpoints") / "latest.msgpack"
-_TRUTHY_ENV_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes"})
+DEFAULT_LOCAL_DATA_DIR: Final = pathlib.Path("/tmp/tinyprot_data")
+DEFAULT_JAX_CACHE_DIR: Final = pathlib.Path("/tmp/jax_cache")
+_CHECKPOINTS_RELPATH: Final = pathlib.Path("checkpoints") / "latest.msgpack"
+_TRUTHY_ENV_VALUES: Final = frozenset({"1", "true", "yes"})
 
 
 def _log(message: str) -> None:
@@ -136,21 +137,24 @@ def find_resume_dir(root: pathlib.Path) -> pathlib.Path | None:
         return root
     if not root.is_dir():
         return None
-    candidates = [
-        child
-        for child in root.iterdir()
-        if child.is_dir() and (child / _CHECKPOINTS_RELPATH).is_file()
-    ]
-    return max(candidates, key=lambda path: path.name) if candidates else None
+    return max(
+        (
+            child
+            for child in root.iterdir()
+            if child.is_dir() and (child / _CHECKPOINTS_RELPATH).is_file()
+        ),
+        key=operator.attrgetter("name"),
+        default=None,
+    )
 
 
-def rewrite_train_args(argv: Sequence[str], resume_root: pathlib.Path) -> list[str]:
+def rewrite_train_args(argv: Sequence[str], resume_root: pathlib.Path) -> tuple[str, ...]:
     """Rewrites ``tinyprot-train`` args to resume from the latest checkpoint under ``resume_root``.
 
     Non-``tinyprot-train`` commands and invocations containing ``--no-resume``
     are returned unchanged.
     """
-    args = list(argv)
+    args = tuple(argv)
     if not args or args[0] != "tinyprot-train" or "--no-resume" in args[1:]:
         return args
 
@@ -173,13 +177,13 @@ def rewrite_train_args(argv: Sequence[str], resume_root: pathlib.Path) -> list[s
         filtered.append(arg)
         idx += 1
     filtered.extend(["--output-dir", str(resume_dir), "--resume"])
-    return filtered
+    return tuple(filtered)
 
 
 def prepare_command(
     argv: Sequence[str],
     env: Mapping[str, str] | None = None,
-) -> list[str]:
+) -> tuple[str, ...]:
     """Runs GPU checks, data staging, and Spot auto-resume preparation."""
     environ = os.environ if env is None else env
     log_gpu_info()
@@ -197,7 +201,7 @@ def prepare_command(
         )
         stage_gcs_data(pathlib.Path(gcs_data_raw), local_data_dir)
 
-    cmd = list(argv)
+    cmd = tuple(argv)
     resume_root_raw = environ.get("TINYPROT_AUTO_RESUME_ROOT", "").strip()
     if resume_root_raw:
         cmd = rewrite_train_args(cmd, pathlib.Path(resume_root_raw))
@@ -206,7 +210,7 @@ def prepare_command(
 
 def main(argv: Sequence[str] | None = None) -> None:
     """Prepares container runtime state and execs the requested command."""
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    raw_argv = tuple(sys.argv[1:] if argv is None else argv)
     if not raw_argv:
         raise SystemExit("Usage: tinyprot-entrypoint <command> [args...]")
     cmd = prepare_command(raw_argv)

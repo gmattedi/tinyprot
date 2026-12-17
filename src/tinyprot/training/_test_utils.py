@@ -2,8 +2,9 @@
 
 from collections.abc import Sequence
 import pathlib
-from typing import Any, Final
+from typing import Final
 
+from flax import typing as flax_typing
 import jax
 import numpy as np
 import pandas as pd
@@ -13,9 +14,9 @@ from tinyprot.data import batch as batch_lib
 from tinyprot.data import data_source, properties, vocab
 from tinyprot.model import denoiser as denoiser_lib
 
-DEFAULT_FOLD_FAMILIES: Final[tuple[str, ...]] = ("PF00001", "PF00002")
+DEFAULT_FOLD_FAMILIES: Final = ("PF00001", "PF00002")
 
-TRAIN_SEQUENCES: Final[tuple[str, ...]] = (
+TRAIN_SEQUENCES: Final = (
     "MKTLLVAGKDEFWYHRACDEFGHIKLMNPQ",
     "MKVAGKLMNPQRSTVWYACDEFGHIKLM",
     "MDEFGHIKLMNPQRSTVWYACDEFGHIKL",
@@ -26,7 +27,7 @@ TRAIN_SEQUENCES: Final[tuple[str, ...]] = (
     "MKKKRRRHHHAAACCCGGGLLLIIIVVV",
 )
 
-EVAL_SEQUENCES: Final[tuple[str, ...]] = (
+EVAL_SEQUENCES: Final = (
     "MKTLLVAGKDEFWYHRACDEFGH",
     "MKLMNPQRSTVWYACDEFGHIKLMN",
     "MKKKKRRRRAAAAVVVVLLLLIIII",
@@ -35,9 +36,9 @@ EVAL_SEQUENCES: Final[tuple[str, ...]] = (
     "MSSSSTTTTNNNNQQQQAAAALLLL",
 )
 
-_MIN_PROP_STD: Final[float] = 1e-3
-_LONG_BATCH_PAD_THRESHOLD: Final[int] = 20
-_NUM_NON_NULL_SUPERKINGDOMS: Final[int] = 3
+_MIN_PROP_STD: Final = 1e-3
+_LONG_BATCH_PAD_THRESHOLD: Final = 20
+_NUM_NON_NULL_SUPERKINGDOMS: Final = 3
 
 
 def micro_model_config(*, max_seq_len: int = 32) -> config_lib.ModelConfig:
@@ -105,10 +106,10 @@ def init_denoiser_variables(
     *,
     pad_len: int = 64,
     seed: int = 0,
-) -> dict[str, Any]:
+) -> flax_typing.VariableDict:
     """Initializes ``denoiser`` variable dict from the first example of ``dataset``."""
     sample_batch = batch_lib.collate_examples([dataset[0]], pad_len=pad_len)
-    return dict(denoiser_lib.init_batch(denoiser, jax.random.key(seed), sample_batch))
+    return denoiser_lib.init_batch(denoiser, jax.random.key(seed), sample_batch)
 
 
 def build_metadata(

@@ -2,9 +2,11 @@
 
 from collections.abc import Callable, Mapping, Sequence
 import dataclasses
+import enum
 import math
-from typing import Any, Final, Literal, cast
+from typing import Any, Final, cast
 
+import immutabledict
 import jax
 import jax.numpy as jnp
 
@@ -16,16 +18,30 @@ from tinyprot.diffusion import losses as losses_lib
 from tinyprot.diffusion import masking, sampling
 from tinyprot.model import denoiser as denoiser_lib
 
-type CondMode = Literal["full", "uncond", "physchem_only", "family_only"]
-type SpanMode = Literal["inpaint", "outpaint_n", "outpaint_c"]
 
-SPAN_MODES: Final[tuple[SpanMode, ...]] = ("inpaint", "outpaint_n", "outpaint_c")
-_FIXED_T_LEVELS: Final[tuple[tuple[str, float], ...]] = (
+class CondMode(enum.StrEnum):
+    """Conditioning ablation modes for likelihood evaluation."""
+
+    FULL = enum.auto()
+    UNCOND = enum.auto()
+    PHYSCHEM_ONLY = enum.auto()
+    FAMILY_ONLY = enum.auto()
+
+
+class SpanMode(enum.StrEnum):
+    """Deterministic span masking modes for inpaint/outpaint evaluation."""
+
+    INPAINT = enum.auto()
+    OUTPAINT_N = enum.auto()
+    OUTPAINT_C = enum.auto()
+
+
+_FIXED_T_LEVELS: Final = (
     ("acc_t15", 0.15),
     ("acc_t50", 0.50),
     ("acc_t85", 0.85),
 )
-_MAX_EXP_NLL: Final[float] = 700.0
+_MAX_EXP_NLL: Final = 700.0
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -101,18 +117,18 @@ def apply_cond_mode(
     mode: CondMode,
 ) -> batch_lib.ProteinBatch:
     """Returns a copy of ``batch`` with conditioning zeroed according to ``mode``."""
-    if mode == "full":
+    if mode is CondMode.FULL:
         return batch
-    if mode == "uncond":
+    if mode is CondMode.UNCOND:
         return dataclasses.replace(
             batch,
             cond_cont=jnp.zeros_like(batch.cond_cont),
             cond_cont_mask=jnp.zeros_like(batch.cond_cont_mask),
             cond_cat=jnp.zeros_like(batch.cond_cat),
         )
-    if mode == "physchem_only":
+    if mode is CondMode.PHYSCHEM_ONLY:
         return dataclasses.replace(batch, cond_cat=jnp.zeros_like(batch.cond_cat))
-    if mode == "family_only":
+    if mode is CondMode.FAMILY_ONLY:
         return dataclasses.replace(
             batch,
             cond_cont=jnp.zeros_like(batch.cond_cont),
@@ -128,11 +144,11 @@ def make_span_mask(
     frac: float,
 ) -> jt.Bool[jt.Array, "batch seq"]:
     """Creates a deterministic inpaint or N-/C-terminal outpaint mask for ``batch``."""
-    if mode == "inpaint":
+    if mode is SpanMode.INPAINT:
         return masking.make_inpaint_span_mask(batch.residue_mask, batch.lengths, frac=frac)
-    if mode == "outpaint_n":
+    if mode is SpanMode.OUTPAINT_N:
         return masking.make_outpaint_prefix_mask(batch.residue_mask, batch.lengths, frac=frac)
-    if mode == "outpaint_c":
+    if mode is SpanMode.OUTPAINT_C:
         return masking.make_outpaint_suffix_mask(batch.residue_mask, batch.lengths, frac=frac)
     raise ValueError(f"Unsupported span mode: {mode!r}.")
 
@@ -267,9 +283,9 @@ def build_eval_kernels(
 def iter_eval_batches(
     ctx: EvalContext,
     dataset: data_source.ProteinDataset,
-) -> list[batch_lib.ProteinBatch]:
+) -> tuple[batch_lib.ProteinBatch, ...]:
     """Materializes deterministic non-shuffled bucketed evaluation batches."""
-    return list(
+    return tuple(
         data_source.BucketBatchIterator(
             dataset, batch_size=ctx.batch_size, buckets=ctx.buckets, shuffle=False
         )
@@ -283,7 +299,7 @@ def evaluate_nelbo_modes(
     *,
     modes: Sequence[CondMode],
     num_t_draws: int,
-) -> dict[CondMode, float]:
+) -> immutabledict.immutabledict[CondMode, float]:
     """Computes paired exact unweighted NELBO across conditioning modes."""
     nll_sums: dict[CondMode, float] = dict.fromkeys(modes, 0.0)
     counts: dict[CondMode, int] = dict.fromkeys(modes, 0)
@@ -296,17 +312,19 @@ def evaluate_nelbo_modes(
                 nll_sum, count = ctx.kernels.nelbo_batch(ctx.variables, ablated, batch_rng)
                 nll_sums[mode] += float(nll_sum)
                 counts[mode] += int(count)
-    return {
-        mode: nll_sums[mode] / float(counts[mode]) if counts[mode] > 0 else float("nan")
-        for mode in modes
-    }
+    return immutabledict.immutabledict(
+        {
+            mode: nll_sums[mode] / float(counts[mode]) if counts[mode] > 0 else float("nan")
+            for mode in modes
+        }
+    )
 
 
 def evaluate_fixed_t_accuracy(
     ctx: EvalContext,
     batches: Sequence[batch_lib.ProteinBatch],
     rng: jt.Array,
-) -> dict[str, float]:
+) -> immutabledict.immutabledict[str, float]:
     """Computes masked recovery accuracy at fixed noise levels ``t in {0.15, 0.50, 0.85}``."""
     results: dict[str, float] = {}
     for level_idx, (metric_name, t_val) in enumerate(_FIXED_T_LEVELS):
@@ -322,7 +340,7 @@ def evaluate_fixed_t_accuracy(
             total_correct += int(correct)
             total_masked += int(masked)
         results[metric_name] = total_correct / float(total_masked) if total_masked > 0 else 0.0
-    return results
+    return immutabledict.immutabledict(results)
 
 
 def evaluate_span_likelihoods(
@@ -331,11 +349,11 @@ def evaluate_span_likelihoods(
     frac: float,
     *,
     include_pct_suffix: bool = False,
-) -> dict[str, float]:
+) -> immutabledict.immutabledict[str, float]:
     """Computes deterministic inpaint and N-/C-outpaint NLL and accuracy."""
     pct_tag = f"_{round(frac * 100)}" if include_pct_suffix else ""
     results: dict[str, float] = {}
-    for mode in SPAN_MODES:
+    for mode in SpanMode:
         ce_total = 0.0
         tok_total = 0
         correct_total = 0
@@ -354,8 +372,8 @@ def evaluate_span_likelihoods(
         prefix = f"{mode}{pct_tag}"
         results[f"{prefix}_nll"] = ce_total / float(tok_total) if tok_total > 0 else float("nan")
         results[f"{prefix}_acc"] = correct_total / float(tok_total) if tok_total > 0 else 0.0
-        if mode == "outpaint_n":
+        if mode is SpanMode.OUTPAINT_N:
             results[f"{prefix}_init_M_acc"] = (
                 pos1_correct_total / float(pos1_count_total) if pos1_count_total > 0 else 0.0
             )
-    return results
+    return immutabledict.immutabledict(results)

@@ -11,27 +11,27 @@ from tinyprot import config as config_lib
 
 _LOGGER: Final = logging.getLogger(__name__)
 
-SELECTION_SCORE_KEY: Final[str] = "selection_score"
+SELECTION_SCORE_KEY: Final = "selection_score"
 
-NLL_COND_WEIGHT: Final[float] = 0.50
-NLL_UNCOND_WEIGHT: Final[float] = 0.30
-SPAN_NLL_WEIGHT: Final[float] = 0.20
+NLL_COND_WEIGHT: Final = 0.50
+NLL_UNCOND_WEIGHT: Final = 0.30
+SPAN_NLL_WEIGHT: Final = 0.20
 
-R2_PENALTY_WEIGHT: Final[float] = 0.25
-JSD_2MER_PENALTY_WEIGHT: Final[float] = 0.20
-LOW_COMPLEXITY_PENALTY_WEIGHT: Final[float] = 0.20
+R2_PENALTY_WEIGHT: Final = 0.25
+JSD_2MER_PENALTY_WEIGHT: Final = 0.20
+LOW_COMPLEXITY_PENALTY_WEIGHT: Final = 0.20
 
-SPAN_NLL_KEYS: Final[tuple[str, ...]] = (
+SPAN_NLL_KEYS: Final = (
     "inpaint_nll",
     "outpaint_n_nll",
     "outpaint_c_nll",
 )
-R2_MEAN_KEY: Final[str] = "gen/r2_mean"
-JSD_2MER_KEYS: Final[tuple[str, ...]] = (
+R2_MEAN_KEY: Final = "gen/r2_mean"
+JSD_2MER_KEYS: Final = (
     "gen/aa_jsd_2mer",
     "gen_cond/aa_jsd_2mer",
 )
-LOW_COMPLEXITY_KEYS: Final[tuple[str, ...]] = (
+LOW_COMPLEXITY_KEYS: Final = (
     "gen/low_complexity_rate",
     "gen_cond/low_complexity_rate",
 )

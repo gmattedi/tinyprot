@@ -7,10 +7,10 @@ import shutil
 import subprocess
 from typing import Final
 
-DEFAULT_REGION: Final[str] = "us-central1"
-DEFAULT_AR_REPO: Final[str] = "tinyprot"
-_DRY_RUN_PROJECT_PLACEHOLDER: Final[str] = "my-gcp-project"
-_SINGLE_REGION_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z]+-[a-z]+[0-9]+$")
+DEFAULT_REGION: Final = "us-central1"
+DEFAULT_AR_REPO: Final = "tinyprot"
+_DRY_RUN_PROJECT_PLACEHOLDER: Final = "my-gcp-project"
+_SINGLE_REGION_RE: Final = re.compile(r"^[a-z]+-[a-z]+[0-9]+$")
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -67,7 +67,7 @@ def validate_single_region(region: str) -> str:
 
 
 def resolve_bucket(bucket: str | None, project: str) -> str:
-    """Resolves the GCS bucket name (without ``gs://`` prefix)."""
+    """Resolves the GCS bucket name (without ``gs://``) from flag, ``GCS_BUCKET``, or default."""
     raw = (bucket or os.environ.get("GCS_BUCKET", "")).strip() or f"{project}-tinyprot"
     return raw.removeprefix("gs://").rstrip("/")
 

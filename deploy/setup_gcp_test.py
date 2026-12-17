@@ -29,7 +29,8 @@ def test_policies_match_cost_guard_invariants() -> None:
     assert cb["rule"] == [{"action": {"type": "Delete"}, "condition": {"age": 7}}]
 
 
-def test_run_setup_dry_run_emits_expected_commands() -> None:
+def test_run_setup_dry_run_emits_expected_commands(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GCS_BUCKET", raising=False)
     buf = io.StringIO()
     console = rich_console.Console(file=buf, force_terminal=False, width=200)
     setup_gcp.run_setup(
@@ -62,7 +63,10 @@ def test_run_setup_rejects_non_single_region(bad_region: str) -> None:
         )
 
 
-def test_resolve_gcp_context_normalizes_bucket_and_defaults() -> None:
+def test_resolve_gcp_context_normalizes_bucket_and_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GCS_BUCKET", raising=False)
     ctx = _gcp_common.resolve_gcp_context(
         "demo-proj", "us-central1", "gs://custom-bucket/", dry_run=True
     )
@@ -71,3 +75,7 @@ def test_resolve_gcp_context_normalizes_bucket_and_defaults() -> None:
     )
     default_ctx = _gcp_common.resolve_gcp_context("demo-proj", "us-central1", None, dry_run=True)
     assert default_ctx.bucket == "demo-proj-tinyprot"
+
+    monkeypatch.setenv("GCS_BUCKET", "gs://env-bucket/")
+    env_ctx = _gcp_common.resolve_gcp_context("demo-proj", "us-central1", None, dry_run=True)
+    assert env_ctx.bucket == "env-bucket"

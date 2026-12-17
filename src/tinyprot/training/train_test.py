@@ -4,6 +4,7 @@ import dataclasses
 import json
 import math
 import pathlib
+from typing import Final
 
 import jax
 import jax.numpy as jnp
@@ -19,7 +20,7 @@ from tinyprot.training import _test_utils as test_utils
 from tinyprot.training import checkpoint, selection, train
 
 # Mix lengths across bucket 16 (<=14 AAs) and bucket 32 (15..30 AAs).
-_MIXED_BUCKET_SEQS: tuple[str, ...] = (
+_MIXED_BUCKET_SEQS: Final = (
     "MKTLLVAGKDEF",
     "ACDEFGHIKLMN",
     "MKVAGKLMNPQR",
@@ -37,8 +38,13 @@ def _make_synthetic_dataset(tmp_path: pathlib.Path, filename: str) -> data_sourc
     return data_source.ProteinDataset(parquet_path, metadata)
 
 
-def _read_metrics_jsonl(path: pathlib.Path) -> list[dict[str, object]]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+def _read_metrics_jsonl(path: pathlib.Path) -> tuple[dict[str, object], ...]:
+    records: list[dict[str, object]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        rec = json.loads(line)
+        assert isinstance(rec, dict)
+        records.append(rec)
+    return tuple(records)
 
 
 def _make_run_config(tmp_path: pathlib.Path, *, num_steps: int = 4) -> config_lib.RunConfig:
@@ -219,7 +225,7 @@ def _make_fake_step_out(
 def test_step_window_averages_metrics_tracks_clipping_and_pauses(monkeypatch: pytest.MonkeyPatch):
     # pause enter=102, exit=112 (+10s excluded), flush elapsed check=115 (5s), reset=120.
     now = iter([102.0, 112.0, 115.0, 120.0])
-    monkeypatch.setattr(train.time, "perf_counter", lambda: next(now))
+    monkeypatch.setattr(train.time, "perf_counter", now.__next__)
 
     batch = test_utils.make_sample_batch(pad_len=16)
     window = train._StepWindow(max_grad_norm=1.0, start_time=100.0)
