@@ -3,6 +3,7 @@
 import json
 import math
 import pathlib
+import shutil
 import subprocess
 import sys
 
@@ -11,7 +12,10 @@ import pytest
 from tinyprot import config as config_lib
 from tinyprot import runner
 from tinyprot.data import vocab
+from tinyprot.model import denoiser as denoiser_lib
 from tinyprot.training import _test_utils as test_utils
+from tinyprot.training import checkpoint
+from tinyprot.training import train as train_lib
 
 
 def _read_fasta(path: pathlib.Path) -> list[tuple[str, str]]:
@@ -344,3 +348,175 @@ def test_cli_console_scripts_help(script_name: str):
     )
     assert proc.returncode == 0, proc.stderr
     assert script_name in proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("has_explicit", "has_bundle", "has_saved", "has_default", "expected_source"),
+    (
+        (True, True, True, True, "explicit"),
+        (True, False, False, False, "explicit"),
+        (False, True, True, True, "bundle"),
+        (False, False, True, True, "saved"),
+        (False, False, False, True, "default"),
+    ),
+)
+def test_resolve_sample_metadata_path_precedence(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    has_explicit: bool,
+    has_bundle: bool,
+    has_saved: bool,
+    has_default: bool,
+    expected_source: str,
+):
+    cwd_dir = tmp_path / "cwd"
+    cwd_dir.mkdir()
+    monkeypatch.chdir(cwd_dir)
+
+    run_dir = tmp_path / "run_bundle"
+    run_dir.mkdir()
+    explicit_path = tmp_path / "explicit_meta.json"
+    bundle_path = run_dir / config_lib.ArtifactName.METADATA
+    saved_path = tmp_path / "saved_meta.json"
+    default_path = config_lib.DEFAULT_DATA_CONFIG.metadata_path
+
+    if has_bundle:
+        bundle_path.write_text("{}", encoding="utf-8")
+    if has_saved:
+        saved_path.write_text("{}", encoding="utf-8")
+    if has_default:
+        default_path.parent.mkdir(parents=True, exist_ok=True)
+        default_path.write_text("{}", encoding="utf-8")
+
+    sample_cfg = config_lib.SampleConfig(
+        checkpoint_dir=run_dir,
+        metadata_path=explicit_path if has_explicit else None,
+    )
+    saved_cfg = config_lib.RunConfig(
+        data=config_lib.DataConfig(
+            metadata_path=saved_path,
+            buckets=(64,),
+            min_seq_len=8,
+            max_seq_len=62,
+        ),
+        train=config_lib.TrainConfig(model=test_utils.micro_model_config(max_seq_len=64)),
+    )
+    resolved = runner._resolve_sample_metadata_path(sample_cfg, run_dir, saved_cfg)
+    expected = {
+        "explicit": explicit_path,
+        "bundle": bundle_path,
+        "saved": saved_path,
+        "default": default_path,
+    }[expected_source]
+    assert resolved == expected
+
+
+def test_resolve_sample_metadata_path_missing_raises_actionable_error(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cwd_dir = tmp_path / "empty_cwd"
+    cwd_dir.mkdir()
+    monkeypatch.chdir(cwd_dir)
+
+    run_dir = tmp_path / "run_bundle"
+    run_dir.mkdir()
+    saved_cfg = config_lib.RunConfig(
+        data=config_lib.DataConfig(
+            metadata_path=tmp_path / "missing_saved.json",
+            buckets=(64,),
+            min_seq_len=8,
+            max_seq_len=62,
+        ),
+        train=config_lib.TrainConfig(model=test_utils.micro_model_config(max_seq_len=64)),
+    )
+    with pytest.raises(FileNotFoundError, match="--metadata-path") as exc_info:
+        runner._resolve_sample_metadata_path(
+            config_lib.SampleConfig(checkpoint_dir=run_dir),
+            run_dir,
+            saved_cfg,
+        )
+    message = str(exc_info.value)
+    assert str(run_dir / config_lib.ArtifactName.METADATA) in message
+    assert str(saved_cfg.data.metadata_path) in message
+
+
+def test_run_sample_standalone_lean_checkpoint_bundle(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    data_cfg, _ = test_utils.create_synthetic_data_dir(tmp_path / "train_data")
+    sampling_cfg = config_lib.SamplingConfig(num_steps=2, cfg_scale=1.5)
+    run_cfg = _make_run_cfg(tmp_path / "train_out", data_cfg, sampling_cfg=sampling_cfg)
+    run_dir = runner.run_train(run_cfg)
+
+    # Sample once from the full TrainState checkpoint as reference.
+    ref_seqs = runner.run_sample(
+        config_lib.SampleConfig(
+            checkpoint_dir=run_dir,
+            sampling=sampling_cfg,
+            length=18,
+            num_samples=2,
+            fold_family="PF00001",
+            seed=31,
+        )
+    )
+
+    # Export a lean inference-only checkpoint and assemble a self-contained bundle
+    # with config.json pointing to a nonexistent metadata path.
+    saved_cfg = config_lib.RunConfig.model_validate_json(
+        (run_dir / config_lib.ArtifactName.CONFIG).read_text(encoding="utf-8")
+    )
+    denoiser = denoiser_lib.ProteinDenoiser(config=saved_cfg.train.model)
+    bundle_dir = tmp_path / "standalone_bundle"
+    bundle_ckpt = (
+        bundle_dir / config_lib.ArtifactName.CHECKPOINTS_DIR / config_lib.CheckpointName.BEST
+    )
+    full_ckpt = run_dir / config_lib.ArtifactName.CHECKPOINTS_DIR / config_lib.CheckpointName.BEST
+    checkpoint.export_inference_checkpoint(
+        full_ckpt,
+        bundle_ckpt,
+        runner._build_variables_template(denoiser),
+        use_ema=True,
+    )
+    assert bundle_ckpt.stat().st_size < full_ckpt.stat().st_size
+
+    portable_cfg = saved_cfg.model_copy(
+        update={
+            "data": saved_cfg.data.model_copy(
+                update={"metadata_path": pathlib.Path("/nonexistent/metadata.json")}
+            )
+        }
+    )
+    (bundle_dir / config_lib.ArtifactName.CONFIG).write_text(
+        portable_cfg.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
+    shutil.copy2(data_cfg.metadata_path, bundle_dir / config_lib.ArtifactName.METADATA)
+
+    # Run from an empty working directory with no data/ directory and guard against
+    # any optimizer/TrainState allocation during inference loading.
+    empty_cwd = tmp_path / "empty_workdir"
+    empty_cwd.mkdir()
+    monkeypatch.chdir(empty_cwd)
+
+    def _forbid_train_state_init(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        raise AssertionError("Inference must not allocate TrainState or optimizer state.")
+
+    monkeypatch.setattr(train_lib, "init_train_state", _forbid_train_state_init)
+
+    bundle_seqs = runner.run_sample(
+        config_lib.SampleConfig(
+            checkpoint_dir=bundle_dir,
+            sampling=sampling_cfg,
+            length=18,
+            num_samples=2,
+            fold_family="PF00001",
+            seed=31,
+        )
+    )
+    assert bundle_seqs == ref_seqs
+    for seq in bundle_seqs:
+        assert len(seq) == 18
+        assert vocab.is_canonical_sequence(seq)

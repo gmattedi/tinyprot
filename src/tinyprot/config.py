@@ -58,6 +58,7 @@ class ArtifactName(enum.StrEnum):
     """Standard artifact filenames and subdirectories inside a run directory."""
 
     CONFIG = "config.json"
+    METADATA = "metadata.json"
     METRICS = "metrics.jsonl"
     TEST_METRICS = "test_metrics.json"
     CHECKPOINTS_DIR = "checkpoints"
