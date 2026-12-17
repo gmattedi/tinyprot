@@ -40,8 +40,8 @@ class LossOutput:
 
 
 def _masked_mean(
-    values: jt.Float[jt.Array, "batch"],  # noqa: F821
-    mask: jt.Bool[jt.Array, "batch"],  # noqa: F821
+    values: jt.Float[jt.Array, "..."],
+    mask: jt.Bool[jt.Array, "..."],
 ) -> jt.Float[jt.Array, ""]:
     """Computes the mean of ``values`` over ``mask``, returning ``0.0`` if empty."""
     count = jnp.sum(mask, dtype=jnp.int32)
@@ -126,22 +126,11 @@ def mdlm_nelbo_loss(  # noqa: PLR0917
 
     num_masked_tokens = jnp.sum(eval_mask, dtype=jnp.int32)
     preds = jnp.argmax(logits_f32, axis=-1).astype(jnp.int32)
-    num_correct = jnp.sum(eval_mask & (preds == clean_tokens), dtype=jnp.int32)
-    masked_accuracy = jnp.where(
-        num_masked_tokens > jnp.int32(0),
-        num_correct.astype(jnp.float32)
-        / jnp.maximum(num_masked_tokens, jnp.int32(1)).astype(jnp.float32),
-        jnp.float32(0.0),
-    )
+    masked_accuracy = _masked_mean((preds == clean_tokens).astype(jnp.float32), eval_mask)
 
     if compute_z_loss:
         log_z = jax.nn.logsumexp(logits_f32, axis=-1)
-        z_loss_sum = jnp.sum(jnp.where(eval_mask, log_z * log_z, jnp.float32(0.0)))
-        z_loss = jnp.where(
-            num_masked_tokens > jnp.int32(0),
-            z_loss_sum / jnp.maximum(num_masked_tokens, jnp.int32(1)).astype(jnp.float32),
-            jnp.float32(0.0),
-        )
+        z_loss = _masked_mean(log_z * log_z, eval_mask)
     else:
         z_loss = jnp.float32(0.0)
 

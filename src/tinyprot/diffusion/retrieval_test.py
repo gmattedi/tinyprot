@@ -1,15 +1,17 @@
 """Unit tests for pyhmmer homology retrieval and pyopal pairwise diversity."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import pyhmmer
 import pytest
 
 from tinyprot.data import vocab
 from tinyprot.diffusion import retrieval
+
+if TYPE_CHECKING:
+    from pyhmmer import easel as pyhmmer_easel
 
 _FAM_A = (
     "MKTLLVAGKLPADEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"
@@ -141,12 +143,12 @@ def test_phmmer_novelty_by_group_runs_single_search_and_matches_splits(
     calls = 0
 
     def _counting_search(
-        seqs: list[str],
+        seqs: Sequence[str],
         db: retrieval.ReferenceDatabase,
         exact: np.ndarray,
         evalue: float,
         cpus: int,
-    ) -> tuple[np.ndarray, np.ndarray, list[list[int]]]:
+    ) -> tuple[np.ndarray, np.ndarray, tuple[tuple[int, ...], ...]]:
         nonlocal calls
         calls += 1
         return real_search(seqs, db, exact, evalue, cpus)
@@ -179,8 +181,8 @@ def test_digitize_reference_database_reuses_targets_with_identical_metrics(
     prefixes_seen: list[str] = []
 
     def _recording_digitize(
-        sequences: list[str], alphabet: pyhmmer.easel.Alphabet, *, prefix: str
-    ) -> list[Any]:
+        sequences: Sequence[str], alphabet: "pyhmmer_easel.Alphabet", *, prefix: str
+    ) -> tuple[Any, ...]:
         prefixes_seen.append(prefix)
         return real_digitize(sequences, alphabet, prefix=prefix)
 

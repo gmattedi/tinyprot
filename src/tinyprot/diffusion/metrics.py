@@ -1,23 +1,24 @@
 """Pure-Python / NumPy / SciPy sequence-level evaluation metrics."""
 
 import collections
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import itertools
 import math
 from typing import Final
 
+import immutabledict
 import numpy as np
 from scipy import sparse, stats
 
 from tinyprot.data import properties, vocab
 
-FIDELITY_PROPERTY_NAMES: Final[tuple[str, ...]] = properties.CONT_PROPERTY_NAMES[1:]
-_NUM_FIDELITY_PROPERTIES: Final[int] = len(FIDELITY_PROPERTY_NAMES)
-_ASCII_LUT_SIZE: Final[int] = 128
-_MIN_HOMOPOLYMER_RUN: Final[int] = 2
-_MIN_CORRELATION_SAMPLES: Final[int] = 2
-_MATRIX_NDIM: Final[int] = 2
-_VARIANCE_EPS: Final[float] = 1e-12
+FIDELITY_PROPERTY_NAMES: Final = properties.CONT_PROPERTY_NAMES[1:]
+_NUM_FIDELITY_PROPERTIES: Final = len(FIDELITY_PROPERTY_NAMES)
+_ASCII_LUT_SIZE: Final = 128
+_MIN_HOMOPOLYMER_RUN: Final = 2
+_MIN_CORRELATION_SAMPLES: Final = 2
+_MATRIX_NDIM: Final = 2
+_VARIANCE_EPS: Final = 1e-12
 
 
 def _build_aa_lut() -> np.ndarray:
@@ -28,7 +29,7 @@ def _build_aa_lut() -> np.ndarray:
     return lut
 
 
-_AA_ASCII_LUT: Final[np.ndarray] = _build_aa_lut()
+_AA_ASCII_LUT: Final = _build_aa_lut()
 
 
 def _encode_ascii_aa(seq: str) -> np.ndarray:
@@ -249,7 +250,7 @@ def property_fidelity_metrics(
     generated_seqs: Sequence[str],
     *,
     mask: np.ndarray | None = None,
-) -> dict[str, float]:
+) -> Mapping[str, float]:
     """Evaluates conditioning fidelity across ``FIDELITY_PROPERTY_NAMES`` in raw physical units.
 
     Args:
@@ -258,7 +259,8 @@ def property_fidelity_metrics(
         mask: Optional boolean mask of shape ``(N, 6)`` or ``(N, 5)``.
 
     Returns:
-        Dictionary with ``r2_<prop>``, ``pearson_<prop>``, ``mae_<prop>``, and ``r2_mean``.
+        Immutable mapping with ``r2_<prop>``, ``pearson_<prop>``, ``mae_<prop>``,
+        and ``r2_mean``.
 
     Raises:
         ValueError: If array shapes are incompatible with ``len(generated_seqs)``.
@@ -289,23 +291,27 @@ def property_fidelity_metrics(
         if math.isfinite(results[f"r2_{name}"])
     ]
     results["r2_mean"] = float(np.mean(r2_values)) if r2_values else float("nan")
-    return results
+    return immutabledict.immutabledict(results)
 
 
 def property_wasserstein_metrics(
     generated_seqs: Sequence[str],
     reference_seqs: Sequence[str],
-) -> dict[str, float]:
+) -> Mapping[str, float]:
     """Computes 1D Wasserstein distances ``w1_<prop>`` across ``FIDELITY_PROPERTY_NAMES``."""
     if not generated_seqs or not reference_seqs:
-        return {f"w1_{name}": float("nan") for name in FIDELITY_PROPERTY_NAMES}
+        return immutabledict.immutabledict(
+            {f"w1_{name}": float("nan") for name in FIDELITY_PROPERTY_NAMES}
+        )
 
     gen_props = _compute_property_matrix(generated_seqs)[:, 1:]
     ref_props = _compute_property_matrix(reference_seqs)[:, 1:]
-    return {
-        f"w1_{name}": float(stats.wasserstein_distance(gen_props[:, idx], ref_props[:, idx]))
-        for idx, name in enumerate(FIDELITY_PROPERTY_NAMES)
-    }
+    return immutabledict.immutabledict(
+        {
+            f"w1_{name}": float(stats.wasserstein_distance(gen_props[:, idx], ref_props[:, idx]))
+            for idx, name in enumerate(FIDELITY_PROPERTY_NAMES)
+        }
+    )
 
 
 def distinct_kmer_ratio(seqs: Sequence[str], k: int = 3) -> float:
@@ -331,7 +337,7 @@ def distinct_kmer_ratio(seqs: Sequence[str], k: int = 3) -> float:
     return float(np.mean(ratios))
 
 
-def kmer_jaccard_diversity(seqs: Sequence[str], k: int = 3) -> dict[str, float]:
+def kmer_jaccard_diversity(seqs: Sequence[str], k: int = 3) -> Mapping[str, float]:
     """Computes uniqueness, pairwise k-mer Jaccard distance, and distinct k-mer ratio.
 
     Uses Jaccard distance ``1 - |A & B| / |A | B|`` so higher values indicate
@@ -350,12 +356,14 @@ def kmer_jaccard_diversity(seqs: Sequence[str], k: int = 3) -> dict[str, float]:
     n = len(seqs)
     unique_frac = len(set(seqs)) / float(n) if n > 0 else 0.0
     if n <= 1:
-        return {
-            "unique_frac": unique_frac,
-            mean_key: 0.0,
-            p05_key: 0.0,
-            distinct_key: distinct_kmer_ratio(seqs, k=k),
-        }
+        return immutabledict.immutabledict(
+            {
+                "unique_frac": unique_frac,
+                mean_key: 0.0,
+                p05_key: 0.0,
+                distinct_key: distinct_kmer_ratio(seqs, k=k),
+            }
+        )
 
     kmer_to_col: dict[str, int] = {}
     rows: list[int] = []
@@ -385,12 +393,14 @@ def kmer_jaccard_diversity(seqs: Sequence[str], k: int = 3) -> dict[str, float]:
     iu, ju = np.triu_indices(n, k=1)
     union_pairs = union[iu, ju]
     distances = 1.0 - np.where(union_pairs > 0, inter[iu, ju] / np.maximum(union_pairs, 1), 1.0)
-    return {
-        "unique_frac": unique_frac,
-        mean_key: float(np.mean(distances)),
-        p05_key: float(np.percentile(distances, 5)),
-        distinct_key: float(np.mean(distinct_ratios)),
-    }
+    return immutabledict.immutabledict(
+        {
+            "unique_frac": unique_frac,
+            mean_key: float(np.mean(distances)),
+            p05_key: float(np.percentile(distances, 5)),
+            distinct_key: float(np.mean(distinct_ratios)),
+        }
+    )
 
 
 def positional_entropy(seqs: Sequence[str], active_indices: Sequence[int]) -> float:
@@ -457,8 +467,8 @@ def summarize_generation_metrics(
     reference_seqs: Sequence[str],
     target_props: np.ndarray | None = None,
     target_mask: np.ndarray | None = None,
-) -> dict[str, float]:
-    """Computes a flat summary dict of Tier 2 generation health, diversity, and fidelity metrics."""
+) -> Mapping[str, float]:
+    """Computes a flat immutable mapping of Tier 2 health, diversity, and fidelity metrics."""
     summary: dict[str, float] = {
         "aa_jsd_1mer": jensen_shannon_divergence(
             aa_frequencies_1mer(generated_seqs), aa_frequencies_1mer(reference_seqs)
@@ -474,4 +484,4 @@ def summarize_generation_metrics(
     }
     if target_props is not None:
         summary.update(property_fidelity_metrics(target_props, generated_seqs, mask=target_mask))
-    return summary
+    return immutabledict.immutabledict(summary)

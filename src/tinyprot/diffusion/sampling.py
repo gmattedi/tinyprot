@@ -18,8 +18,8 @@ from tinyprot.data import properties, vocab
 from tinyprot.diffusion import schedule
 from tinyprot.model import denoiser as denoiser_lib
 
-_PROB_DENOM_EPS: Final[float] = 1e-8
-_REMASK_TIE_JITTER: Final[float] = 1e-6
+_PROB_DENOM_EPS: Final = 1e-8
+_REMASK_TIE_JITTER: Final = 1e-6
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -235,7 +235,7 @@ def sample_tokens(  # noqa: PLR0917
     See ``guided_log_probs`` for conditioning and mask tensor conventions.
 
     Raises:
-        ValueError: If ``sampler``, ``temperature``, or ``cfg_scale`` is invalid.
+        ValueError: If ``temperature``, ``cfg_scale``, or ``num_steps`` is invalid.
     """
     _validate_temperature(sampling_config.temperature)
 
@@ -390,6 +390,36 @@ def collate_prompts(
     return initial_tokens, clamp_mask | (~residue_mask), seq_mask, residue_mask, lengths
 
 
+def _resolve_pad_len(
+    prompts: Sequence[prompts_lib.PromptSpec],
+    *,
+    buckets: Sequence[int] | None,
+    pad_len: int | None,
+    max_model_len: int,
+) -> int:
+    """Validates prompt lengths and resolves the static padding length."""
+    prompt_tokens = [np.asarray(p.tokens) for p in prompts]
+    if any(tok.ndim != 1 for tok in prompt_tokens):
+        raise ValueError("All prompt tokens must be 1D arrays.")
+    max_token_len = max(int(tok.shape[0]) for tok in prompt_tokens)
+    if pad_len is not None:
+        if pad_len < max_token_len:
+            raise ValueError(
+                f"pad_len ({pad_len}) must be >= longest prompt token length ({max_token_len})."
+            )
+        resolved = pad_len
+    elif buckets is not None:
+        resolved = batch_lib.select_bucket(max_token_len, buckets)
+    else:
+        resolved = max_token_len
+
+    if resolved > max_model_len:
+        raise ValueError(
+            f"Resolved pad_len ({resolved}) exceeds denoiser max_seq_len ({max_model_len})."
+        )
+    return resolved
+
+
 def sample_prompts(
     params: Mapping[str, Any],
     denoiser: denoiser_lib.ProteinDenoiser,
@@ -420,28 +450,12 @@ def sample_prompts(
     if buckets is not None and pad_len is not None:
         raise ValueError("Specify at most one of buckets or pad_len.")
 
-    prompt_tokens = [np.asarray(p.tokens) for p in prompts]
-    if any(tok.ndim != 1 for tok in prompt_tokens):
-        raise ValueError("All prompt tokens must be 1D arrays.")
-    max_token_len = max(int(tok.shape[0]) for tok in prompt_tokens)
-    if pad_len is not None:
-        if pad_len < max_token_len:
-            raise ValueError(
-                f"pad_len ({pad_len}) must be >= longest prompt token length ({max_token_len})."
-            )
-        resolved_pad_len = pad_len
-    else:
-        resolved_pad_len = (
-            batch_lib.select_bucket(max_token_len, buckets)
-            if buckets is not None
-            else max_token_len
-        )
-
-    max_model_len = denoiser.config.trunk.max_seq_len
-    if resolved_pad_len > max_model_len:
-        raise ValueError(
-            f"Resolved pad_len ({resolved_pad_len}) exceeds denoiser max_seq_len ({max_model_len})."
-        )
+    resolved_pad_len = _resolve_pad_len(
+        prompts,
+        buckets=buckets,
+        pad_len=pad_len,
+        max_model_len=denoiser.config.trunk.max_seq_len,
+    )
 
     initial_tokens, clamp_mask, seq_mask, residue_mask, lengths = collate_prompts(
         prompts, resolved_pad_len
