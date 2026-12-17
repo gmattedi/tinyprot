@@ -65,11 +65,9 @@ Summary of the [`v0.1.0`](https://github.com/gmattedi/tinyprot/releases/tag/v0.1
 | :--- | :--- |
 | **Model** | `41.45M` parameters, `35k` steps on Swiss-Prot |
 | **Test perplexity** | `15.1` conditioned / `16.2` unconditioned *(vs. `18.2` unigram)* |
-| **Property steering** | `R² = 0.99` across 5 physicochemical properties (`GRAVY MAE 0.02`, `pI MAE 0.25`) |
+| **Property steering** | `R² = 0.99` across all 5 non-length physicochemical properties (`GRAVY MAE 0.02`, `pI MAE 0.25`) |
 | **Motif & span editing** | `100%` motif preservation, `50%` Pfam retention on `30%` masked spans |
 | **Novelty** | `0%` exact training matches (`0%` above `80%` sequence identity) |
-
-`tinyprot` is a compact, sequence-only research project focused on clean discrete diffusion baselines for proteins.
 
 ## Examples
 
@@ -82,15 +80,15 @@ Sample outputs from the pretrained checkpoint:
 
 ## Architecture
 
-- **Conditioning & embeddings:** 24-token amino acid vocabulary, sinusoidal diffusion-time embeddings, 6 continuous physicochemical properties, and categorical superkingdom / top-256 Pfam embeddings trained for classifier-free guidance.
+- **Conditioning & embeddings:** 24-token vocabulary (20 canonical amino acids + 4 special tokens), sinusoidal diffusion-time embeddings, 6 continuous physicochemical properties, and categorical superkingdom / top-256 Pfam embeddings trained for classifier-free guidance.
 - **Backbone:** 12-layer Diffusion Transformer (DiT) with Pre-RMSNorm, QK-RMSNorm, RoPE, AdaLN-Single, and SwiGLU.
-- **Discrete diffusion:** Continuous-time absorbing-state MDLM (SUBS parameterization) with ancestral (default) and ReMDM-cap reverse samplers, log-probability CFG, and a unified prompt DSL for inpainting, scaffolding, and outpainting.
+- **Discrete diffusion:** Continuous-time absorbing-state MDLM (SUBS parameterization) with ancestral (default), confidence-guided ReMDM, and ReMDM-cap reverse samplers, log-probability CFG, and a unified prompt DSL for inpainting, scaffolding, and outpainting.
 
 See [`docs/architecture.md`](docs/architecture.md) for equations, hyperparameters, and module details.
 
 ## Training and Evaluation
 
-Install the full extras (`uv sync --extra eval --extra data --extra docs`) to build Swiss-Prot splits, train from scratch, or run the evaluation suite (see [`deploy/README.md`](deploy/README.md) for cloud GPU training):
+Install the training and evaluation extras (`uv sync --extra data --extra eval`) to build Swiss-Prot splits, train from scratch, or run the evaluation suite (see [`deploy/README.md`](deploy/README.md) for cloud GPU training):
 
 ```bash
 uv run python data/prepare_swissprot.py --output-dir data --threads 8
@@ -100,7 +98,7 @@ uv run tinyprot-eval --checkpoint-dir runs/base --split TEST --checkpoint-name B
 
 ## Documentation
 
-Run `make check` (see [`Makefile`](Makefile)) for formatting, linting, type checks, tests, and docs builds, or `uv run mkdocs serve` to preview the documentation site locally.
+Run `make check` (see [`Makefile`](Makefile)) for formatting, linting, type checks, tests, and docs builds, or install `--extra docs` and run `uv run mkdocs serve` to preview the documentation site locally.
 
-- **Guides:** [Architecture](docs/architecture.md) · [Data & Conditioning](docs/data.md) · [CLI & Evaluation](docs/cli.md) · [Cloud Training](deploy/README.md)
-- **Packages:** [`tinyprot`](src/tinyprot/README.md) · [`tinyprot.data`](src/tinyprot/data/README.md) · [`tinyprot.model`](src/tinyprot/model/README.md) · [`tinyprot.diffusion`](src/tinyprot/diffusion/README.md) · [`tinyprot.training`](src/tinyprot/training/README.md) · [`data/`](data/README.md)
+- **Guides:** [Architecture](docs/architecture.md) · [Data & Conditioning](docs/data.md) · [Data Preparation](data/README.md) · [CLI & Evaluation](docs/cli.md) · [Cloud Training](deploy/README.md)
+- **Packages:** [`tinyprot`](src/tinyprot/README.md) · [`tinyprot.data`](src/tinyprot/data/README.md) · [`tinyprot.model`](src/tinyprot/model/README.md) · [`tinyprot.diffusion`](src/tinyprot/diffusion/README.md) · [`tinyprot.training`](src/tinyprot/training/README.md)

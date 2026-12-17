@@ -1,16 +1,16 @@
 # Cloud Training on Vertex AI (`deploy/`)
 
-Lean, cost-guarded workflow for building a `linux/amd64` GPU container via Cloud Build and running `tinyprot` training and Tier 3 evaluation on **Vertex AI Custom Jobs** (auto-terminating Spot GPUs co-located in `us-central1`).
+Workflow for building a `linux/amd64` GPU container via Cloud Build and running `tinyprot` training and full test evaluation on **Vertex AI Custom Jobs** (Spot or On-Demand GPUs co-located in a single region).
 
 All deploy CLIs are typed Python scripts powered by `tyro` (run `--help` on any script for full options).
 
-## Cost Guardrails Built In
+## Design Highlights
 
-- **Single-region co-location (`us-central1`):** GCS bucket, Artifact Registry, and Vertex AI workers all live in `us-central1` for **$0.00** intra-region egress.
-- **Lean image (~3.5–4 GB):** `python:3.12-slim` + `uv` + `jax[cuda12]` wheels (no 15+ GB CUDA-devel base image) with a strict `.dockerignore` (< 1 MB Cloud Build upload).
-- **Automatic cleanup policies:** Artifact Registry keeps only the 3 most recent versions and purges older tagged and untagged images after 1 day; GCS aborts incomplete multipart uploads after 1 day and purges `tmp/` after 7 days; the Cloud Build bucket purges tarballs after 7 days.
-- **Spot + atomic auto-resume + persistent XLA cache:** Defaults to `scheduling.strategy: SPOT` (~65–70% cheaper than On-Demand) with a hard `scheduling.timeout`. `deploy/entrypoint.py` stages the ~95 MB dataset once into `/tmp/tinyprot_data` and automatically detects the latest `checkpoints/latest.msgpack` under `TINYPROT_AUTO_RESUME_ROOT` on Spot restart. `JAX_COMPILATION_CACHE_DIR` points to `/gcs/<bucket>/tmp/jax_cache` (inside the 7-day auto-expiring `tmp/` prefix) so Spot restarts skip XLA recompilation.
-- **Fail-fast GPU guard:** Every Vertex AI job sets `TINYPROT_REQUIRE_GPU=1`, so `deploy/entrypoint.py` checks `jax.default_backend() == "gpu"` at startup and exits non-zero immediately if CUDA fails to initialize rather than burning GPU VM billing on CPU fallback.
+- **Single-region co-location:** GCS bucket, Artifact Registry, and Vertex AI workers live in the same region (default `us-central1`).
+- **Lean container image:** `python:3.12-slim` + `uv` + `jax[cuda12]` wheels with a strict `.dockerignore`.
+- **Automatic cleanup policies:** Artifact Registry retains the 3 most recent versions and purges older tagged/untagged images after 1 day; GCS aborts incomplete multipart uploads after 1 day and expires `tmp/` after 7 days.
+- **Spot auto-resume & persistent XLA cache:** Defaults to `scheduling.strategy: SPOT` with a hard `scheduling.timeout`. `deploy/entrypoint.py` stages the dataset once into `/tmp/tinyprot_data`, auto-resumes from the latest `checkpoints/latest.msgpack` under `TINYPROT_AUTO_RESUME_ROOT` after Spot preemption, and caches compiled XLA artifacts in `/gcs/<bucket>/tmp/jax_cache`.
+- **Fail-fast GPU check:** Every Vertex AI job sets `TINYPROT_REQUIRE_GPU=1`, so `deploy/entrypoint.py` verifies `jax.default_backend() == "gpu"` at startup and exits non-zero if CUDA fails to initialize.
 
 ---
 
@@ -27,13 +27,13 @@ uv run python deploy/setup_gcp.py --region "${GCP_REGION}" --dry-run
 uv run python deploy/setup_gcp.py --region "${GCP_REGION}"
 ```
 
-> **Note:** `deploy/setup_gcp.py` and `deploy/submit_vertex.py` read `GCP_PROJECT` and `GCS_BUCKET` from the environment, but default `--region` to `us-central1` rather than reading `GCP_REGION` — always pass `--region "${GCP_REGION}"` explicitly if you override the default region.
+> **Note:** Pass `--region` explicitly if not using `us-central1` (the scripts read `GCP_PROJECT` and `GCS_BUCKET` from the environment, not `GCP_REGION`).
 
-This idempotently enables APIs (`aiplatform`, `artifactregistry`, `cloudbuild`, `storage`), creates the `us-central1` Standard GCS bucket + lifecycle rules, creates the `tinyprot` Artifact Registry repo + 3-version cleanup policy, and attaches a 7-day lifecycle rule to `gs://${GCP_PROJECT}_cloudbuild`.
+This idempotently enables required APIs (`aiplatform`, `artifactregistry`, `cloudbuild`, `storage`), creates the regional GCS bucket with lifecycle rules, creates the `tinyprot` Artifact Registry repository with cleanup policies, and attaches a 7-day lifecycle rule to `gs://${GCP_PROJECT}_cloudbuild` if it already exists.
 
-## 2. Upload Dataset Splits (~95 MB)
+## 2. Upload Dataset Splits
 
-Upload the prepared Swiss-Prot splits from `data/` to your single-region bucket:
+Upload the prepared Swiss-Prot splits from `data/` to your bucket:
 
 ```bash
 gcloud storage cp \
@@ -46,7 +46,7 @@ gcloud storage cp \
 
 ## 3. Build `linux/amd64` GPU Image via Cloud Build
 
-Build remotely on Cloud Build's default `e2-medium` machine (covered by the 2,500 free build-minutes/month tier) so ARM hosts (e.g. Raspberry Pi / Apple Silicon) never cross-compile locally:
+Build remotely on Cloud Build so ARM hosts (e.g., Apple Silicon) do not need local `x86_64` cross-compilation:
 
 ```bash
 gcloud builds submit \
@@ -57,43 +57,43 @@ gcloud builds submit \
   .
 ```
 
-> **Tip:** Passing `--gcs-source-staging-dir="gs://${GCS_BUCKET}/tmp/cloudbuild-source"` stages Cloud Build source tarballs inside your single-region bucket (covered by its 7-day `tmp/` lifecycle deletion rule) so builds never create a stray multi-region `gs://${GCP_PROJECT}_cloudbuild` bucket.
+Staging build sources under `gs://${GCS_BUCKET}/tmp/cloudbuild-source` keeps tarballs inside your regional bucket's 7-day `tmp/` expiry prefix instead of creating a separate multi-region Cloud Build bucket.
 
-## 4. Smoke Test First (< $0.25)
+## 4. Smoke Test
 
-Always verify CUDA/cuDNN, `/tmp/tinyprot_data` staging, production `batch_size=256` VRAM headroom across bucket 512, throughput, and GCS checkpointing with a short 30-step smoke job before launching a multi-hour run:
+Verify CUDA/cuDNN, dataset staging, VRAM headroom at full batch size (`256`, max sequence length `512`), throughput, and GCS checkpointing with a short 30-step smoke job (writes to `runs/smoke-test/` by default):
 
 ```bash
-# Preview generated Vertex AI config.yaml and cost ceiling without submitting
+# Preview generated Vertex AI config.yaml without submitting
 uv run python deploy/submit_vertex.py --mode smoke --region "${GCP_REGION}" --dry-run
 
-# Submit 30-step Spot A100 smoke test (batch_size=256, hard timeout: 1800s; typical runtime: 5-8 min, < $0.25)
+# Submit 30-step Spot A100 smoke test (hard timeout: 1800s; typical runtime: 5–8 min)
 uv run python deploy/submit_vertex.py --mode smoke --region "${GCP_REGION}"
 ```
 
-## 5. Full Spot A100 Training (~$3.50–$4.00)
+## 5. Full GPU Training
 
-Launch the full 35k-step `tinyprot-base` run (`batch_size=256`, `eval_every=2500`, `checkpoint_every=2500`, `timeout_s=21600`):
+Launch a 35k-step training run (`batch_size=256`, `eval_every=2500`, `checkpoint_every=2500`, `timeout_s=21600`; typical runtime ~3–3.5h on A100):
 
 ```bash
 uv run python deploy/submit_vertex.py --mode train --run-name tinyprot-base --region "${GCP_REGION}" --dry-run
 uv run python deploy/submit_vertex.py --mode train --run-name tinyprot-base --region "${GCP_REGION}"
 ```
 
-GPU and strategy options:
+GPU presets:
 
-| Preset (`--gpu`) | Machine Type | vCPUs | Accelerator | Approx. Spot | Approx. On-Demand |
-| :--- | :--- | ---: | :--- | ---: | ---: |
-| `t4` | `n1-standard-4` | 4 | 1× NVIDIA T4 16 GB | ~$0.18/hr | ~$0.55/hr |
-| `l4` | `g2-standard-8` | 8 | 1× NVIDIA L4 24 GB | ~$0.35/hr | ~$1.05/hr |
-| `a100` *(default)* | `a2-highgpu-1g` | 12 | 1× NVIDIA A100 40 GB | ~$1.20/hr | ~$3.70/hr |
-| `h100` | `a3-highgpu-1g` | 26 | 1× NVIDIA H100 80 GB | ~$3.50/hr | ~$11.00/hr |
+| Preset (`--gpu`) | Machine Type | vCPUs | Accelerator |
+| :--- | :--- | ---: | :--- |
+| `t4` | `n1-standard-4` | 4 | 1× NVIDIA T4 16 GB |
+| `l4` | `g2-standard-8` | 8 | 1× NVIDIA L4 24 GB |
+| `a100` *(default)* | `a2-highgpu-1g` | 12 | 1× NVIDIA A100 40 GB |
+| `h100` | `a3-highgpu-1g` | 26 | 1× NVIDIA H100 80 GB |
 
 Pass extra `tinyprot-train` or `tinyprot-eval` flags after `--` (e.g., `-- --seed 42`). If Spot capacity is unavailable, switch to `--strategy ON_DEMAND`.
 
-## 6. Post-Training Tier 3 Evaluation (~$0.30)
+## 6. Post-Training Evaluation
 
-Run full `tinyprot-eval` (conditioning attribution, `pyhmmer` novelty/Pfam retrieval, `pyopal` diversity) on the saved `BEST` checkpoint (`--retrieval-cpus` automatically matches the selected GPU preset's vCPUs; typical runtime ~15 min on Spot A100):
+Run full `tinyprot-eval` (conditioning attribution, `pyhmmer` novelty/Pfam retrieval, and `pyopal` diversity) on the saved `BEST` checkpoint (`--retrieval-cpus` automatically matches the selected GPU preset's vCPUs; typical runtime ~15 min on A100):
 
 ```bash
 uv run python deploy/submit_vertex.py --mode eval --run-name tinyprot-base --region "${GCP_REGION}" --dry-run
@@ -102,14 +102,14 @@ uv run python deploy/submit_vertex.py --mode eval --run-name tinyprot-base --reg
 
 ## 7. Monitor & Pull Artifacts
 
-Stream logs and check active jobs:
+Stream logs and list jobs:
 
 ```bash
 gcloud ai custom-jobs list --region="${GCP_REGION}" --project="${GCP_PROJECT}"
 gcloud ai custom-jobs stream-logs <JOB_ID> --region="${GCP_REGION}" --project="${GCP_PROJECT}"
 ```
 
-Download `best.msgpack`, `config.json`, `metrics.jsonl`, and `test_metrics.json` locally for sampling and inspection (note: recursive `cp -r` also pulls `checkpoints/latest.msgpack`; full training checkpoints are ~633 MB each before lean inference export):
+Download checkpoints, config, logs, and `test_metrics.json` locally for sampling and inspection:
 
 ```bash
 gcloud storage cp -r \
@@ -117,9 +117,9 @@ gcloud storage cp -r \
   runs/tinyprot-base/
 ```
 
-## 8. Post-Run Cost Hygiene
+## 8. Cleanup
 
-Verify no jobs remain running and delete failed or smoke-test run directories from GCS:
+Verify no jobs remain running and remove temporary or smoke-test run directories from GCS:
 
 ```bash
 gcloud ai custom-jobs list \
@@ -127,6 +127,5 @@ gcloud ai custom-jobs list \
   --project="${GCP_PROJECT}" \
   --filter="state=JOB_STATE_RUNNING OR state=JOB_STATE_PENDING"
 
-# Remove smoke-test artifacts once verified
 gcloud storage rm -r "gs://${GCS_BUCKET}/tinyprot/runs/smoke-test/"
 ```
