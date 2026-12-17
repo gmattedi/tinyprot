@@ -9,7 +9,7 @@ import jax.numpy as jnp
 from tinyprot import config as config_lib
 from tinyprot import jaxtypes as jt
 
-_WEIGHT_DENOM_EPS: Final[float] = 1e-12
+_WEIGHT_DENOM_EPS: Final = 1e-12
 
 
 def _as_float32(t: jt.Float[jt.Array, "..."] | float) -> jt.Float[jt.Array, "..."]:

@@ -4,6 +4,7 @@ from collections.abc import Mapping, Sequence
 import dataclasses
 from typing import TYPE_CHECKING, Any, Final
 
+import immutabledict
 import numpy as np
 
 if TYPE_CHECKING:
@@ -20,14 +21,14 @@ try:
 except ImportError:
     pyopal = None
 
-_SW_SCORING_MATRIX: Final[str] = "BLOSUM62"
-_SW_GAP_OPEN: Final[int] = 11
-_SW_GAP_EXTEND: Final[int] = 1
-_NOVELTY_ID_50: Final[float] = 0.50
-_NOVELTY_ID_40: Final[float] = 0.40
-_HIGH_ID_80: Final[float] = 0.80
-_MIN_PAIRWISE_SEQS: Final[int] = 2
-_NOVELTY_METRIC_KEYS: Final[tuple[str, ...]] = (
+_SW_SCORING_MATRIX: Final = "BLOSUM62"
+_SW_GAP_OPEN: Final = 11
+_SW_GAP_EXTEND: Final = 1
+_NOVELTY_ID_50: Final = 0.50
+_NOVELTY_ID_40: Final = 0.40
+_HIGH_ID_80: Final = 0.80
+_MIN_PAIRWISE_SEQS: Final = 2
+_NOVELTY_METRIC_KEYS: Final = (
     "exact_match_rate",
     "median_nn_id",
     "p95_nn_id",
@@ -36,7 +37,7 @@ _NOVELTY_METRIC_KEYS: Final[tuple[str, ...]] = (
     "frac_nn_id_gt_80",
     "hit_rate_e1e3",
 )
-_FAMILY_METRIC_KEYS: Final[tuple[str, ...]] = (
+_FAMILY_METRIC_KEYS: Final = (
     "family_top1_acc",
     "family_top5_acc",
     "novel_family_top1_acc",
@@ -81,12 +82,13 @@ class ReferenceDatabase:
         return len(self.sequences)
 
 
-def _require_optional_dep(module: object, name: str, purpose: str) -> None:
+def _require_optional_dep[T](module: T | None, name: str, purpose: str) -> T:
     if module is None:
         raise ImportError(
             f"{name} is required for {purpose}. "
             "Install optional eval dependencies with `uv sync --extra eval`."
         )
+    return module
 
 
 def _alignment_identity_min_len(alignment: "pyhmmer_plan7.Alignment") -> float:
@@ -108,25 +110,27 @@ def _decode_ref_index(name: str | bytes) -> int:
     return int(text.removeprefix("ref_"))
 
 
-def _empty_retrieval_results(*, include_pfam: bool, include_superkingdom: bool) -> dict[str, float]:
+def _empty_retrieval_results(
+    *, include_pfam: bool, include_superkingdom: bool
+) -> Mapping[str, float]:
     out = dict.fromkeys(_NOVELTY_METRIC_KEYS, 0.0)
     if include_pfam:
         out.update(dict.fromkeys(_FAMILY_METRIC_KEYS, 0.0))
     if include_superkingdom:
         out["superkingdom_top1_acc"] = 0.0
-    return out
+    return immutabledict.immutabledict(out)
 
 
 def _digitize_sequences(
     sequences: Sequence[str], alphabet: "pyhmmer_easel.Alphabet", *, prefix: str
-) -> list[Any]:
+) -> tuple[Any, ...]:
     """Digitizes non-empty sequences with indexed ``{prefix}_{idx}`` names."""
-    assert pyhmmer is not None
-    return [
-        pyhmmer.easel.TextSequence(name=f"{prefix}_{idx}", sequence=seq).digitize(alphabet)
+    hmmer = _require_optional_dep(pyhmmer, "pyhmmer", "digitizing sequences for phmmer")
+    return tuple(
+        hmmer.easel.TextSequence(name=f"{prefix}_{idx}", sequence=seq).digitize(alphabet)
         for idx, seq in enumerate(sequences)
         if seq
-    ]
+    )
 
 
 def digitize_reference_database(ref_db: ReferenceDatabase) -> ReferenceDatabase:
@@ -135,14 +139,15 @@ def digitize_reference_database(ref_db: ReferenceDatabase) -> ReferenceDatabase:
     Raises:
         ImportError: If ``pyhmmer`` is not installed.
     """
-    _require_optional_dep(pyhmmer, "pyhmmer", "pre-digitizing reference databases for phmmer")
-    assert pyhmmer is not None
+    hmmer = _require_optional_dep(
+        pyhmmer, "pyhmmer", "pre-digitizing reference databases for phmmer"
+    )
     if ref_db.digital_targets is not None:
         return ref_db
-    alphabet = pyhmmer.easel.Alphabet.amino()
+    alphabet = hmmer.easel.Alphabet.amino()
     targets = _digitize_sequences(ref_db.sequences, alphabet, prefix="ref")
     return dataclasses.replace(
-        ref_db, digital_targets=pyhmmer.easel.DigitalSequenceBlock(alphabet, targets)
+        ref_db, digital_targets=hmmer.easel.DigitalSequenceBlock(alphabet, targets)
     )
 
 
@@ -152,22 +157,22 @@ def _run_phmmer_search(
     exact_matches: np.ndarray,
     evalue_threshold: float,
     cpus: int,
-) -> tuple[np.ndarray, np.ndarray, list[list[int]]]:
+) -> tuple[np.ndarray, np.ndarray, tuple[tuple[int, ...], ...]]:
     """Runs ``phmmer`` and collects nearest-neighbor IDs and significant hits."""
-    assert pyhmmer is not None
+    hmmer = _require_optional_dep(pyhmmer, "pyhmmer", "homology novelty and retrieval evaluation")
     n_queries = len(generated_seqs)
     nn_ids = np.where(exact_matches, 1.0, 0.0).astype(np.float64)
     has_sig_hit = np.zeros(n_queries, dtype=bool)
-    sig_hit_ref_indices: list[list[int]] = [[] for _ in range(n_queries)]
+    sig_hit_ref_indices: list[tuple[int, ...]] = [() for _ in range(n_queries)]
     non_empty_query_indices = [idx for idx, seq in enumerate(generated_seqs) if seq]
     if not non_empty_query_indices or not any(ref_db.sequences):
-        return nn_ids, has_sig_hit, sig_hit_ref_indices
+        return nn_ids, has_sig_hit, tuple(sig_hit_ref_indices)
 
-    alphabet = pyhmmer.easel.Alphabet.amino()
+    alphabet = hmmer.easel.Alphabet.amino()
     queries = _digitize_sequences(generated_seqs, alphabet, prefix="q")
     target_block = digitize_reference_database(ref_db).digital_targets
     search_e = max(evalue_threshold, 10.0)
-    top_hits_iter = pyhmmer.hmmer.phmmer(
+    top_hits_iter = hmmer.hmmer.phmmer(
         queries,
         target_block,  # ty: ignore[invalid-argument-type]
         cpus=cpus,
@@ -192,9 +197,9 @@ def _run_phmmer_search(
         if sig_candidates:
             sig_candidates.sort()
             has_sig_hit[q_idx] = True
-            sig_hit_ref_indices[q_idx] = [ref_idx for _, _, ref_idx in sig_candidates]
+            sig_hit_ref_indices[q_idx] = tuple(ref_idx for _, _, ref_idx in sig_candidates)
 
-    return nn_ids, has_sig_hit, sig_hit_ref_indices
+    return nn_ids, has_sig_hit, tuple(sig_hit_ref_indices)
 
 
 def _family_retrieval_metrics(
@@ -202,7 +207,7 @@ def _family_retrieval_metrics(
     ref_db: ReferenceDatabase,
     sig_hit_ref_indices: Sequence[Sequence[int]],
     nn_ids: np.ndarray,
-) -> dict[str, float]:
+) -> Mapping[str, float]:
     """Computes top-1, top-5, and novel (<50% / <40% ID) Pfam retrieval accuracy."""
     eval_count = top1_hits = top5_hits = novel_50_hits = novel_40_hits = 0
     for q_idx, target_pfam in enumerate(target_pfams):
@@ -222,21 +227,23 @@ def _family_retrieval_metrics(
             top5_hits += 1
 
     if eval_count == 0:
-        return dict.fromkeys(_FAMILY_METRIC_KEYS, 0.0)
+        return immutabledict.immutabledict(dict.fromkeys(_FAMILY_METRIC_KEYS, 0.0))
     denom = float(eval_count)
-    return {
-        "family_top1_acc": top1_hits / denom,
-        "family_top5_acc": top5_hits / denom,
-        "novel_family_top1_acc": novel_50_hits / denom,
-        "novel_family_top1_acc_40": novel_40_hits / denom,
-    }
+    return immutabledict.immutabledict(
+        {
+            "family_top1_acc": top1_hits / denom,
+            "family_top5_acc": top5_hits / denom,
+            "novel_family_top1_acc": novel_50_hits / denom,
+            "novel_family_top1_acc_40": novel_40_hits / denom,
+        }
+    )
 
 
 def _superkingdom_retrieval_metrics(
     target_superkingdoms: Sequence[int | None],
     ref_db: ReferenceDatabase,
     sig_hit_ref_indices: Sequence[Sequence[int]],
-) -> dict[str, float]:
+) -> Mapping[str, float]:
     """Computes top-1 superkingdom retrieval accuracy over non-null targets."""
     eval_count = top1_hits = 0
     for q_idx, target_sk in enumerate(target_superkingdoms):
@@ -246,26 +253,30 @@ def _superkingdom_retrieval_metrics(
         hit_refs = sig_hit_ref_indices[q_idx]
         if hit_refs and ref_db.superkingdom_ids[hit_refs[0]] == target_sk:
             top1_hits += 1
-    return {"superkingdom_top1_acc": top1_hits / float(eval_count) if eval_count > 0 else 0.0}
+    return immutabledict.immutabledict(
+        {"superkingdom_top1_acc": top1_hits / float(eval_count) if eval_count > 0 else 0.0}
+    )
 
 
 def _summarize_novelty(
     exact_matches: np.ndarray,
     nn_ids: np.ndarray,
     has_sig_hit: np.ndarray,
-) -> dict[str, float]:
+) -> Mapping[str, float]:
     """Aggregates per-query novelty arrays into summary metrics."""
     if exact_matches.size == 0:
         return _empty_retrieval_results(include_pfam=False, include_superkingdom=False)
-    return {
-        "exact_match_rate": float(np.mean(exact_matches)),
-        "median_nn_id": float(np.median(nn_ids)),
-        "p95_nn_id": float(np.percentile(nn_ids, 95)),
-        "max_nn_id": float(np.max(nn_ids)),
-        "frac_nn_id_gt_50": float(np.mean(nn_ids > _NOVELTY_ID_50)),
-        "frac_nn_id_gt_80": float(np.mean(nn_ids > _HIGH_ID_80)),
-        "hit_rate_e1e3": float(np.mean(has_sig_hit)),
-    }
+    return immutabledict.immutabledict(
+        {
+            "exact_match_rate": float(np.mean(exact_matches)),
+            "median_nn_id": float(np.median(nn_ids)),
+            "p95_nn_id": float(np.percentile(nn_ids, 95)),
+            "max_nn_id": float(np.max(nn_ids)),
+            "frac_nn_id_gt_50": float(np.mean(nn_ids > _NOVELTY_ID_50)),
+            "frac_nn_id_gt_80": float(np.mean(nn_ids > _HIGH_ID_80)),
+            "hit_rate_e1e3": float(np.mean(has_sig_hit)),
+        }
+    )
 
 
 def _validate_phmmer_args(evalue_threshold: float, cpus: int) -> None:
@@ -288,7 +299,7 @@ def phmmer_novelty_by_group(
     evalue_threshold: float = 1e-3,
     cpus: int = 1,
     combined_key: str | None = None,
-) -> dict[str, dict[str, float]]:
+) -> Mapping[str, Mapping[str, float]]:
     """Evaluates ``phmmer`` novelty across named sequence groups in a single DB search.
 
     Concatenates all non-empty groups into one ``phmmer`` pass so ``ref_db`` is
@@ -303,7 +314,8 @@ def phmmer_novelty_by_group(
         combined_key: Optional output key for combined metrics over all sequences.
 
     Returns:
-        Mapping from non-empty group name (plus ``combined_key``) to novelty dicts.
+        Immutable mapping from non-empty group name (plus ``combined_key``) to
+        novelty metric mappings.
 
     Raises:
         ImportError: If ``pyhmmer`` is not installed.
@@ -319,14 +331,14 @@ def phmmer_novelty_by_group(
             all_seqs.extend(seqs)
             slices.append((name, start, len(all_seqs)))
     if not all_seqs:
-        return {}
+        return immutabledict.immutabledict()
 
     exact_matches = _exact_match_flags(all_seqs, ref_db)
     nn_ids, has_sig_hit, _ = _run_phmmer_search(
         all_seqs, ref_db, exact_matches, evalue_threshold, cpus
     )
 
-    summaries = {
+    summaries: dict[str, Mapping[str, float]] = {
         name: _summarize_novelty(
             exact_matches[start:end], nn_ids[start:end], has_sig_hit[start:end]
         )
@@ -334,7 +346,7 @@ def phmmer_novelty_by_group(
     }
     if combined_key is not None:
         summaries[combined_key] = _summarize_novelty(exact_matches, nn_ids, has_sig_hit)
-    return summaries
+    return immutabledict.immutabledict(summaries)
 
 
 def phmmer_novelty_and_retrieval(
@@ -345,7 +357,7 @@ def phmmer_novelty_and_retrieval(
     target_superkingdoms: Sequence[int | None] | None = None,
     evalue_threshold: float = 1e-3,
     cpus: int = 1,
-) -> dict[str, float]:
+) -> Mapping[str, float]:
     """Evaluates memorization, novelty, and conditioned retrieval via ``phmmer``.
 
     Alignment identity for each hit is ``matches / min(query_length, target_length)``
@@ -361,7 +373,7 @@ def phmmer_novelty_and_retrieval(
         cpus: Number of worker threads passed to ``pyhmmer.hmmer.phmmer``.
 
     Returns:
-        Flat dictionary of novelty/memorization and optional retrieval accuracies.
+        Flat immutable mapping of novelty/memorization and optional retrieval accuracies.
 
     Raises:
         ImportError: If ``pyhmmer`` is not installed.
@@ -390,14 +402,14 @@ def phmmer_novelty_and_retrieval(
         generated_seqs, ref_db, exact_matches, evalue_threshold, cpus
     )
 
-    results = _summarize_novelty(exact_matches, nn_ids, has_sig_hit)
+    results = dict(_summarize_novelty(exact_matches, nn_ids, has_sig_hit))
     if target_pfams is not None:
         results.update(_family_retrieval_metrics(target_pfams, ref_db, sig_hit_ref_indices, nn_ids))
     if target_superkingdoms is not None:
         results.update(
             _superkingdom_retrieval_metrics(target_superkingdoms, ref_db, sig_hit_ref_indices)
         )
-    return results
+    return immutabledict.immutabledict(results)
 
 
 def pairwise_identity_diversity(
@@ -405,7 +417,7 @@ def pairwise_identity_diversity(
     *,
     max_seqs: int = 256,
     cluster_threshold: float = 0.50,
-) -> dict[str, float]:
+) -> Mapping[str, float]:
     """Computes pairwise Smith-Waterman identity diversity using ``pyopal`` SIMD.
 
     Aligns up to ``max_seqs`` leading sequences with BLOSUM62 Smith-Waterman
@@ -418,15 +430,14 @@ def pairwise_identity_diversity(
         cluster_threshold: Identity threshold in ``(0, 1]`` for greedy clustering.
 
     Returns:
-        Dictionary with ``pw_id_mean``, ``pw_id_p95``, and
+        Immutable mapping with ``pw_id_mean``, ``pw_id_p95``, and
         ``effective_50id_cluster_ratio``.
 
     Raises:
         ImportError: If ``pyopal`` is not installed.
         ValueError: If ``max_seqs <= 0`` or ``cluster_threshold`` is outside ``(0, 1]``.
     """
-    _require_optional_dep(pyopal, "pyopal", "SIMD pairwise identity diversity evaluation")
-    assert pyopal is not None
+    opal = _require_optional_dep(pyopal, "pyopal", "SIMD pairwise identity diversity evaluation")
 
     if max_seqs <= 0:
         raise ValueError(f"max_seqs must be positive, got {max_seqs}.")
@@ -436,14 +447,16 @@ def pairwise_identity_diversity(
     subset = list(seqs[:max_seqs])
     n = len(subset)
     if n < _MIN_PAIRWISE_SEQS:
-        return {
-            "pw_id_mean": 0.0,
-            "pw_id_p95": 0.0,
-            "effective_50id_cluster_ratio": 1.0 if n == 1 else 0.0,
-        }
+        return immutabledict.immutabledict(
+            {
+                "pw_id_mean": 0.0,
+                "pw_id_p95": 0.0,
+                "effective_50id_cluster_ratio": 1.0 if n == 1 else 0.0,
+            }
+        )
 
-    db = pyopal.Database(subset)
-    aligner = pyopal.Aligner(
+    db = opal.Database(subset)
+    aligner = opal.Aligner(
         scoring_matrix=_SW_SCORING_MATRIX,
         gap_open=_SW_GAP_OPEN,
         gap_extend=_SW_GAP_EXTEND,
@@ -467,8 +480,10 @@ def pairwise_identity_diversity(
         if all(id_matrix[idx, rep] < cluster_threshold for rep in representatives):
             representatives.append(idx)
 
-    return {
-        "pw_id_mean": float(np.mean(pw_ids)),
-        "pw_id_p95": float(np.percentile(pw_ids, 95)),
-        "effective_50id_cluster_ratio": len(representatives) / float(n),
-    }
+    return immutabledict.immutabledict(
+        {
+            "pw_id_mean": float(np.mean(pw_ids)),
+            "pw_id_p95": float(np.percentile(pw_ids, 95)),
+            "effective_50id_cluster_ratio": len(representatives) / float(n),
+        }
+    )
