@@ -16,7 +16,28 @@ flowchart LR
     H["ProteinDiffusionHead<br/>(AdaLN-Zero + RMSNorm + float32 Linear)"] --> L["20-AA SUBS Logits<br/>(B, L, 20)"]
 ```
 
-## Quickstart
+## Pretrained Model (`base-35k-v2`)
+
+Try `tinyprot` on CPU or GPU in under a minute using the self-contained [`v0.1.0`](https://github.com/gmattedi/tinyprot/releases/tag/v0.1.0) GitHub Release bundle (~`150 MB`: lean EMA weights + `config.json` + `metadata.json` + `test_metrics.json`; inference only needs `uv sync`, or `uv sync --extra cuda12` on NVIDIA GPUs):
+
+```bash
+uv sync
+mkdir -p runs
+curl -fL https://github.com/gmattedi/tinyprot/releases/download/v0.1.0/tinyprot-base-35k-v2.tar.gz \
+  | tar -xz -C runs
+
+# metadata.json is auto-discovered from runs/base-35k-v2/metadata.json
+uv run tinyprot-sample \
+  --checkpoint-dir runs/base-35k-v2 \
+  --prompt "[25]HE__H[25]" \
+  --num-samples 4 \
+  --seed 3 \
+  --output-fasta outputs/scaffold.fasta
+```
+
+Headline held-out `TEST` benchmarks (41.45M params, 35k steps, ~$3.85 on 1× Spot A100; see full table and limitations in [`README.md`](https://github.com/gmattedi/tinyprot#pretrained-model-base-35k-v2)): `PPL = 15.13` full cond (`16.20` uncond), physicochemical steering `R²_mean = 0.9906`, `aa_jsd_2mer = 0.00098`, `effective_50id = 1.000`, `clamp_integrity = 100%`, and `65.2%` Pfam precision among significant `phmmer` hits (`2.93%` Top-1 recall, `0.0%` exact train matches).
+
+## Quickstart (Train from Scratch)
 
 ### 1. Install Dependencies
 
@@ -66,7 +87,7 @@ uv run tinyprot-sample \
 
 - **Guide:**
   - [Architecture & Diffusion Formulation](architecture.md) — continuous-time MDLM (SUBS), Ancestral MDLM / ReMDM / ReMDM-cap, log-prob CFG, 80/20 masking, and `Featurizer -> Trunk -> Head`.
-  - [Data & Conditioning](data.md) — homology-free Swiss-Prot pipeline, 30%-id MMseqs2 clustering, `pyhmmer` leakage audit, conditioning signals, static buckets, and prompt DSL.
+  - [Data & Conditioning](data.md) — homology-free Swiss-Prot pipeline, 30%-id MMseqs2 clustering, MMseqs2 / `pyhmmer` leakage audit, conditioning signals, static buckets, and prompt DSL.
   - [CLI & Evaluation](cli.md) — `tinyprot-train`, `tinyprot-eval`, `tinyprot-sample` workflows and the 3-tier evaluation suite.
 - **API Reference:**
   - [Config & Jaxtyping](api/config.md) · [Data](api/data.md) · [Model](api/model.md) · [Diffusion](api/diffusion.md) · [Training](api/training.md) · [Runner](api/runner.md)

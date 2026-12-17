@@ -22,8 +22,6 @@ data/metadata.json
 *.npz
 data/raw/
 checkpoints/
-!pretrained_weights/checkpoints/
-!pretrained_weights/checkpoints/**
 outputs/
 runs/
 wandb/

@@ -38,7 +38,7 @@ uv run tinyprot-eval \
   --retrieval-cpus 12
 ```
 
-Default Tier 3 `TEST` evaluation uses `num_t_draws=8`, `num_uncond_samples=512`, `num_cond_samples=512`, `family_samples_per_family=2`, and `num_inpaint_samples=128` (completing in ~5–10 min on a Spot A100 with `--retrieval-cpus` matched to the machine's vCPUs).
+Default Tier 3 `TEST` evaluation uses `num_t_draws=8`, `num_uncond_samples=512`, `num_cond_samples=512`, `family_samples_per_family=2`, and `num_inpaint_samples=128` (completing in ~15–16 min on a Spot A100 with `--retrieval-cpus` matched to the machine's vCPUs).
 
 Fast Tier 2 validation pass (skips `pyhmmer` retrieval and `pyopal` diversity):
 
@@ -52,6 +52,8 @@ uv run tinyprot-eval \
 Passing a parent experiment directory (e.g., `runs/base`) automatically resolves the latest timestamped run containing `checkpoints/`. Metrics are printed as a Rich table and saved as JSON (`test_metrics.json` for full `TEST` runs, or `<split>_metrics[_fast].json`).
 
 ### Sampling (`tinyprot-sample`)
+
+When sampling from a self-contained release bundle (e.g., `runs/base-35k-v2`), `metadata.json` is automatically discovered from `<checkpoint-dir>/metadata.json` — no `--metadata-path` flag or local `data/` directory is required.
 
 De novo sampling:
 
@@ -129,7 +131,7 @@ Computed by [`evaluate_test`](api/training.md#tinyprot.training.eval.evaluate_te
 
 - **Conditioning Attribution:** Paired exact NELBO and perplexity across 4 ablations (`uncond`, `physchem_only`, `family_only`, `full_cond`) with `delta_nll_physchem`, `delta_nll_family`, and `delta_nll_full_cond`.
 - **Multi-Fraction Spans:** Deterministic `inpaint`, `outpaint_n`, and `outpaint_c` likelihoods and accuracies across `{15%, 30%, 50%}` span fractions.
-- **Inpainting/Outpainting Sampling (`inpaint_sample/*`):** Generates 30% span completions and measures `clamp_integrity` (must be `1.0`), `span_recovery_id`, `junction_2mer_jsd` across splice seams, and `family_retention_acc` (via `pyhmmer`).
+- **Inpainting/Outpainting Sampling (`inpaint_sample/*`):** Generates 30% span completions and measures `clamp_integrity` (must be `1.0`), `span_recovery_id`, `junction_2mer_jsd` across splice seams, and `family_retention_acc` (via `pyhmmer`). Note that `junction_2mer_jsd` has a high finite-sample floor at `N=128` (`256` seams across 400 dipeptides): unedited real Swiss-Prot at the same sample size scores `~0.419`, so values around `~0.409` match real splice-seam statistics.
 - **`pyhmmer` Novelty & Pfam Retrieval (`novelty_uncond/*`, `novelty_cond/*`, `novelty/*`, `retrieval/*`):**
   - Pre-digitizes the training reference database once (`digitize_reference_database`) and reuses the `DigitalSequenceBlock` across all Tier 3 `phmmer` searches (`E < 1e-3`, identity normalized by $\min(L_q, L_t)$), reporting unconditional (`novelty_uncond/*`), conditioned (`novelty_cond/*`), and combined (`novelty/*`) novelty via `phmmer_novelty_by_group`, plus stage-level wall-clock progress logs.
   - Novelty/memorization: `exact_match_rate`, `median_nn_id`, `p95_nn_id`, `max_nn_id`, `frac_nn_id_gt_50`, `frac_nn_id_gt_80`, `hit_rate_e1e3`.
