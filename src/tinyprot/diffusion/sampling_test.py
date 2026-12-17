@@ -50,23 +50,19 @@ def _assert_valid_samples(
 @pytest.fixture(scope="module")
 def tiny_model_and_params() -> _ModelAndParams:
     model = _tiny_denoiser()
-    pad_len, num_cont = 32, model.config.featurizer.num_cont_props
-    tokens = (
-        jnp.full((1, pad_len), vocab.PAD_ID, dtype=jnp.int32)
-        .at[0, :3]
-        .set(jnp.array([vocab.BOS_ID, 0, vocab.EOS_ID], dtype=jnp.int32))
+    num_cont = model.config.featurizer.num_cont_props
+    pb = batch_lib.collate_examples(
+        [
+            batch_lib.ProteinExample(
+                tokens=np.array([vocab.BOS_ID, 0, vocab.EOS_ID], dtype=np.int32),
+                cond_cont=np.zeros(num_cont, dtype=np.float32),
+                cond_cont_mask=np.ones(num_cont, dtype=bool),
+                cond_cat=np.array([1, 2], dtype=np.int32),
+            )
+        ],
+        pad_len=32,
     )
-    seq_mask = jnp.zeros((1, pad_len), dtype=bool).at[0, :3].set(True)
-    variables = model.init(
-        jax.random.PRNGKey(7),
-        tokens,
-        seq_mask,
-        jnp.array([3], dtype=jnp.int32),
-        jnp.array([0.5], dtype=jnp.float32),
-        jnp.zeros((1, num_cont), dtype=jnp.float32),
-        jnp.ones((1, num_cont), dtype=bool),
-        jnp.array([[1, 2]], dtype=jnp.int32),
-    )
+    variables = denoiser_lib.init_batch(model, jax.random.PRNGKey(7), pb)
     params = model_test_utils.perturb_zero_leaves(
         variables["params"], jax.random.PRNGKey(107), scale=0.1
     )
@@ -110,9 +106,8 @@ def test_guided_log_probs_exact_cfg_formula_temperature_and_pass_counts(
     assert np.allclose(np.asarray(jnp.sum(jnp.exp(out_guided), axis=-1)), 1.0, atol=1e-5)
 
     out_cold, out_hot = call_guided(1.0, 0.5), call_guided(1.0, 2.0)
-    assert np.allclose(
-        np.asarray(out_cold), np.asarray(jax.nn.log_softmax(raw_cond / 0.5, axis=-1)), atol=1e-5
-    )
+    expected_cold = jax.nn.log_softmax(raw_cond / 0.5, axis=-1)
+    assert np.allclose(np.asarray(out_cold), np.asarray(expected_cold), atol=1e-5)
     assert float(jnp.max(jnp.exp(out_cold))) > float(jnp.max(jnp.exp(out_w1)))
     assert float(jnp.max(jnp.exp(out_hot))) < float(jnp.max(jnp.exp(out_w1)))
 
@@ -233,6 +228,7 @@ def test_remdm_step_remasks_lowest_stored_conf_and_updates_from_masked():
         rate: float,
         sampler: config_lib.SamplerType = _ST.REMDM,
     ) -> tuple[jax.Array, jax.Array]:
+        t_v, s_v = jnp.float32(t_s[0]), jnp.float32(t_s[1])
         return sampling._remdm_step(
             jax.random.PRNGKey(seed),
             tok,
@@ -240,8 +236,8 @@ def test_remdm_step_remasks_lowest_stored_conf_and_updates_from_masked():
             temp_lp,
             raw_lp,
             free_mask,
-            jnp.float32(t_s[0]),
-            jnp.float32(t_s[1]),
+            t_v,
+            s_v,
             noise_cfg,
             rate,
             sampler=sampler,
@@ -309,12 +305,9 @@ def test_remdm_samplers_bit_identical_under_adversarial_unmasked_logits(
         p: Mapping[str, Any], d: denoiser_lib.ProteinDenoiser, tokens: jax.Array, *rest: jax.Array
     ) -> jax.Array:
         logits = real_forward(p, d, tokens, *rest)
-        aa_ids = jnp.arange(vocab.NUM_AA, dtype=jnp.int32)[None, None, :]
-        sign = jnp.where(((tokens[..., None] + aa_ids) % 2) == 0, -1.0, 1.0)
+        sign = jnp.where(((tokens[..., None] + jnp.arange(vocab.NUM_AA)) % 2) == 0, -1.0, 1.0)
         return jnp.where(
-            (tokens != vocab.MASK_ID)[..., None],
-            jnp.asarray(sign * 1e6, dtype=jnp.float32),
-            logits,
+            (tokens != vocab.MASK_ID)[..., None], (sign * 1e6).astype(jnp.float32), logits
         )
 
     monkeypatch.setattr(sampling, "_forward_logits", _adversarial_forward)
@@ -362,34 +355,35 @@ def test_sample_prompts_conditioning_and_exact_fit(tiny_model_and_params: _Model
     )
     prompts = [prompts_lib.de_novo_prompt(10), prompts_lib.de_novo_prompt(14)]
 
-    cont, cont_mask, cat = sampling._prepare_conditioning(
-        prompts,
-        num_cont=6,
-        cond_cont=None,
-        cond_cont_mask=None,
-        cond_cat=np.array([1, 3], dtype=np.int32),
-        property_stats=stats,
-    )
-    assert cont.shape == (2, 6)
-    assert np.all(cont_mask[:, 0])
-    assert np.all(~cont_mask[:, 1:])
-    assert math.isclose(float(cont[0, 0]), math.log(10) - 4.0, rel_tol=1e-5)
-    assert math.isclose(float(cont[1, 0]), math.log(14) - 4.0, rel_tol=1e-5)
-    assert np.array_equal(cat, np.array([[1, 3], [1, 3]], dtype=np.int32))
-
-    # Explicit cond_cont_mask[:, 0] == False is preserved even when property_stats is given.
-    cont_m, mask_m, _ = sampling._prepare_conditioning(
-        prompts,
-        num_cont=6,
-        cond_cont=np.array([9.0, 0.0, 1.5, 0.0, 0.0, 0.0], dtype=np.float32),
-        cond_cont_mask=np.array([False, False, True, False, False, False], dtype=bool),
-        cond_cat=None,
-        property_stats=stats,
-    )
-    assert np.all(~mask_m[:, 0])
-    assert np.all(cont_m[:, 0] == 0.0)
-    assert np.all(mask_m[:, 2])
-    assert np.allclose(cont_m[:, 2], 1.5)
+    for cond_cont, cond_cont_mask, cond_cat, expect_m0 in (
+        (None, None, np.array([1, 3], dtype=np.int32), True),
+        (
+            np.array([9.0, 0.0, 1.5, 0.0, 0.0, 0.0], dtype=np.float32),
+            np.array([False, False, True, False, False, False], dtype=bool),
+            None,
+            False,
+        ),
+    ):
+        cont, mask, cat = sampling._prepare_conditioning(
+            prompts,
+            num_cont=6,
+            cond_cont=cond_cont,
+            cond_cont_mask=cond_cont_mask,
+            cond_cat=cond_cat,
+            property_stats=stats,
+        )
+        assert cont.shape == (2, 6)
+        if expect_m0:
+            assert np.all(mask[:, 0])
+            assert np.all(~mask[:, 1:])
+            assert math.isclose(float(cont[0, 0]), math.log(10) - 4.0, rel_tol=1e-5)
+            assert math.isclose(float(cont[1, 0]), math.log(14) - 4.0, rel_tol=1e-5)
+            assert np.array_equal(cat, np.array([[1, 3], [1, 3]], dtype=np.int32))
+        else:
+            assert np.all(~mask[:, 0])
+            assert np.all(cont[:, 0] == 0.0)
+            assert np.all(mask[:, 2])
+            assert np.allclose(cont[:, 2], 1.5)
 
     out = sampling.sample_prompts(
         params,
@@ -400,7 +394,8 @@ def test_sample_prompts_conditioning_and_exact_fit(tiny_model_and_params: _Model
         sampling_config=config_lib.SamplingConfig(num_steps=1, cfg_scale=1.0),
     )
     assert out.tokens.shape == (2, 16)
-    assert tuple(len(s) for s in out.sequences) == (10, 14)
+    for expected_len, seq in zip((10, 14), out.sequences, strict=True):
+        assert len(seq) == expected_len
 
 
 @pytest.mark.parametrize(
@@ -440,16 +435,7 @@ def test_single_batch_overfitting_integration_recovers_memorized_sequence():
         cond_cat=np.zeros(2, dtype=np.int32),
     )
     pb = batch_lib.collate_examples([example] * 8, pad_len=20)
-    params: Any = model.init(
-        jax.random.PRNGKey(0),
-        pb.tokens,
-        pb.seq_mask,
-        pb.lengths,
-        jnp.full((8,), 0.5, dtype=jnp.float32),
-        pb.cond_cont,
-        pb.cond_cont_mask,
-        pb.cond_cat,
-    )["params"]
+    params: Any = denoiser_lib.init_batch(model, jax.random.PRNGKey(0), pb)["params"]
     optimizer = optax.adamw(learning_rate=3e-3, weight_decay=0.0)
     opt_state = optimizer.init(params)
 

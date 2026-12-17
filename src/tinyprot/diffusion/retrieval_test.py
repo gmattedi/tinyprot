@@ -5,6 +5,7 @@ import math
 from typing import Any
 
 import numpy as np
+import pyhmmer
 import pytest
 
 from tinyprot.data import vocab
@@ -177,9 +178,11 @@ def test_digitize_reference_database_reuses_targets_with_identical_metrics(
     real_digitize = retrieval._digitize_sequences
     prefixes_seen: list[str] = []
 
-    def _recording_digitize(sequences: list[str], *, prefix: str) -> list[Any]:
+    def _recording_digitize(
+        sequences: list[str], alphabet: pyhmmer.easel.Alphabet, *, prefix: str
+    ) -> list[Any]:
         prefixes_seen.append(prefix)
-        return real_digitize(sequences, prefix=prefix)
+        return real_digitize(sequences, alphabet, prefix=prefix)
 
     monkeypatch.setattr(retrieval, "_digitize_sequences", _recording_digitize)
     digitized_db = retrieval.digitize_reference_database(ref_db)

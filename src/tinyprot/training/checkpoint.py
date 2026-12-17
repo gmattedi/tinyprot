@@ -50,11 +50,9 @@ def _flatten_tree(
 def _extract_indexed_list(container: object, field_name: str) -> list[object]:
     """Extracts an ordered list from a MessagePack list or Flax index-keyed dict."""
     if isinstance(container, list):
-        items: list[object] = []
-        items.extend(container)
-        return items
+        return list(container)
     if isinstance(container, dict):
-        items = []
+        items: list[object] = []
         for idx in range(len(container)):
             key = str(idx)
             if key not in container:
@@ -178,8 +176,8 @@ def save_checkpoint[T](path: pathlib.Path, state: T) -> pathlib.Path:
     previously saved checkpoint at ``path`` remains intact.
     """
     paths, leaves, _ = _flatten_tree(state)
-    payload: dict[str, list[object]] = {
-        "paths": list(paths),
+    payload: dict[str, object] = {
+        "paths": paths,
         "leaves": [_encode_leaf(leaf) for leaf in leaves],
     }
     encoded = serialization.to_bytes(payload)
@@ -328,6 +326,11 @@ def resolve_run_dir(run_dir: pathlib.Path) -> pathlib.Path:
         )
         if candidates:
             return max(candidates, key=lambda candidate: candidate.name)
+    if run_dir.is_file():
+        raise FileNotFoundError(
+            f"No {checkpoints_name} directory found at {run_dir} (got a file; pass a run "
+            f"directory containing {checkpoints_name}/ instead)."
+        )
     raise FileNotFoundError(
         f"No {checkpoints_name} directory found in {run_dir} or its subdirectories."
     )

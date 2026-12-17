@@ -5,7 +5,6 @@ import pathlib
 from typing import Any, Final
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 import pandas as pd
 
@@ -109,18 +108,7 @@ def init_denoiser_variables(
 ) -> dict[str, Any]:
     """Initializes ``denoiser`` variable dict from the first example of ``dataset``."""
     sample_batch = batch_lib.collate_examples([dataset[0]], pad_len=pad_len)
-    variables = denoiser.init(
-        jax.random.key(seed),
-        tokens=sample_batch.tokens,
-        seq_mask=sample_batch.seq_mask,
-        lengths=sample_batch.lengths,
-        t=jnp.full((1,), 0.5, dtype=jnp.float32),
-        cond_cont=sample_batch.cond_cont,
-        cond_cont_mask=sample_batch.cond_cont_mask,
-        cond_cat=sample_batch.cond_cat,
-        training=False,
-    )
-    return dict(variables)
+    return dict(denoiser_lib.init_batch(denoiser, jax.random.key(seed), sample_batch))
 
 
 def build_metadata(

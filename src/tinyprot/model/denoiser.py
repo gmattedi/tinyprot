@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from typing import Any, override
 
+from flax import typing as flax_typing
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
@@ -89,6 +90,28 @@ class ProteinDenoiser(nn.Module):
             hidden_dim=self.config.trunk.hidden_dim,
             name="head",
         )(hidden, trunk_inputs.c)
+
+
+@jt.typed
+def init_batch(
+    denoiser: ProteinDenoiser,
+    rng: jax.Array,
+    protein_batch: batch.ProteinBatch,
+    t: jt.Float[jt.Array, "batch"] | None = None,
+) -> flax_typing.VariableDict:
+    """Initializes ``denoiser`` variables from a collated ``ProteinBatch``."""
+    t_vals = jnp.full((protein_batch.tokens.shape[0],), 0.5, dtype=jnp.float32) if t is None else t
+    return denoiser.init(
+        rng,
+        tokens=protein_batch.tokens,
+        seq_mask=protein_batch.seq_mask,
+        lengths=protein_batch.lengths,
+        t=t_vals,
+        cond_cont=protein_batch.cond_cont,
+        cond_cont_mask=protein_batch.cond_cont_mask,
+        cond_cat=protein_batch.cond_cat,
+        training=False,
+    )
 
 
 @jt.typed

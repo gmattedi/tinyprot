@@ -220,8 +220,7 @@ def _run_mmseqs_leakage_search(
         query_accs, query_seqs, audit_dir / "held_out.fasta"
     )
     hits_tsv = audit_dir / "hits.tsv"
-    if hits_tsv.exists():
-        hits_tsv.unlink()
+    hits_tsv.unlink(missing_ok=True)
     tmp_dir = audit_dir / "tmp"
     if tmp_dir.exists():
         shutil.rmtree(tmp_dir)
@@ -402,22 +401,20 @@ def audit_split_leakage(
     else:
         raise ValueError(f"Unsupported leakage audit backend: {resolved_backend!r}.")
 
-    filtered_val = (
-        splits.val.loc[~splits.val["accession"].isin(dropped_val)].reset_index(drop=True)
-        if dropped_val
-        else splits.val.reset_index(drop=True)
-    )
-    filtered_test = (
-        splits.test.loc[~splits.test["accession"].isin(dropped_test)].reset_index(drop=True)
-        if dropped_test
-        else splits.test.reset_index(drop=True)
-    )
+    def _drop(frame: pd.DataFrame, dropped: set[str]) -> pd.DataFrame:
+        out = (
+            frame.loc[~frame["accession"].isin(dropped)].reset_index(drop=True)
+            if dropped
+            else frame.reset_index(drop=True)
+        )
+        assert isinstance(out, pd.DataFrame)
+        return out
 
     return LeakageAuditResult(
         splits=_swissprot_split.SplitTables(
             train=splits.train.reset_index(drop=True),
-            val=filtered_val,
-            test=filtered_test,
+            val=_drop(splits.val, dropped_val),
+            test=_drop(splits.test, dropped_test),
         ),
         dropped_val=tuple(sorted(dropped_val)),
         dropped_test=tuple(sorted(dropped_test)),

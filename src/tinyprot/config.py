@@ -188,9 +188,9 @@ class SamplingConfig(_FrozenConfig):
 
     sampler: SamplerType = SamplerType.ANCESTRAL
     num_steps: int = pydantic.Field(default=64, gt=0)
-    temperature: float = pydantic.Field(default=1.0, gt=0.0)
-    cfg_scale: float = pydantic.Field(default=1.5, ge=0.0)
-    remask_rate: float = pydantic.Field(default=0.05, ge=0.0, lt=1.0)
+    temperature: float = pydantic.Field(default=1.0, gt=0.0, allow_inf_nan=False)
+    cfg_scale: float = pydantic.Field(default=1.5, ge=0.0, allow_inf_nan=False)
+    remask_rate: float = pydantic.Field(default=0.05, ge=0.0, lt=1.0, allow_inf_nan=False)
 
 
 class DataConfig(_FrozenConfig):
@@ -319,11 +319,13 @@ class SampleConfig(_FrozenConfig):
     num_samples: int = pydantic.Field(default=8, gt=0)
     superkingdom: str | None = None
     fold_family: str | None = None
-    net_charge_per_res: float | None = None
-    gravy: float | None = None
-    isoelectric_point: float | None = None
-    aromaticity: float | None = None
-    frac_charged: float | None = None
+    net_charge_per_res: float | None = pydantic.Field(default=None, allow_inf_nan=False)
+    gravy: float | None = pydantic.Field(default=None, allow_inf_nan=False)
+    isoelectric_point: float | None = pydantic.Field(
+        default=None, ge=0.0, le=14.0, allow_inf_nan=False
+    )
+    aromaticity: float | None = pydantic.Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    frac_charged: float | None = pydantic.Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     output_fasta: pathlib.Path | None = None
     seed: int = 0
 

@@ -56,9 +56,7 @@ def _init_denoiser(
     pb: batch.ProteinBatch,
     t: jax.Array,
 ) -> Mapping[str, Any]:
-    return model.init(
-        key, pb.tokens, pb.seq_mask, pb.lengths, t, pb.cond_cont, pb.cond_cont_mask, pb.cond_cat
-    )
+    return denoiser.init_batch(model, key, pb, t)
 
 
 def _residue_nll_loss(

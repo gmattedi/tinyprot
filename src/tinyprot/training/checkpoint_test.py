@@ -194,7 +194,9 @@ def test_resolve_run_dir(tmp_path: pathlib.Path):
 
     empty = tmp_path / "empty"
     empty.mkdir()
-    for invalid in (empty, tmp_path / "does_not_exist"):
+    ckpt_file = tmp_path / "best.msgpack"
+    ckpt_file.write_bytes(b"stub")
+    for invalid in (empty, ckpt_file, tmp_path / "does_not_exist"):
         with pytest.raises(FileNotFoundError, match="checkpoints"):
             checkpoint.resolve_run_dir(invalid)
 
@@ -203,22 +205,8 @@ def _eval_shape_variables_template(
     denoiser: denoiser_lib.ProteinDenoiser,
     batch: batch_lib.ProteinBatch,
 ) -> flax_typing.VariableDict:
-    dummy_t = jnp.full((batch.tokens.shape[0],), 0.5, dtype=jnp.float32)
     return jax.eval_shape(
-        lambda rng, b, t: denoiser.init(
-            rng,
-            tokens=b.tokens,
-            seq_mask=b.seq_mask,
-            lengths=b.lengths,
-            t=t,
-            cond_cont=b.cond_cont,
-            cond_cont_mask=b.cond_cont_mask,
-            cond_cat=b.cond_cat,
-            training=False,
-        ),
-        jax.random.key(0),
-        batch,
-        dummy_t,
+        lambda rng, b: denoiser_lib.init_batch(denoiser, rng, b), jax.random.key(0), batch
     )
 
 

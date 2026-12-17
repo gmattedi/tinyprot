@@ -2,9 +2,13 @@
 
 from collections.abc import Mapping, Sequence
 import dataclasses
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from pyhmmer import easel as pyhmmer_easel
+    from pyhmmer import plan7 as pyhmmer_plan7
 
 try:
     import pyhmmer
@@ -23,6 +27,15 @@ _NOVELTY_ID_50: Final[float] = 0.50
 _NOVELTY_ID_40: Final[float] = 0.40
 _HIGH_ID_80: Final[float] = 0.80
 _MIN_PAIRWISE_SEQS: Final[int] = 2
+_NOVELTY_METRIC_KEYS: Final[tuple[str, ...]] = (
+    "exact_match_rate",
+    "median_nn_id",
+    "p95_nn_id",
+    "max_nn_id",
+    "frac_nn_id_gt_50",
+    "frac_nn_id_gt_80",
+    "hit_rate_e1e3",
+)
 _FAMILY_METRIC_KEYS: Final[tuple[str, ...]] = (
     "family_top1_acc",
     "family_top5_acc",
@@ -76,19 +89,16 @@ def _require_optional_dep(module: object, name: str, purpose: str) -> None:
         )
 
 
-def _alignment_identity_min_len(
-    hmm_seq: str,
-    target_seq: str,
-    query_len: int,
-    target_len: int,
-) -> float:
+def _alignment_identity_min_len(alignment: "pyhmmer_plan7.Alignment") -> float:
     """Computes alignment identity normalized by ``min(query_len, target_len)``."""
-    denom = min(query_len, target_len)
+    denom = min(alignment.hmm_length, alignment.target_length)
     if denom <= 0:
         return 0.0
     matches = sum(
         q_ch.isalpha() and q_ch == t_ch
-        for q_ch, t_ch in zip(hmm_seq.upper(), target_seq.upper(), strict=True)
+        for q_ch, t_ch in zip(
+            alignment.hmm_sequence.upper(), alignment.target_sequence.upper(), strict=True
+        )
     )
     return min(1.0, matches / float(denom))
 
@@ -98,20 +108,8 @@ def _decode_ref_index(name: str | bytes) -> int:
     return int(text.removeprefix("ref_"))
 
 
-def _empty_retrieval_results(
-    *,
-    include_pfam: bool,
-    include_superkingdom: bool,
-) -> dict[str, float]:
-    out: dict[str, float] = {
-        "exact_match_rate": 0.0,
-        "median_nn_id": 0.0,
-        "p95_nn_id": 0.0,
-        "max_nn_id": 0.0,
-        "frac_nn_id_gt_50": 0.0,
-        "frac_nn_id_gt_80": 0.0,
-        "hit_rate_e1e3": 0.0,
-    }
+def _empty_retrieval_results(*, include_pfam: bool, include_superkingdom: bool) -> dict[str, float]:
+    out = dict.fromkeys(_NOVELTY_METRIC_KEYS, 0.0)
     if include_pfam:
         out.update(dict.fromkeys(_FAMILY_METRIC_KEYS, 0.0))
     if include_superkingdom:
@@ -119,10 +117,11 @@ def _empty_retrieval_results(
     return out
 
 
-def _digitize_sequences(sequences: Sequence[str], *, prefix: str) -> list[Any]:
+def _digitize_sequences(
+    sequences: Sequence[str], alphabet: "pyhmmer_easel.Alphabet", *, prefix: str
+) -> list[Any]:
     """Digitizes non-empty sequences with indexed ``{prefix}_{idx}`` names."""
     assert pyhmmer is not None
-    alphabet = pyhmmer.easel.Alphabet.amino()
     return [
         pyhmmer.easel.TextSequence(name=f"{prefix}_{idx}", sequence=seq).digitize(alphabet)
         for idx, seq in enumerate(sequences)
@@ -131,15 +130,7 @@ def _digitize_sequences(sequences: Sequence[str], *, prefix: str) -> list[Any]:
 
 
 def digitize_reference_database(ref_db: ReferenceDatabase) -> ReferenceDatabase:
-    """Returns a copy of ``ref_db`` with ``digital_targets`` pre-digitized for ``phmmer``.
-
-    Returns ``ref_db`` unchanged if ``digital_targets`` is already populated.
-
-    Args:
-        ref_db: Reference database whose non-empty sequences will be digitized once.
-
-    Returns:
-        ``ReferenceDatabase`` with ``digital_targets`` populated for reuse across searches.
+    """Returns ``ref_db`` with ``digital_targets`` pre-digitized for ``phmmer`` (idempotent).
 
     Raises:
         ImportError: If ``pyhmmer`` is not installed.
@@ -149,9 +140,10 @@ def digitize_reference_database(ref_db: ReferenceDatabase) -> ReferenceDatabase:
     if ref_db.digital_targets is not None:
         return ref_db
     alphabet = pyhmmer.easel.Alphabet.amino()
-    targets = _digitize_sequences(ref_db.sequences, prefix="ref")
-    target_block = pyhmmer.easel.DigitalSequenceBlock(alphabet, targets)
-    return dataclasses.replace(ref_db, digital_targets=target_block)
+    targets = _digitize_sequences(ref_db.sequences, alphabet, prefix="ref")
+    return dataclasses.replace(
+        ref_db, digital_targets=pyhmmer.easel.DigitalSequenceBlock(alphabet, targets)
+    )
 
 
 def _run_phmmer_search(
@@ -171,38 +163,24 @@ def _run_phmmer_search(
     if not non_empty_query_indices or not any(ref_db.sequences):
         return nn_ids, has_sig_hit, sig_hit_ref_indices
 
-    queries = _digitize_sequences(generated_seqs, prefix="q")
-    if ref_db.digital_targets is not None:
-        target_block = ref_db.digital_targets
-    else:
-        targets = _digitize_sequences(ref_db.sequences, prefix="ref")
-        target_block = pyhmmer.easel.DigitalSequenceBlock(pyhmmer.easel.Alphabet.amino(), targets)
+    alphabet = pyhmmer.easel.Alphabet.amino()
+    queries = _digitize_sequences(generated_seqs, alphabet, prefix="q")
+    target_block = digitize_reference_database(ref_db).digital_targets
     search_e = max(evalue_threshold, 10.0)
-    all_top_hits = list(
-        pyhmmer.hmmer.phmmer(
-            queries,
-            target_block,  # ty: ignore[invalid-argument-type]
-            cpus=cpus,
-            E=search_e,
-            domE=search_e,
-        )
+    top_hits_iter = pyhmmer.hmmer.phmmer(
+        queries,
+        target_block,  # ty: ignore[invalid-argument-type]
+        cpus=cpus,
+        E=search_e,
+        domE=search_e,
     )
 
-    for q_idx, top_hits in zip(non_empty_query_indices, all_top_hits, strict=True):
+    for q_idx, top_hits in zip(non_empty_query_indices, top_hits_iter, strict=True):
         max_id = float(nn_ids[q_idx])
         sig_candidates: list[tuple[float, float, int]] = []
         for hit in top_hits:
             hit_id = max(
-                (
-                    _alignment_identity_min_len(
-                        dom.alignment.hmm_sequence,
-                        dom.alignment.target_sequence,
-                        dom.alignment.hmm_length,
-                        dom.alignment.target_length,
-                    )
-                    for dom in hit.domains
-                ),
-                default=0.0,
+                (_alignment_identity_min_len(dom.alignment) for dom in hit.domains), default=0.0
             )
             max_id = max(max_id, hit_id)
             if hit.evalue < evalue_threshold:
@@ -392,16 +370,14 @@ def phmmer_novelty_and_retrieval(
     _validate_phmmer_args(evalue_threshold, cpus)
 
     n_queries = len(generated_seqs)
-    if target_pfams is not None and len(target_pfams) != n_queries:
-        raise ValueError(
-            f"target_pfams length ({len(target_pfams)}) must match "
-            f"len(generated_seqs) ({n_queries})."
-        )
-    if target_superkingdoms is not None and len(target_superkingdoms) != n_queries:
-        raise ValueError(
-            f"target_superkingdoms length ({len(target_superkingdoms)}) must match "
-            f"len(generated_seqs) ({n_queries})."
-        )
+    for name, targets in (
+        ("target_pfams", target_pfams),
+        ("target_superkingdoms", target_superkingdoms),
+    ):
+        if targets is not None and len(targets) != n_queries:
+            raise ValueError(
+                f"{name} length ({len(targets)}) must match len(generated_seqs) ({n_queries})."
+            )
 
     if n_queries == 0:
         return _empty_retrieval_results(
