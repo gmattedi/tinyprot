@@ -1,13 +1,16 @@
 """Unit tests for atomic MessagePack checkpointing and run-dir resolution."""
 
+import logging
 import pathlib
 
+from flax import typing as flax_typing
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from tinyprot import config as config_lib
+from tinyprot.data import batch as batch_lib
 from tinyprot.model import denoiser as denoiser_lib
 from tinyprot.training import _test_utils as test_utils
 from tinyprot.training import checkpoint, train
@@ -194,3 +197,202 @@ def test_resolve_run_dir(tmp_path: pathlib.Path):
     for invalid in (empty, tmp_path / "does_not_exist"):
         with pytest.raises(FileNotFoundError, match="checkpoints"):
             checkpoint.resolve_run_dir(invalid)
+
+
+def _eval_shape_variables_template(
+    denoiser: denoiser_lib.ProteinDenoiser,
+    batch: batch_lib.ProteinBatch,
+) -> flax_typing.VariableDict:
+    dummy_t = jnp.full((batch.tokens.shape[0],), 0.5, dtype=jnp.float32)
+    return jax.eval_shape(
+        lambda rng, b, t: denoiser.init(
+            rng,
+            tokens=b.tokens,
+            seq_mask=b.seq_mask,
+            lengths=b.lengths,
+            t=t,
+            cond_cont=b.cond_cont,
+            cond_cont_mask=b.cond_cont_mask,
+            cond_cat=b.cond_cat,
+            training=False,
+        ),
+        jax.random.key(0),
+        batch,
+        dummy_t,
+    )
+
+
+def _assert_trees_bit_equal(left: object, right: object) -> None:
+    left_leaves, left_def = jax.tree_util.tree_flatten(left)
+    right_leaves, right_def = jax.tree_util.tree_flatten(right)
+    assert left_def == right_def
+    for l_leaf, r_leaf in zip(left_leaves, right_leaves, strict=True):
+        assert np.array_equal(np.asarray(l_leaf), np.asarray(r_leaf))
+
+
+@pytest.fixture(scope="module")
+def trained_checkpoint_fixture(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[
+    config_lib.TrainConfig,
+    denoiser_lib.ProteinDenoiser,
+    batch_lib.ProteinBatch,
+    train.TrainState,
+    pathlib.Path,
+]:
+    train_cfg = test_utils.micro_train_config(warmup_steps=2, decay_steps=10, ema_decay=0.5)
+    denoiser = denoiser_lib.ProteinDenoiser(config=train_cfg.model)
+    batch = test_utils.make_sample_batch(pad_len=16)
+    state = train.init_train_state(jax.random.key(11), denoiser, train_cfg, batch)
+    train_step = train.make_train_step(denoiser, train_cfg)
+    for _ in range(2):
+        state = train_step(state, batch).state
+
+    # Verify params and ema_params diverged so use_ema selection is genuinely exercised.
+    params_leaves = jax.tree_util.tree_leaves(state.params)
+    ema_leaves = jax.tree_util.tree_leaves(state.ema_params)
+    assert any(
+        not np.array_equal(np.asarray(p_leaf), np.asarray(e_leaf))
+        for p_leaf, e_leaf in zip(params_leaves, ema_leaves, strict=True)
+    )
+    full_ckpt = checkpoint.save_checkpoint(
+        tmp_path_factory.mktemp("trained_ckpt") / "full.msgpack", state
+    )
+    return train_cfg, denoiser, batch, state, full_ckpt
+
+
+@pytest.mark.parametrize("use_ema", (True, False))
+@pytest.mark.parametrize("abstract_template", (True, False))
+def test_load_variables_and_export_inference_checkpoint(
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+    trained_checkpoint_fixture: tuple[
+        config_lib.TrainConfig,
+        denoiser_lib.ProteinDenoiser,
+        batch_lib.ProteinBatch,
+        train.TrainState,
+        pathlib.Path,
+    ],
+    *,
+    use_ema: bool,
+    abstract_template: bool,
+):
+    train_cfg, denoiser, batch, state, full_ckpt = trained_checkpoint_fixture
+    if abstract_template:
+        template = _eval_shape_variables_template(denoiser, batch)
+        assert all(
+            isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree_util.tree_leaves(template)
+        )
+    else:
+        template = train.init_train_state(jax.random.key(0), denoiser, train_cfg, batch).params
+
+    expected = state.ema_params if use_ema else state.params
+    loaded_from_full = checkpoint.load_variables_checkpoint(
+        full_ckpt,
+        template,
+        use_ema=use_ema,
+    )
+    _assert_trees_bit_equal(loaded_from_full, expected)
+
+    lean_ckpt = checkpoint.export_inference_checkpoint(
+        full_ckpt,
+        tmp_path / "lean.msgpack",
+        template,
+        use_ema=use_ema,
+    )
+    assert lean_ckpt.is_file()
+    assert lean_ckpt.stat().st_size < full_ckpt.stat().st_size
+
+    loaded_from_lean = checkpoint.load_variables_checkpoint(
+        lean_ckpt,
+        template,
+        use_ema=True,
+    )
+    _assert_trees_bit_equal(loaded_from_lean, expected)
+
+    with caplog.at_level(logging.WARNING, logger=checkpoint.__name__):
+        loaded_ignore_ema = checkpoint.load_variables_checkpoint(
+            lean_ckpt,
+            template,
+            use_ema=False,
+        )
+    _assert_trees_bit_equal(loaded_ignore_ema, expected)
+    assert "ignoring use_ema=False" in caplog.text
+
+
+def test_load_checkpoint_with_shape_dtype_struct_template(tmp_path: pathlib.Path):
+    state = {
+        "typed_key": jax.random.key(17),
+        "weights": jnp.array([[1.0, -2.5], [3.25, 0.5]], dtype=jnp.float32),
+        "bf16": jnp.array([0.5, -1.0], dtype=jnp.bfloat16),
+    }
+    ckpt_path = checkpoint.save_checkpoint(tmp_path / "abstract.msgpack", state)
+    abstract_template = jax.eval_shape(
+        lambda: {
+            "typed_key": jax.random.key(0),
+            "weights": jnp.zeros((2, 2), dtype=jnp.float32),
+            "bf16": jnp.zeros((2,), dtype=jnp.bfloat16),
+        }
+    )
+    assert all(
+        isinstance(leaf, jax.ShapeDtypeStruct)
+        for leaf in jax.tree_util.tree_leaves(abstract_template)
+    )
+    restored = checkpoint.load_checkpoint(ckpt_path, abstract_template)
+    assert np.array_equal(
+        np.asarray(jax.random.key_data(restored["typed_key"])),
+        np.asarray(jax.random.key_data(state["typed_key"])),
+    )
+    assert np.array_equal(np.asarray(restored["weights"]), np.asarray(state["weights"]))
+    assert restored["bf16"].dtype == jnp.bfloat16
+    assert np.array_equal(
+        np.asarray(restored["bf16"], dtype=np.float32),
+        np.asarray(state["bf16"], dtype=np.float32),
+    )
+
+
+@pytest.mark.parametrize(
+    ("from_full", "bad_template", "match"),
+    (
+        (
+            False,
+            {"params": {"other": jax.ShapeDtypeStruct((2,), jnp.float32)}},
+            "does not match variables_template",
+        ),
+        (
+            False,
+            {"params": {"w": jax.ShapeDtypeStruct((3,), jnp.float32)}},
+            "shape mismatch",
+        ),
+        (
+            False,
+            {"params": {"w": jax.ShapeDtypeStruct((2,), jnp.int32)}},
+            "dtype mismatch",
+        ),
+        (
+            True,
+            {"params": {"other": jax.ShapeDtypeStruct((2,), jnp.float32)}},
+            "does not match variables_template",
+        ),
+    ),
+)
+def test_load_variables_checkpoint_rejects_mismatched_template(
+    tmp_path: pathlib.Path,
+    *,
+    from_full: bool,
+    bad_template: flax_typing.VariableDict,
+    match: str,
+):
+    if from_full:
+        train_cfg = test_utils.micro_train_config()
+        denoiser = denoiser_lib.ProteinDenoiser(config=train_cfg.model)
+        batch = test_utils.make_sample_batch(pad_len=16)
+        state = train.init_train_state(jax.random.key(0), denoiser, train_cfg, batch)
+        ckpt_path = checkpoint.save_checkpoint(tmp_path / "full.msgpack", state)
+    else:
+        ckpt_path = checkpoint.save_checkpoint(
+            tmp_path / "lean.msgpack",
+            {"params": {"w": jnp.array([1.0, 2.0], dtype=jnp.float32)}},
+        )
+    with pytest.raises(ValueError, match=match):
+        checkpoint.load_variables_checkpoint(ckpt_path, bad_template)

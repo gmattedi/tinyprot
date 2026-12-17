@@ -1,27 +1,35 @@
 """Atomic MessagePack checkpoint serialization and run-directory resolution."""
 
+import logging
 import os
 import pathlib
 import tempfile
-from typing import Any, cast
+from typing import Any, Final, cast
 
 from flax import serialization
+from flax import typing as flax_typing
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from tinyprot import config as config_lib
 
+_LOGGER: Final = logging.getLogger(__name__)
+_EMA_PARAMS_PREFIX: Final[str] = ".ema_params"
+_PARAMS_PREFIX: Final[str] = ".params"
+
 
 def _is_typed_prng_key(value: object) -> bool:
-    """Returns whether ``value`` is a JAX typed PRNG key array."""
-    return isinstance(value, jax.Array) and bool(
+    """Returns whether ``value`` is a JAX typed PRNG key array or abstract spec."""
+    return isinstance(value, (jax.Array, jax.ShapeDtypeStruct)) and bool(
         jax.dtypes.issubdtype(value.dtype, jax.dtypes.prng_key)
     )
 
 
 def _encode_leaf(leaf: object) -> object:
     """Converts a PyTree leaf into a MessagePack-serializable host value."""
+    if isinstance(leaf, jax.ShapeDtypeStruct):
+        raise TypeError("Cannot serialize abstract jax.ShapeDtypeStruct leaf.")
     if _is_typed_prng_key(leaf):
         return np.asarray(jax.random.key_data(cast("jax.Array", leaf)))
     if isinstance(leaf, jax.Array):
@@ -29,18 +37,52 @@ def _encode_leaf(leaf: object) -> object:
     return leaf
 
 
-def _flatten_encoded(
+def _flatten_tree(
     tree: object,
-) -> tuple[list[str], list[object], jax.tree_util.PyTreeDef, dict[str, list[object]]]:
-    """Flattens ``tree`` into key paths, raw leaves, treedef, and MessagePack payload."""
+) -> tuple[list[str], list[object], jax.tree_util.PyTreeDef]:
+    """Flattens ``tree`` into key path strings, raw leaves, and PyTreeDef."""
     entries, treedef = jax.tree_util.tree_flatten_with_path(tree)
     paths = [jax.tree_util.keystr(key_path) for key_path, _ in entries]
     leaves = [leaf for _, leaf in entries]
-    payload: dict[str, list[object]] = {
-        "paths": list(paths),
-        "leaves": [_encode_leaf(leaf) for leaf in leaves],
-    }
-    return paths, leaves, treedef, payload
+    return paths, leaves, treedef
+
+
+def _extract_indexed_list(container: object, field_name: str) -> list[object]:
+    """Extracts an ordered list from a MessagePack list or Flax index-keyed dict."""
+    if isinstance(container, list):
+        items: list[object] = []
+        items.extend(container)
+        return items
+    if isinstance(container, dict):
+        items = []
+        for idx in range(len(container)):
+            key = str(idx)
+            if key not in container:
+                raise ValueError(f"Malformed checkpoint {field_name!r}: missing index {key!r}.")
+            items.append(container[key])
+        return items
+    raise ValueError(
+        f"Malformed checkpoint {field_name!r}: expected list or index-keyed mapping, "
+        f"got {type(container).__name__}."
+    )
+
+
+def _restore_raw_entries(raw_bytes: bytes) -> tuple[list[str], list[object]]:
+    """Decodes raw MessagePack checkpoint bytes into parallel ``(paths, leaves)`` lists."""
+    restored = serialization.msgpack_restore(raw_bytes)
+    if not isinstance(restored, dict) or "paths" not in restored or "leaves" not in restored:
+        raise ValueError("Malformed checkpoint payload: expected 'paths' and 'leaves' entries.")
+
+    raw_paths = _extract_indexed_list(restored["paths"], "paths")
+    raw_leaves = _extract_indexed_list(restored["leaves"], "leaves")
+    if not all(isinstance(entry, str) for entry in raw_paths):
+        raise ValueError("Malformed checkpoint 'paths': all entries must be strings.")
+    paths = [entry for entry in raw_paths if isinstance(entry, str)]
+    if len(paths) != len(raw_leaves):
+        raise ValueError(
+            f"Malformed checkpoint payload: {len(paths)} paths vs {len(raw_leaves)} leaves."
+        )
+    return paths, raw_leaves
 
 
 def _validate_array_leaf(
@@ -66,8 +108,12 @@ def _validate_array_leaf(
 def _decode_leaf(path_str: str, template_leaf: object, restored_leaf: object) -> object:
     """Restores a deserialized leaf to match ``template_leaf`` type, dtype, and shape."""
     if _is_typed_prng_key(template_leaf):
-        template_key = cast("jax.Array", template_leaf)
-        expected_data = jax.random.key_data(template_key)
+        template_spec = cast("jax.Array | jax.ShapeDtypeStruct", template_leaf)
+        expected_data = (
+            jax.eval_shape(jax.random.key_data, template_spec)
+            if isinstance(template_spec, jax.ShapeDtypeStruct)
+            else jax.random.key_data(template_spec)
+        )
         raw_arr = _validate_array_leaf(
             path_str,
             "PRNG key",
@@ -76,9 +122,9 @@ def _decode_leaf(path_str: str, template_leaf: object, restored_leaf: object) ->
             expected_data.shape,
         )
         key_data = jnp.asarray(raw_arr, dtype=expected_data.dtype)
-        return jax.random.wrap_key_data(key_data, impl=jax.random.key_impl(template_key))
+        return jax.random.wrap_key_data(key_data, dtype=cast("Any", template_spec.dtype))
 
-    if isinstance(template_leaf, jax.Array):
+    if isinstance(template_leaf, (jax.Array, jax.ShapeDtypeStruct)):
         raw_arr = _validate_array_leaf(
             path_str, "Array", restored_leaf, np.dtype(template_leaf.dtype), template_leaf.shape
         )
@@ -92,6 +138,37 @@ def _decode_leaf(path_str: str, template_leaf: object, restored_leaf: object) ->
     return restored_leaf
 
 
+def _decode_tree[T](
+    template: T,
+    restored_paths: list[str],
+    restored_leaves: list[object],
+) -> T:
+    """Validates restored paths/leaves against ``template`` and reconstructs the PyTree."""
+    template_paths, template_leaves, treedef = _flatten_tree(template)
+    if restored_paths != template_paths:
+        raise ValueError(
+            "Checkpoint PyTree paths do not match template: "
+            f"expected {template_paths!r}, got {restored_paths!r}."
+        )
+    if len(restored_leaves) != len(template_leaves):
+        raise ValueError(
+            f"Checkpoint leaf count mismatch: expected {len(template_leaves)}, "
+            f"got {len(restored_leaves)}."
+        )
+    decoded_leaves = [
+        _decode_leaf(path_str, tmpl_leaf, rest_leaf)
+        for path_str, tmpl_leaf, rest_leaf in zip(
+            template_paths, template_leaves, restored_leaves, strict=True
+        )
+    ]
+    return cast("T", jax.tree_util.tree_unflatten(treedef, decoded_leaves))
+
+
+def _matches_subtree_prefix(path_str: str, prefix: str) -> bool:
+    """Returns whether ``path_str`` lies inside the attribute subtree ``prefix``."""
+    return path_str == prefix or path_str.startswith((f"{prefix}[", f"{prefix}."))
+
+
 def save_checkpoint[T](path: pathlib.Path, state: T) -> pathlib.Path:
     """Atomically serializes a JAX PyTree checkpoint to a MessagePack file.
 
@@ -100,7 +177,11 @@ def save_checkpoint[T](path: pathlib.Path, state: T) -> pathlib.Path:
     If serialization or disk I/O fails, the temporary file is removed so any
     previously saved checkpoint at ``path`` remains intact.
     """
-    _, _, _, payload = _flatten_encoded(state)
+    paths, leaves, _ = _flatten_tree(state)
+    payload: dict[str, list[object]] = {
+        "paths": list(paths),
+        "leaves": [_encode_leaf(leaf) for leaf in leaves],
+    }
     encoded = serialization.to_bytes(payload)
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -129,36 +210,104 @@ def save_checkpoint[T](path: pathlib.Path, state: T) -> pathlib.Path:
 def load_checkpoint[T](path: pathlib.Path, template: T) -> T:
     """Restores a JAX PyTree checkpoint from a MessagePack file into ``template``.
 
+    ``template`` may contain concrete arrays or abstract ``jax.ShapeDtypeStruct``
+    leaves (for example from ``jax.eval_shape``).
+
     Raises:
         FileNotFoundError: If ``path`` does not exist.
         ValueError: If the checkpoint structure or any leaf shape/dtype does not
             match ``template``.
     """
-    raw_bytes = path.read_bytes()
-    template_paths, template_leaves, treedef, template_payload = _flatten_encoded(template)
+    restored_paths, restored_leaves = _restore_raw_entries(path.read_bytes())
+    return _decode_tree(template, restored_paths, restored_leaves)
 
-    restored = cast("dict[str, object]", serialization.from_bytes(template_payload, raw_bytes))
-    restored_paths = cast("list[str]", restored["paths"])
-    if restored_paths != template_paths:
-        raise ValueError(
-            "Checkpoint PyTree paths do not match template: "
-            f"expected {template_paths!r}, got {restored_paths!r}."
-        )
 
-    restored_leaves = cast("list[object]", restored["leaves"])
-    if len(restored_leaves) != len(template_leaves):
-        raise ValueError(
-            f"Checkpoint leaf count mismatch: expected {len(template_leaves)}, "
-            f"got {len(restored_leaves)}."
-        )
+def load_variables_checkpoint(
+    path: pathlib.Path,
+    variables_template: flax_typing.VariableDict,
+    *,
+    use_ema: bool = True,
+) -> flax_typing.VariableDict:
+    """Restores model variables from a lean inference or full ``TrainState`` checkpoint.
 
-    decoded_leaves = [
-        _decode_leaf(path_str, tmpl_leaf, rest_leaf)
-        for path_str, tmpl_leaf, rest_leaf in zip(
-            template_paths, template_leaves, restored_leaves, strict=True
-        )
-    ]
-    return cast("T", jax.tree_util.tree_unflatten(treedef, decoded_leaves))
+    Supports both:
+    - Lean inference-only checkpoints saved directly with ``save_checkpoint(dst, variables)``.
+    - Full ``TrainState`` checkpoints containing ``.ema_params`` and ``.params`` subtrees,
+      extracting only the requested weights without allocating optimizer state.
+
+    Args:
+        path: Path to the MessagePack checkpoint file.
+        variables_template: Variable dictionary template (concrete arrays or
+            ``jax.ShapeDtypeStruct`` leaves from ``jax.eval_shape``).
+        use_ema: Whether to extract ``.ema_params`` (``True``) or ``.params``
+            (``False``) when loading a full ``TrainState`` checkpoint. Ignored
+            with a warning for lean inference-only checkpoints.
+
+    Returns:
+        Restored Flax variable dictionary matching ``variables_template``.
+
+    Raises:
+        FileNotFoundError: If ``path`` does not exist.
+        ValueError: If ``path`` matches neither a lean variables checkpoint nor
+            a ``TrainState`` checkpoint for ``variables_template``, or if any
+            leaf shape/dtype mismatches.
+    """
+    restored_paths, restored_leaves = _restore_raw_entries(path.read_bytes())
+    template_paths, _, _ = _flatten_tree(variables_template)
+
+    if restored_paths == template_paths:
+        if not use_ema:
+            _LOGGER.warning(
+                "Checkpoint %s stores a single exported weight set; ignoring use_ema=False.",
+                path,
+            )
+        return _decode_tree(variables_template, restored_paths, restored_leaves)
+
+    prefix = _EMA_PARAMS_PREFIX if use_ema else _PARAMS_PREFIX
+    sub_paths: list[str] = []
+    sub_leaves: list[object] = []
+    for entry_path, entry_leaf in zip(restored_paths, restored_leaves, strict=True):
+        if _matches_subtree_prefix(entry_path, prefix):
+            sub_paths.append(entry_path.removeprefix(prefix))
+            sub_leaves.append(entry_leaf)
+
+    if sub_paths == template_paths:
+        return _decode_tree(variables_template, sub_paths, sub_leaves)
+
+    raise ValueError(
+        f"Checkpoint {path} does not match variables_template as either a lean variables "
+        f"checkpoint or a TrainState checkpoint ({prefix!r} subtree): expected "
+        f"{len(template_paths)} leaves, found {len(restored_paths)} total and "
+        f"{len(sub_paths)} under {prefix!r}."
+    )
+
+
+def export_inference_checkpoint(
+    src_path: pathlib.Path,
+    dst_path: pathlib.Path,
+    variables_template: flax_typing.VariableDict,
+    *,
+    use_ema: bool = True,
+) -> pathlib.Path:
+    """Exports lean inference-only model variables from ``src_path`` to ``dst_path``.
+
+    Loads only the requested model variables via ``load_variables_checkpoint``
+    (never allocating optimizer state) and atomically writes them to
+    ``dst_path`` via ``save_checkpoint``.
+
+    Args:
+        src_path: Source checkpoint file (full ``TrainState`` or lean variables).
+        dst_path: Destination path for the exported lean MessagePack checkpoint.
+        variables_template: Variable dictionary template (concrete arrays or
+            ``jax.ShapeDtypeStruct`` leaves from ``jax.eval_shape``).
+        use_ema: Whether to export ``.ema_params`` (``True``) or ``.params``
+            (``False``) when ``src_path`` is a full ``TrainState`` checkpoint.
+
+    Returns:
+        ``dst_path`` after atomic write.
+    """
+    variables = load_variables_checkpoint(src_path, variables_template, use_ema=use_ema)
+    return save_checkpoint(dst_path, variables)
 
 
 def resolve_run_dir(run_dir: pathlib.Path) -> pathlib.Path:

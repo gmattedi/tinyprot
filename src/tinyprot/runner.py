@@ -9,6 +9,7 @@ from typing import Final, Literal
 
 from flax import typing as flax_typing
 import jax
+import jax.numpy as jnp
 import numpy as np
 from rich import console as rich_console
 from rich import table as rich_table
@@ -45,6 +46,43 @@ def _configure_logging() -> None:
     )
 
 
+def _build_variables_template(
+    denoiser: denoiser_lib.ProteinDenoiser,
+) -> flax_typing.VariableDict:
+    """Constructs a zero-allocation ``ShapeDtypeStruct`` variable template for ``denoiser``."""
+    model_cfg = denoiser.config
+    num_cont = model_cfg.featurizer.num_cont_props
+    dummy_batch = batch_lib.collate_examples(
+        [
+            batch_lib.ProteinExample(
+                tokens=np.array([vocab.BOS_ID, 0, vocab.EOS_ID], dtype=np.int32),
+                cond_cont=np.zeros(num_cont, dtype=np.float32),
+                cond_cont_mask=np.zeros(num_cont, dtype=bool),
+                cond_cat=np.zeros(2, dtype=np.int32),
+            )
+        ],
+        pad_len=min(_DUMMY_BATCH_MIN_PAD, model_cfg.trunk.max_seq_len),
+    )
+    dummy_t = jnp.full((dummy_batch.tokens.shape[0],), 0.5, dtype=jnp.float32)
+
+    def _init_variables(
+        rng: jax.Array, batch: batch_lib.ProteinBatch, t: jax.Array
+    ) -> flax_typing.VariableDict:
+        return denoiser.init(
+            rng,
+            tokens=batch.tokens,
+            seq_mask=batch.seq_mask,
+            lengths=batch.lengths,
+            t=t,
+            cond_cont=batch.cond_cont,
+            cond_cont_mask=batch.cond_cont_mask,
+            cond_cat=batch.cond_cat,
+            training=False,
+        )
+
+    return jax.eval_shape(_init_variables, jax.random.key(0), dummy_batch, dummy_t)
+
+
 def _load_run_and_variables(
     checkpoint_dir: pathlib.Path,
     checkpoint_name: config_lib.CheckpointName,
@@ -68,23 +106,39 @@ def _load_run_and_variables(
             f"Checkpoint not found: {ckpt_path}. Available checkpoints: {available}"
         )
 
-    model_cfg = saved_cfg.train.model
-    num_cont = model_cfg.featurizer.num_cont_props
-    dummy_batch = batch_lib.collate_examples(
-        [
-            batch_lib.ProteinExample(
-                tokens=np.array([vocab.BOS_ID, 0, vocab.EOS_ID], dtype=np.int32),
-                cond_cont=np.zeros(num_cont, dtype=np.float32),
-                cond_cont_mask=np.zeros(num_cont, dtype=bool),
-                cond_cat=np.zeros(2, dtype=np.int32),
+    denoiser = denoiser_lib.ProteinDenoiser(config=saved_cfg.train.model)
+    variables_template = _build_variables_template(denoiser)
+    variables = checkpoint.load_variables_checkpoint(ckpt_path, variables_template, use_ema=use_ema)
+    return run_dir, saved_cfg, denoiser, variables
+
+
+def _resolve_sample_metadata_path(
+    sample_config: config_lib.SampleConfig,
+    run_dir: pathlib.Path,
+    saved_cfg: config_lib.RunConfig,
+) -> pathlib.Path:
+    """Resolves dataset metadata JSON path with precedence for self-contained bundles."""
+    if sample_config.metadata_path is not None:
+        return sample_config.metadata_path
+
+    candidates = tuple(
+        dict.fromkeys(
+            (
+                run_dir / config_lib.ArtifactName.METADATA,
+                saved_cfg.data.metadata_path,
+                config_lib.DEFAULT_DATA_CONFIG.metadata_path,
             )
-        ],
-        pad_len=min(_DUMMY_BATCH_MIN_PAD, model_cfg.trunk.max_seq_len),
+        )
     )
-    denoiser = denoiser_lib.ProteinDenoiser(config=model_cfg)
-    template = train_lib.init_train_state(jax.random.key(0), denoiser, saved_cfg.train, dummy_batch)
-    restored = checkpoint.load_checkpoint(ckpt_path, template)
-    return run_dir, saved_cfg, denoiser, restored.ema_params if use_ema else restored.params
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+
+    checked = ", ".join(str(path) for path in candidates)
+    raise FileNotFoundError(
+        f"Dataset metadata not found. Checked: {checked}. "
+        f"Pass --metadata-path or place {config_lib.ArtifactName.METADATA} inside {run_dir}."
+    )
 
 
 def _resolve_split_path(
@@ -313,14 +367,10 @@ def run_eval(eval_config: config_lib.EvalConfig) -> dict[str, float]:
 
 def run_sample(sample_config: config_lib.SampleConfig) -> tuple[str, ...]:
     """Loads a trained checkpoint, samples sequences, writes FASTA, and prints a table."""
-    _, saved_cfg, denoiser, variables = _load_run_and_variables(
+    run_dir, saved_cfg, denoiser, variables = _load_run_and_variables(
         sample_config.checkpoint_dir, sample_config.checkpoint_name, use_ema=sample_config.use_ema
     )
-    metadata_path = sample_config.metadata_path or (
-        saved_cfg.data.metadata_path
-        if saved_cfg.data.metadata_path.is_file()
-        else config_lib.DEFAULT_DATA_CONFIG.metadata_path
-    )
+    metadata_path = _resolve_sample_metadata_path(sample_config, run_dir, saved_cfg)
     metadata = data_source.DatasetMetadata.load_json(metadata_path)
     prompt_specs, prompt_labels = _build_sample_prompts(
         sample_config, denoiser.config.trunk.max_seq_len - 2
