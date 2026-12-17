@@ -2,6 +2,7 @@
 
 import io
 
+import _gcp_common
 import pytest
 from rich import console as rich_console
 import setup_gcp
@@ -59,3 +60,14 @@ def test_run_setup_rejects_non_single_region(bad_region: str) -> None:
         setup_gcp.run_setup(
             setup_gcp.SetupConfig(project="demo-proj", region=bad_region, dry_run=True)
         )
+
+
+def test_resolve_gcp_context_normalizes_bucket_and_defaults() -> None:
+    ctx = _gcp_common.resolve_gcp_context(
+        "demo-proj", "us-central1", "gs://custom-bucket/", dry_run=True
+    )
+    assert ctx == _gcp_common.GcpContext(
+        project="demo-proj", region="us-central1", bucket="custom-bucket"
+    )
+    default_ctx = _gcp_common.resolve_gcp_context("demo-proj", "us-central1", None, dry_run=True)
+    assert default_ctx.bucket == "demo-proj-tinyprot"
