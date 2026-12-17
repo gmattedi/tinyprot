@@ -3,8 +3,9 @@
 from collections.abc import Mapping
 import math
 import pathlib
-from typing import Any
+from typing import Any, Final
 
+import immutabledict
 import jax
 import jax.numpy as jnp
 import pytest
@@ -17,7 +18,7 @@ from tinyprot.training import _test_utils as test_utils
 from tinyprot.training import eval as eval_lib
 from tinyprot.training import train as train_lib
 
-_FAST_SAMPLING = config_lib.SamplingConfig(
+_FAST_SAMPLING: Final = config_lib.SamplingConfig(
     sampler=config_lib.SamplerType.REMDM,
     num_steps=4,
     temperature=1.0,
@@ -37,7 +38,7 @@ def _run_val(
     num_t_draws: int = 2,
     num_cond_samples: int = 0,
     num_uncond_samples: int = 0,
-) -> dict[str, float]:
+) -> immutabledict.immutabledict[str, float]:
     return eval_lib.evaluate_validation(
         params,
         denoiser,
@@ -72,7 +73,7 @@ def _run_test(
     run_diversity: bool = False,
     family_samples_per_family: int = 1,
     num_inpaint_samples: int = 0,
-) -> dict[str, float]:
+) -> immutabledict.immutabledict[str, float]:
     return eval_lib.evaluate_test(
         params,
         denoiser,

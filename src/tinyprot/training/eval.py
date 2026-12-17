@@ -5,6 +5,7 @@ import logging
 import time
 from typing import Any, Final
 
+import immutabledict
 import jax
 
 from tinyprot import config as config_lib
@@ -17,8 +18,8 @@ from tinyprot.training import _eval_sampling as eval_sampling
 from tinyprot.training import train as train_lib
 
 _LOGGER: Final = logging.getLogger(__name__)
-_VAL_SPAN_FRAC: Final[float] = 0.25
-_DEFAULT_TEST_SPAN_FRACS: Final[tuple[float, ...]] = (0.15, 0.30, 0.50)
+_VAL_SPAN_FRAC: Final = 0.25
+_DEFAULT_TEST_SPAN_FRACS: Final = (0.15, 0.30, 0.50)
 
 
 def _log_stage(name: str, start_time: float) -> float:
@@ -40,7 +41,7 @@ def _evaluate_validation_with_kernels(
     num_t_draws: int,
     num_cond_samples: int,
     num_uncond_samples: int,
-) -> dict[str, float]:
+) -> immutabledict.immutabledict[str, float]:
     """Internal Tier 2 validation reusing pre-built JIT kernels."""
     if num_t_draws <= 0:
         raise ValueError(f"num_t_draws must be positive, got {num_t_draws}.")
@@ -51,11 +52,16 @@ def _evaluate_validation_with_kernels(
     batches = likelihood.iter_eval_batches(ctx, val_dataset)
     rng_nelbo, rng_acc, rng_sample = jax.random.split(rng, 3)
 
+    cond_mode = likelihood.CondMode
     nelbo = likelihood.evaluate_nelbo_modes(
-        ctx, batches, rng_nelbo, modes=("full", "uncond"), num_t_draws=num_t_draws
+        ctx,
+        batches,
+        rng_nelbo,
+        modes=(cond_mode.FULL, cond_mode.UNCOND),
+        num_t_draws=num_t_draws,
     )
-    nll_cond = nelbo["full"]
-    nll_uncond = nelbo["uncond"]
+    nll_cond = nelbo[cond_mode.FULL]
+    nll_uncond = nelbo[cond_mode.UNCOND]
     results: dict[str, float] = {
         "nll_cond": nll_cond,
         "ppl_cond": likelihood.safe_exp(nll_cond),
@@ -80,7 +86,7 @@ def _evaluate_validation_with_kernels(
         )
         results.update(gen_metrics)
 
-    return results
+    return immutabledict.immutabledict(results)
 
 
 def evaluate_validation(  # noqa: PLR0917
@@ -96,7 +102,7 @@ def evaluate_validation(  # noqa: PLR0917
     num_t_draws: int = 4,
     num_cond_samples: int = 128,
     num_uncond_samples: int = 128,
-) -> dict[str, float]:
+) -> immutabledict.immutabledict[str, float]:
     """Runs Tier 2 fast validation: exact NELBO, fixed-t accuracy, spans, and samples.
 
     Args:
@@ -114,7 +120,7 @@ def evaluate_validation(  # noqa: PLR0917
         num_uncond_samples: Number of unconditional de novo samples to evaluate.
 
     Returns:
-        Flat ``dict[str, float]`` of validation metrics suitable for logging.
+        Flat immutable mapping of validation metrics suitable for logging.
     """
     del metadata  # Unused.
     kernels = likelihood.build_eval_kernels(denoiser, noise_config, sampling_config)
@@ -148,7 +154,7 @@ def make_val_eval_fn(
         metadata: Dataset normalization metadata (kept for signature symmetry).
 
     Returns:
-        Callback ``eval_fn(state, val_dataset, rng) -> dict[str, float]``.
+        Callback ``eval_fn(state, val_dataset, rng) -> Mapping[str, float]``.
     """
     del metadata  # Unused.
     kernels = likelihood.build_eval_kernels(denoiser, run_config.train.noise, run_config.sampling)
@@ -159,7 +165,7 @@ def make_val_eval_fn(
         state: train_lib.TrainState,
         val_dataset: data_source.ProteinDataset,
         rng: jt.Array,
-    ) -> dict[str, float]:
+    ) -> immutabledict.immutabledict[str, float]:
         return _evaluate_validation_with_kernels(
             state.ema_params,
             denoiser,
@@ -199,7 +205,7 @@ def evaluate_test(  # noqa: PLR0917
     num_within_cond_targets: int = 32,
     within_cond_k: int = 16,
     retrieval_cpus: int = 1,
-) -> dict[str, float]:
+) -> immutabledict.immutabledict[str, float]:
     """Runs Tier 3 full test evaluation: attribution, multi-frac spans, retrieval, and diversity.
 
     Args:
@@ -229,7 +235,7 @@ def evaluate_test(  # noqa: PLR0917
         retrieval_cpus: Worker threads passed to ``pyhmmer.hmmer.phmmer``.
 
     Returns:
-        Flat ``dict[str, float]`` containing all Tier 3 test metrics.
+        Flat immutable mapping containing all Tier 3 test metrics.
 
     Raises:
         ValueError: If ``num_t_draws <= 0`` or ``run_retrieval=True`` with
@@ -246,17 +252,23 @@ def evaluate_test(  # noqa: PLR0917
     rng_nelbo, rng_acc, rng_sample, rng_fam, rng_inpaint, rng_div = jax.random.split(rng, 6)
 
     total_start = stage_start = time.monotonic()
+    cond_mode = likelihood.CondMode
     nelbo = likelihood.evaluate_nelbo_modes(
         ctx,
         batches,
         rng_nelbo,
-        modes=("uncond", "physchem_only", "family_only", "full"),
+        modes=(
+            cond_mode.UNCOND,
+            cond_mode.PHYSCHEM_ONLY,
+            cond_mode.FAMILY_ONLY,
+            cond_mode.FULL,
+        ),
         num_t_draws=num_t_draws,
     )
-    nll_uncond = nelbo["uncond"]
-    nll_physchem = nelbo["physchem_only"]
-    nll_family = nelbo["family_only"]
-    nll_full = nelbo["full"]
+    nll_uncond = nelbo[cond_mode.UNCOND]
+    nll_physchem = nelbo[cond_mode.PHYSCHEM_ONLY]
+    nll_family = nelbo[cond_mode.FAMILY_ONLY]
+    nll_full = nelbo[cond_mode.FULL]
 
     results: dict[str, float] = {
         "nll_uncond": nll_uncond,
@@ -348,4 +360,4 @@ def evaluate_test(  # noqa: PLR0917
         _log_stage("pyopal_diversity", stage_start)
 
     _log_stage("total", total_start)
-    return results
+    return immutabledict.immutabledict(results)

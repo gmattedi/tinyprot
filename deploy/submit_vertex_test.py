@@ -22,10 +22,12 @@ from tinyprot import config as config_lib
     ),
 )
 def test_build_job_plan_yaml_and_cli_args_parse_with_tyro(
+    monkeypatch: pytest.MonkeyPatch,
     mode: submit_vertex.JobMode,
     expected_cmd: str,
     expected_timeout_s: int,
 ) -> None:
+    monkeypatch.delenv("GCS_BUCKET", raising=False)
     cfg = submit_vertex.SubmitConfig(project="demo-proj", mode=mode, dry_run=True)
     plan = submit_vertex.build_job_plan(cfg, now=dt.datetime(2026, 12, 15, 17, 0, 0, tzinfo=dt.UTC))
 
@@ -183,3 +185,25 @@ def test_rejects_multi_region() -> None:
         submit_vertex.build_job_plan(
             submit_vertex.SubmitConfig(project="demo-proj", region="US", dry_run=True)
         )
+
+
+@pytest.mark.parametrize(
+    ("cfg", "expected_field"),
+    (
+        (submit_vertex.SubmitConfig(project="demo-proj", timeout_s=0, dry_run=True), "timeout_s"),
+        (submit_vertex.SubmitConfig(project="demo-proj", timeout_s=-60, dry_run=True), "timeout_s"),
+        (submit_vertex.SubmitConfig(project="demo-proj", batch_size=0, dry_run=True), "batch_size"),
+        (submit_vertex.SubmitConfig(project="demo-proj", num_steps=0, dry_run=True), "num_steps"),
+        (submit_vertex.SubmitConfig(project="demo-proj", eval_every=0, dry_run=True), "eval_every"),
+        (
+            submit_vertex.SubmitConfig(project="demo-proj", checkpoint_every=-1, dry_run=True),
+            "checkpoint_every",
+        ),
+    ),
+)
+def test_rejects_non_positive_overrides(
+    cfg: submit_vertex.SubmitConfig,
+    expected_field: str,
+) -> None:
+    with pytest.raises(ValueError, match=f"{expected_field} must be positive"):
+        submit_vertex.build_job_plan(cfg)

@@ -5,7 +5,7 @@ region (default: ``us-central1``) and attaches cost-guard lifecycle and cleanup
 policies.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import dataclasses
 import json
 import pathlib
@@ -18,7 +18,7 @@ import _gcp_common
 from rich import console as rich_console
 import tyro
 
-REQUIRED_APIS: Final[tuple[str, ...]] = (
+REQUIRED_APIS: Final = (
     "aiplatform.googleapis.com",
     "artifactregistry.googleapis.com",
     "cloudbuild.googleapis.com",
@@ -33,7 +33,8 @@ class SetupConfig:
     Attributes:
         project: GCP project ID (falls back to ``$GCP_PROJECT`` or active gcloud project).
         region: Single GCP region for all resources.
-        bucket: GCS bucket name without ``gs://`` (falls back to ``<project>-tinyprot``).
+        bucket: GCS bucket name without ``gs://`` (falls back to ``$GCS_BUCKET`` or
+            ``<project>-tinyprot``).
         ar_repo: Artifact Registry Docker repository name.
         dry_run: Print planned commands and JSON policies without executing.
     """
@@ -45,7 +46,7 @@ class SetupConfig:
     dry_run: bool = False
 
 
-def gcs_lifecycle_policy() -> dict[str, Any]:
+def gcs_lifecycle_policy() -> Mapping[str, Any]:
     """Returns the GCS bucket lifecycle policy (1d multipart abort, 7d ``tmp/`` delete)."""
     return {
         "rule": [
@@ -61,9 +62,9 @@ def gcs_lifecycle_policy() -> dict[str, Any]:
     }
 
 
-def ar_cleanup_policy() -> list[dict[str, Any]]:
+def ar_cleanup_policy() -> tuple[Mapping[str, Any], ...]:
     """Returns the Artifact Registry cleanup policy (keep 3 recent, delete old/untagged > 1d)."""
-    return [
+    return (
         {
             "name": "keep-recent-tagged",
             "action": {"type": "Keep"},
@@ -79,10 +80,10 @@ def ar_cleanup_policy() -> list[dict[str, Any]]:
             "action": {"type": "Delete"},
             "condition": {"tagState": "TAGGED", "olderThan": "86400s"},
         },
-    ]
+    )
 
 
-def cloudbuild_lifecycle_policy() -> dict[str, Any]:
+def cloudbuild_lifecycle_policy() -> Mapping[str, Any]:
     """Returns the 7-day delete lifecycle policy for ``gs://<project>_cloudbuild``."""
     return {
         "rule": [
@@ -128,9 +129,9 @@ def _bucket_cmd(
     bucket_uri: str,
     project: str,
     *extra_args: str,
-) -> list[str]:
+) -> tuple[str, ...]:
     """Builds a ``gcloud storage buckets <subcommand>`` command."""
-    return [
+    return (
         gcloud,
         "storage",
         "buckets",
@@ -138,7 +139,7 @@ def _bucket_cmd(
         bucket_uri,
         *extra_args,
         f"--project={project}",
-    ]
+    )
 
 
 def _write_policies(
@@ -194,7 +195,7 @@ def run_setup(config: SetupConfig, *, console: rich_console.Console | None = Non
 
         # 1. Enable required GCP APIs.
         _run_step(
-            [gcloud, "services", "enable", *REQUIRED_APIS, f"--project={ctx.project}"],
+            (gcloud, "services", "enable", *REQUIRED_APIS, f"--project={ctx.project}"),
             dry_run=config.dry_run,
             console=out,
         )
@@ -225,8 +226,8 @@ def run_setup(config: SetupConfig, *, console: rich_console.Console | None = Non
         )
 
         # 3. Create Artifact Registry Docker repo + cleanup policy.
-        def _ar_cmd(subcommand: str, *extra: str) -> list[str]:
-            return [
+        def _ar_cmd(subcommand: str, *extra: str) -> tuple[str, ...]:
+            return (
                 gcloud,
                 "artifacts",
                 "repositories",
@@ -235,7 +236,7 @@ def run_setup(config: SetupConfig, *, console: rich_console.Console | None = Non
                 f"--location={ctx.region}",
                 f"--project={ctx.project}",
                 *extra,
-            ]
+            )
 
         _ensure_resource(
             _ar_cmd("describe"),

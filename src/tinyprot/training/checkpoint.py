@@ -1,6 +1,7 @@
 """Atomic MessagePack checkpoint serialization and run-directory resolution."""
 
 import logging
+import operator
 import os
 import pathlib
 import tempfile
@@ -15,8 +16,8 @@ import numpy as np
 from tinyprot import config as config_lib
 
 _LOGGER: Final = logging.getLogger(__name__)
-_EMA_PARAMS_PREFIX: Final[str] = ".ema_params"
-_PARAMS_PREFIX: Final[str] = ".params"
+_EMA_PARAMS_PREFIX: Final = ".ema_params"
+_PARAMS_PREFIX: Final = ".params"
 
 
 def _is_typed_prng_key(value: object) -> bool:
@@ -39,18 +40,18 @@ def _encode_leaf(leaf: object) -> object:
 
 def _flatten_tree(
     tree: object,
-) -> tuple[list[str], list[object], jax.tree_util.PyTreeDef]:
+) -> tuple[tuple[str, ...], tuple[object, ...], jax.tree_util.PyTreeDef]:
     """Flattens ``tree`` into key path strings, raw leaves, and PyTreeDef."""
     entries, treedef = jax.tree_util.tree_flatten_with_path(tree)
-    paths = [jax.tree_util.keystr(key_path) for key_path, _ in entries]
-    leaves = [leaf for _, leaf in entries]
+    paths = tuple(jax.tree_util.keystr(key_path) for key_path, _ in entries)
+    leaves = tuple(leaf for _, leaf in entries)
     return paths, leaves, treedef
 
 
-def _extract_indexed_list(container: object, field_name: str) -> list[object]:
-    """Extracts an ordered list from a MessagePack list or Flax index-keyed dict."""
+def _extract_indexed_items(container: object, field_name: str) -> tuple[object, ...]:
+    """Extracts an ordered tuple from a MessagePack list or Flax index-keyed dict."""
     if isinstance(container, list):
-        return list(container)
+        return tuple(container)
     if isinstance(container, dict):
         items: list[object] = []
         for idx in range(len(container)):
@@ -58,24 +59,24 @@ def _extract_indexed_list(container: object, field_name: str) -> list[object]:
             if key not in container:
                 raise ValueError(f"Malformed checkpoint {field_name!r}: missing index {key!r}.")
             items.append(container[key])
-        return items
+        return tuple(items)
     raise ValueError(
         f"Malformed checkpoint {field_name!r}: expected list or index-keyed mapping, "
         f"got {type(container).__name__}."
     )
 
 
-def _restore_raw_entries(raw_bytes: bytes) -> tuple[list[str], list[object]]:
-    """Decodes raw MessagePack checkpoint bytes into parallel ``(paths, leaves)`` lists."""
+def _restore_raw_entries(raw_bytes: bytes) -> tuple[tuple[str, ...], tuple[object, ...]]:
+    """Decodes raw MessagePack checkpoint bytes into parallel ``(paths, leaves)`` tuples."""
     restored = serialization.msgpack_restore(raw_bytes)
     if not isinstance(restored, dict) or "paths" not in restored or "leaves" not in restored:
         raise ValueError("Malformed checkpoint payload: expected 'paths' and 'leaves' entries.")
 
-    raw_paths = _extract_indexed_list(restored["paths"], "paths")
-    raw_leaves = _extract_indexed_list(restored["leaves"], "leaves")
+    raw_paths = _extract_indexed_items(restored["paths"], "paths")
+    raw_leaves = _extract_indexed_items(restored["leaves"], "leaves")
     if not all(isinstance(entry, str) for entry in raw_paths):
         raise ValueError("Malformed checkpoint 'paths': all entries must be strings.")
-    paths = [entry for entry in raw_paths if isinstance(entry, str)]
+    paths = tuple(entry for entry in raw_paths if isinstance(entry, str))
     if len(paths) != len(raw_leaves):
         raise ValueError(
             f"Malformed checkpoint payload: {len(paths)} paths vs {len(raw_leaves)} leaves."
@@ -138,8 +139,8 @@ def _decode_leaf(path_str: str, template_leaf: object, restored_leaf: object) ->
 
 def _decode_tree[T](
     template: T,
-    restored_paths: list[str],
-    restored_leaves: list[object],
+    restored_paths: tuple[str, ...],
+    restored_leaves: tuple[object, ...],
 ) -> T:
     """Validates restored paths/leaves against ``template`` and reconstructs the PyTree."""
     template_paths, template_leaves, treedef = _flatten_tree(template)
@@ -177,7 +178,7 @@ def save_checkpoint[T](path: pathlib.Path, state: T) -> pathlib.Path:
     """
     paths, leaves, _ = _flatten_tree(state)
     payload: dict[str, object] = {
-        "paths": paths,
+        "paths": list(paths),
         "leaves": [_encode_leaf(leaf) for leaf in leaves],
     }
     encoded = serialization.to_bytes(payload)
@@ -262,12 +263,13 @@ def load_variables_checkpoint(
         return _decode_tree(variables_template, restored_paths, restored_leaves)
 
     prefix = _EMA_PARAMS_PREFIX if use_ema else _PARAMS_PREFIX
-    sub_paths: list[str] = []
-    sub_leaves: list[object] = []
-    for entry_path, entry_leaf in zip(restored_paths, restored_leaves, strict=True):
-        if _matches_subtree_prefix(entry_path, prefix):
-            sub_paths.append(entry_path.removeprefix(prefix))
-            sub_leaves.append(entry_leaf)
+    sub_entries = tuple(
+        (entry_path.removeprefix(prefix), entry_leaf)
+        for entry_path, entry_leaf in zip(restored_paths, restored_leaves, strict=True)
+        if _matches_subtree_prefix(entry_path, prefix)
+    )
+    sub_paths = tuple(path for path, _ in sub_entries)
+    sub_leaves = tuple(leaf for _, leaf in sub_entries)
 
     if sub_paths == template_paths:
         return _decode_tree(variables_template, sub_paths, sub_leaves)
@@ -319,13 +321,17 @@ def resolve_run_dir(run_dir: pathlib.Path) -> pathlib.Path:
     if (run_dir / checkpoints_name).is_dir():
         return run_dir
     if run_dir.is_dir():
-        candidates = tuple(
-            child
-            for child in run_dir.iterdir()
-            if child.is_dir() and (child / checkpoints_name).is_dir()
+        latest = max(
+            (
+                child
+                for child in run_dir.iterdir()
+                if child.is_dir() and (child / checkpoints_name).is_dir()
+            ),
+            key=operator.attrgetter("name"),
+            default=None,
         )
-        if candidates:
-            return max(candidates, key=lambda candidate: candidate.name)
+        if latest is not None:
+            return latest
     if run_dir.is_file():
         raise FileNotFoundError(
             f"No {checkpoints_name} directory found at {run_dir} (got a file; pass a run "

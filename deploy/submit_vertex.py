@@ -17,11 +17,12 @@ import tempfile
 from typing import Any, Final, Literal
 
 import _gcp_common
+import immutabledict
 from rich import console as rich_console
 from rich import table as rich_table
 import tyro
 
-LOCAL_DATA_DIR: Final[str] = "/tmp/tinyprot_data"
+LOCAL_DATA_DIR: Final = "/tmp/tinyprot_data"
 
 
 type GpuPreset = Literal["t4", "l4", "a100", "h100"]
@@ -54,42 +55,46 @@ class ModeDefaults:
     expected_cost_note: str
 
 
-GPU_SPECS: Final[Mapping[GpuPreset, GpuSpec]] = {
-    "t4": GpuSpec("n1-standard-4", "NVIDIA_TESLA_T4", "NVIDIA T4 16GB", 4, 0.18, 0.55),
-    "l4": GpuSpec("g2-standard-8", "NVIDIA_L4", "NVIDIA L4 24GB", 8, 0.35, 1.05),
-    "a100": GpuSpec("a2-highgpu-1g", "NVIDIA_TESLA_A100", "NVIDIA A100 40GB", 12, 1.20, 3.70),
-    "h100": GpuSpec("a3-highgpu-1g", "NVIDIA_H100_80GB", "NVIDIA H100 80GB", 26, 3.50, 11.00),
-}
+GPU_SPECS: Final = immutabledict.immutabledict[GpuPreset, GpuSpec](
+    {
+        "t4": GpuSpec("n1-standard-4", "NVIDIA_TESLA_T4", "NVIDIA T4 16GB", 4, 0.18, 0.55),
+        "l4": GpuSpec("g2-standard-8", "NVIDIA_L4", "NVIDIA L4 24GB", 8, 0.35, 1.05),
+        "a100": GpuSpec("a2-highgpu-1g", "NVIDIA_TESLA_A100", "NVIDIA A100 40GB", 12, 1.20, 3.70),
+        "h100": GpuSpec("a3-highgpu-1g", "NVIDIA_H100_80GB", "NVIDIA H100 80GB", 26, 3.50, 11.00),
+    }
+)
 
-MODE_DEFAULTS: Final[Mapping[JobMode, ModeDefaults]] = {
-    "smoke": ModeDefaults(
-        run_name="smoke-test",
-        timeout_s=1_800,
-        batch_size=256,
-        num_steps=30,
-        eval_every=30,
-        checkpoint_every=15,
-        expected_cost_note="Typical 30-step bs=256 smoke run (~5-8 min): < $0.25",
-    ),
-    "train": ModeDefaults(
-        run_name="tinyprot-base",
-        timeout_s=21_600,
-        batch_size=256,
-        num_steps=35_000,
-        eval_every=2_500,
-        checkpoint_every=2_500,
-        expected_cost_note="Typical 35k-step run (~3-3.5h on Spot A100): ~$3.50-$4.00",
-    ),
-    "eval": ModeDefaults(
-        run_name="tinyprot-base",
-        timeout_s=3_600,
-        batch_size=128,
-        num_steps=None,
-        eval_every=None,
-        checkpoint_every=None,
-        expected_cost_note="Typical Tier 3 test eval (~15 min): ~$0.30 on Spot A100",
-    ),
-}
+MODE_DEFAULTS: Final = immutabledict.immutabledict[JobMode, ModeDefaults](
+    {
+        "smoke": ModeDefaults(
+            run_name="smoke-test",
+            timeout_s=1_800,
+            batch_size=256,
+            num_steps=30,
+            eval_every=30,
+            checkpoint_every=15,
+            expected_cost_note="Typical 30-step bs=256 smoke run (~5-8 min): < $0.25",
+        ),
+        "train": ModeDefaults(
+            run_name="tinyprot-base",
+            timeout_s=21_600,
+            batch_size=256,
+            num_steps=35_000,
+            eval_every=2_500,
+            checkpoint_every=2_500,
+            expected_cost_note="Typical 35k-step run (~3-3.5h on Spot A100): ~$3.50-$4.00",
+        ),
+        "eval": ModeDefaults(
+            run_name="tinyprot-base",
+            timeout_s=3_600,
+            batch_size=128,
+            num_steps=None,
+            eval_every=None,
+            checkpoint_every=None,
+            expected_cost_note="Typical Tier 3 test eval (~15 min): ~$0.30 on Spot A100",
+        ),
+    }
+)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -99,7 +104,8 @@ class SubmitConfig:
     Attributes:
         project: GCP project ID (falls back to ``$GCP_PROJECT`` or active gcloud project).
         region: Single GCP region co-located with GCS & AR.
-        bucket: GCS bucket name without ``gs://`` (falls back to ``<project>-tinyprot``).
+        bucket: GCS bucket name without ``gs://`` (falls back to ``$GCS_BUCKET`` or
+            ``<project>-tinyprot``).
         ar_repo: Artifact Registry repository name.
         image_name: Container image name inside ``ar_repo``.
         image_tag: Container image tag.
@@ -154,9 +160,9 @@ class ResolvedJobPlan:
     custom_job_spec: dict[str, Any]
 
 
-def _data_path_args() -> list[str]:
+def _data_path_args() -> tuple[str, ...]:
     """Returns the standard staged local dataset CLI flags."""
-    return [
+    return (
         "--data.train-path",
         f"{LOCAL_DATA_DIR}/train.parquet",
         "--data.val-path",
@@ -165,7 +171,7 @@ def _data_path_args() -> list[str]:
         f"{LOCAL_DATA_DIR}/test.parquet",
         "--data.metadata-path",
         f"{LOCAL_DATA_DIR}/metadata.json",
-    ]
+    )
 
 
 def _resolve_positive(override: int | None, default: int | None, name: str) -> int:
@@ -181,7 +187,7 @@ def _build_train_args(
     defaults: ModeDefaults,
     batch_size: int,
     gcs_run_root: str,
-) -> list[str]:
+) -> tuple[str, ...]:
     """Builds ``tinyprot-train`` container arguments for ``smoke`` or ``train`` mode."""
     num_steps = _resolve_positive(config.num_steps, defaults.num_steps, "num_steps")
     eval_every = _resolve_positive(config.eval_every, defaults.eval_every, "eval_every")
@@ -189,7 +195,7 @@ def _build_train_args(
         config.checkpoint_every, defaults.checkpoint_every, "checkpoint_every"
     )
     is_smoke = config.mode == "smoke"
-    args = [
+    args: tuple[str, ...] = (
         "tinyprot-train",
         "--output-dir",
         gcs_run_root,
@@ -209,17 +215,16 @@ def _build_train_args(
         "--train.decay-steps",
         str(num_steps),
         "--resume",
-    ]
+    )
     if is_smoke:
-        args.extend(
-            [
-                "--val-num-t-draws",
-                "1",
-                "--val-num-samples",
-                "16",
-                "--train.warmup-steps",
-                str(min(5, num_steps)),
-            ]
+        return (
+            *args,
+            "--val-num-t-draws",
+            "1",
+            "--val-num-samples",
+            "16",
+            "--train.warmup-steps",
+            str(min(5, num_steps)),
         )
     return args
 
@@ -229,11 +234,11 @@ def _build_container_args(
     defaults: ModeDefaults,
     gpu_spec: GpuSpec,
     gcs_run_root: str,
-) -> list[str]:
+) -> tuple[str, ...]:
     """Builds verbatim ``tinyprot-train`` or ``tinyprot-eval`` container args."""
     batch_size = _resolve_positive(config.batch_size, defaults.batch_size, "batch_size")
     if config.mode == "eval":
-        args = [
+        base_args: tuple[str, ...] = (
             "tinyprot-eval",
             "--checkpoint-dir",
             gcs_run_root,
@@ -246,11 +251,10 @@ def _build_container_args(
             str(batch_size),
             "--retrieval-cpus",
             str(gpu_spec.vcpus),
-        ]
+        )
     else:
-        args = _build_train_args(config, defaults, batch_size, gcs_run_root)
-    args.extend(config.extra_args)
-    return args
+        base_args = _build_train_args(config, defaults, batch_size, gcs_run_root)
+    return (*base_args, *config.extra_args)
 
 
 def build_job_plan(
@@ -300,7 +304,7 @@ def build_job_plan(
                 "replicaCount": 1,
                 "containerSpec": {
                     "imageUri": image_uri,
-                    "args": _build_container_args(config, defaults, gpu_spec, gcs_run_root),
+                    "args": list(_build_container_args(config, defaults, gpu_spec, gcs_run_root)),
                     "env": env_list,
                 },
             }

@@ -23,12 +23,12 @@ _CKPT = config_lib.CheckpointName
 _FAST_SAMPLING = config_lib.SamplingConfig(num_steps=2, cfg_scale=1.5)
 
 
-def _read_fasta(path: pathlib.Path) -> list[tuple[str, str]]:
-    return [
+def _read_fasta(path: pathlib.Path) -> tuple[tuple[str, str], ...]:
+    return tuple(
         (lines[0], "".join(lines[1:]))
         for block in path.read_text(encoding="utf-8").split(">")[1:]
         if (lines := [line.strip() for line in block.splitlines() if line.strip()])
-    ]
+    )
 
 
 def _assert_canonical(seq: str, expected_len: int) -> None:
@@ -269,7 +269,12 @@ def test_cli_main_entrypoints_return_none(
     monkeypatch: pytest.MonkeyPatch, main_fn_name: str, run_fn_name: str, return_value: object
 ):
     called: list[object] = []
-    monkeypatch.setattr(runner, run_fn_name, lambda cfg: (called.append(cfg), return_value)[1])
+
+    def _fake_run(cfg: object) -> object:
+        called.append(cfg)
+        return return_value
+
+    monkeypatch.setattr(runner, run_fn_name, _fake_run)
     assert getattr(runner, main_fn_name)([]) is None
     assert len(called) == 1
 
@@ -371,11 +376,11 @@ def test_run_sample_standalone_lean_checkpoint_bundle(
     empty_cwd = tmp_path / "empty_workdir"
     empty_cwd.mkdir()
     monkeypatch.chdir(empty_cwd)
-    monkeypatch.setattr(
-        train_lib,
-        "init_train_state",
-        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Must not allocate TrainState.")),
-    )
+
+    def _forbid_init_train_state(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("Must not allocate TrainState.")
+
+    monkeypatch.setattr(train_lib, "init_train_state", _forbid_init_train_state)
 
     bundle_seqs = runner.run_sample(base_sample.model_copy(update={"checkpoint_dir": bundle_dir}))
     assert bundle_seqs == ref_seqs

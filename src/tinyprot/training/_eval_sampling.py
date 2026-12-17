@@ -4,6 +4,7 @@ from collections.abc import Callable, Sequence
 import math
 from typing import Final
 
+import immutabledict
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -15,10 +16,10 @@ from tinyprot.data import prompts as prompts_lib
 from tinyprot.diffusion import metrics, retrieval, sampling
 from tinyprot.training import _eval_likelihood as likelihood
 
-_TEST_INPAINT_SAMPLE_FRAC: Final[float] = 0.30
-_FIDELITY_KEY_PREFIXES: Final[tuple[str, ...]] = ("r2_", "pearson_", "mae_")
-_MAX_GLOBAL_DIVERSITY_SEQS: Final[int] = 256
-_MIN_WITHIN_COND_K: Final[int] = 2
+_TEST_INPAINT_SAMPLE_FRAC: Final = 0.30
+_FIDELITY_KEY_PREFIXES: Final = ("r2_", "pearson_", "mae_")
+_MAX_GLOBAL_DIVERSITY_SEQS: Final = 256
+_MIN_WITHIN_COND_K: Final = 2
 
 
 def _draw_dataset_indices(rng: jt.Array, dataset_len: int, count: int) -> np.ndarray:
@@ -31,15 +32,15 @@ def _de_novo_prompts_for_indices(
     dataset: data_source.ProteinDataset,
     indices: Sequence[int] | np.ndarray,
     max_aa_len: int,
-) -> list[prompts_lib.PromptSpec]:
+) -> tuple[prompts_lib.PromptSpec, ...]:
     """Builds length-capped de novo prompts matching ``dataset`` lengths at ``indices``."""
-    return [
+    return tuple(
         prompts_lib.de_novo_prompt(
             min(len(dataset.sequences[int(idx)]), max_aa_len),
             max_seq_len=max_aa_len,
         )
         for idx in indices
-    ]
+    )
 
 
 def _sample_prompts_batched(
@@ -51,10 +52,10 @@ def _sample_prompts_batched(
     cond_cont: np.ndarray,
     cond_cont_mask: np.ndarray,
     cond_cat: np.ndarray,
-) -> list[str]:
+) -> tuple[str, ...]:
     """Samples prompts in bucketed batches and returns decoded sequences in input order."""
     if not prompts:
-        return []
+        return ()
 
     grouped: dict[int, list[int]] = {bucket: [] for bucket in ctx.buckets}
     for idx, prompt in enumerate(prompts):
@@ -94,7 +95,7 @@ def _sample_prompts_batched(
             for row_idx, prompt_idx in enumerate(chunk_indices):
                 decoded[prompt_idx] = vocab.decode_tokens(tokens_np[row_idx])
 
-    return decoded
+    return tuple(decoded)
 
 
 def _sample_from_dataset(
@@ -103,7 +104,7 @@ def _sample_from_dataset(
     indices: Sequence[int] | np.ndarray,
     prompts: Sequence[prompts_lib.PromptSpec],
     rng: jt.Array,
-) -> list[str]:
+) -> tuple[str, ...]:
     """Samples ``prompts`` conditioned on the ``dataset`` targets at ``indices``."""
     idx_arr = np.asarray(indices, dtype=np.int64)
     return _sample_prompts_batched(
@@ -124,12 +125,12 @@ def sample_cond_and_uncond(
     *,
     num_cond_samples: int,
     num_uncond_samples: int,
-) -> tuple[list[str], list[str], dict[str, float]]:
+) -> tuple[tuple[str, ...], tuple[str, ...], immutabledict.immutabledict[str, float]]:
     """Generates conditioned and unconditional de novo samples and computes metrics."""
     num_cont = ctx.denoiser.config.featurizer.num_cont_props
     rng_cond_idx, rng_cond_samp, rng_uncond_idx, rng_uncond_samp = jax.random.split(rng, 4)
 
-    cond_seqs: list[str] = []
+    cond_seqs: tuple[str, ...] = ()
     cond_target_props: np.ndarray | None = None
     cond_target_mask: np.ndarray | None = None
     if num_cond_samples > 0:
@@ -139,7 +140,7 @@ def sample_cond_and_uncond(
         cond_target_props = dataset.raw_properties[cond_indices]
         cond_target_mask = dataset.cond_cont_mask[cond_indices]
 
-    uncond_seqs: list[str] = []
+    uncond_seqs: tuple[str, ...] = ()
     if num_uncond_samples > 0:
         uncond_indices = _draw_dataset_indices(rng_uncond_idx, len(dataset), num_uncond_samples)
         uncond_prompts = _de_novo_prompts_for_indices(dataset, uncond_indices, ctx.max_aa_len)
@@ -173,7 +174,7 @@ def sample_cond_and_uncond(
             prefix = "gen" if not uncond_seqs or is_fidelity else "gen_cond"
             gen_metrics[f"{prefix}/{key}"] = value
 
-    return cond_seqs, uncond_seqs, gen_metrics
+    return cond_seqs, uncond_seqs, immutabledict.immutabledict(gen_metrics)
 
 
 def build_reference_database(dataset: data_source.ProteinDataset) -> retrieval.ReferenceDatabase:
@@ -211,10 +212,10 @@ def evaluate_family_retrieval(
     rng: jt.Array,
     samples_per_family: int,
     retrieval_cpus: int,
-) -> dict[str, float]:
+) -> immutabledict.immutabledict[str, float]:
     """Generates fold-family-conditioned sequences and runs ``phmmer`` retrieval."""
     if samples_per_family <= 0 or not metadata.fold_families:
-        return {}
+        return immutabledict.immutabledict()
 
     num_cont = ctx.denoiser.config.featurizer.num_cont_props
     seed = int(jax.random.bits(jax.random.fold_in(rng, 0), dtype=jnp.uint32))
@@ -274,7 +275,9 @@ def evaluate_family_retrieval(
         target_superkingdoms=target_superkingdoms,
         cpus=retrieval_cpus,
     )
-    return {f"retrieval/{key}": value for key, value in ret_metrics.items()}
+    return immutabledict.immutabledict(
+        {f"retrieval/{key}": value for key, value in ret_metrics.items()}
+    )
 
 
 def _build_span_prompts(
@@ -282,7 +285,7 @@ def _build_span_prompts(
     indices: Sequence[int],
     mode: likelihood.SpanMode,
     frac: float,
-) -> tuple[list[prompts_lib.PromptSpec], list[np.ndarray], list[list[int]]]:
+) -> tuple[tuple[prompts_lib.PromptSpec, ...], tuple[np.ndarray, ...], tuple[tuple[int, ...], ...]]:
     """Builds clamped ``PromptSpec`` objects and seam positions for span evaluation."""
     examples = [dataset[idx] for idx in indices]
     pad_len = max(int(ex.tokens.shape[0]) for ex in examples)
@@ -291,7 +294,7 @@ def _build_span_prompts(
 
     prompt_specs: list[prompts_lib.PromptSpec] = []
     active_res_masks: list[np.ndarray] = []
-    splice_positions: list[list[int]] = []
+    splice_positions: list[tuple[int, ...]] = []
 
     for row_idx, ds_idx in enumerate(indices):
         seq = dataset.sequences[ds_idx]
@@ -306,10 +309,10 @@ def _build_span_prompts(
         )
         active_res_masks.append(active_res)
         splice_positions.append(
-            [pos for pos in range(1, seq_len) if bool(active_res[pos - 1] != active_res[pos])]
+            tuple(pos for pos in range(1, seq_len) if bool(active_res[pos - 1] != active_res[pos]))
         )
 
-    return prompt_specs, active_res_masks, splice_positions
+    return tuple(prompt_specs), tuple(active_res_masks), tuple(splice_positions)
 
 
 def _score_span_completions(
@@ -343,11 +346,11 @@ def evaluate_inpaint_outpaint_sampling(
     rng: jt.Array,
     num_inpaint_samples: int,
     retrieval_cpus: int,
-) -> dict[str, float]:
+) -> immutabledict.immutabledict[str, float]:
     """Runs inpaint/outpaint sampling checking clamp integrity, recovery, seams, and retention."""
     n_eval = min(num_inpaint_samples, len(test_dataset))
     if n_eval <= 0:
-        return {}
+        return immutabledict.immutabledict()
 
     rng_idx, rng_modes = jax.random.split(rng)
     indices = _draw_dataset_indices(rng_idx, len(test_dataset), n_eval).tolist()
@@ -362,7 +365,7 @@ def evaluate_inpaint_outpaint_sampling(
         "family_retention_acc": [],
     }
 
-    for mode_idx, mode in enumerate(likelihood.SPAN_MODES):
+    for mode_idx, mode in enumerate(likelihood.SpanMode):
         span_prompts, active_masks, splice_positions = _build_span_prompts(
             test_dataset, indices, mode, _TEST_INPAINT_SAMPLE_FRAC
         )
@@ -388,7 +391,7 @@ def evaluate_inpaint_outpaint_sampling(
             agg[metric_key].append(value)
 
     results.update({f"inpaint_sample/{k}": float(np.mean(v)) for k, v in agg.items() if v})
-    return results
+    return immutabledict.immutabledict(results)
 
 
 def evaluate_diversity(
@@ -399,7 +402,7 @@ def evaluate_diversity(
     rng: jt.Array,
     num_within_cond_targets: int,
     within_cond_k: int,
-) -> dict[str, float]:
+) -> immutabledict.immutabledict[str, float]:
     """Computes global and within-condition SIMD pairwise identity and positional entropy."""
     results: dict[str, float] = {}
     if uncond_seqs:
@@ -412,7 +415,7 @@ def evaluate_diversity(
 
     n_targets = min(num_within_cond_targets, len(test_dataset))
     if n_targets <= 0 or within_cond_k < _MIN_WITHIN_COND_K:
-        return results
+        return immutabledict.immutabledict(results)
 
     rng_idx, rng_cond, rng_inpaint = jax.random.split(rng, 3)
     target_indices = _draw_dataset_indices(rng_idx, len(test_dataset), n_targets).tolist()
@@ -431,7 +434,7 @@ def evaluate_diversity(
 
     # Within-inpaint positional entropy across K completions of 30% internal spans.
     base_prompts, active_masks, _ = _build_span_prompts(
-        test_dataset, target_indices, "inpaint", _TEST_INPAINT_SAMPLE_FRAC
+        test_dataset, target_indices, likelihood.SpanMode.INPAINT, _TEST_INPAINT_SAMPLE_FRAC
     )
     inpaint_seqs = _sample_from_dataset(
         ctx,
@@ -447,4 +450,4 @@ def evaluate_diversity(
         for i in range(n_targets)
     ]
     results["diversity/within_inpaint_pos_entropy"] = float(np.mean(entropies))
-    return results
+    return immutabledict.immutabledict(results)

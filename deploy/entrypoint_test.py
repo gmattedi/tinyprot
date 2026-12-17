@@ -1,5 +1,6 @@
 """Unit tests for deploy/entrypoint.py."""
 
+from collections.abc import Mapping, Sequence
 import pathlib
 import shutil
 import sys
@@ -63,17 +64,17 @@ def test_find_resume_dir_prefers_direct_or_latest_checkpointed_subdir(
     ("raw_args", "expected_subdir", "expected_resume"),
     (
         (
-            ["tinyprot-train", "--output-dir", "/ignored", "--num-steps", "50", "--resume"],
+            ("tinyprot-train", "--output-dir", "/ignored", "--num-steps", "50", "--resume"),
             "20261215_130000",
             True,
         ),
         (
-            ["tinyprot-train", "--output-dir=/ignored", "--num-steps", "50"],
+            ("tinyprot-train", "--output-dir=/ignored", "--num-steps", "50"),
             "20261215_130000",
             True,
         ),
         (
-            ["tinyprot-train", "--output-dir", "/keep-me", "--no-resume"],
+            ("tinyprot-train", "--output-dir", "/keep-me", "--no-resume"),
             None,
             False,
         ),
@@ -81,7 +82,7 @@ def test_find_resume_dir_prefers_direct_or_latest_checkpointed_subdir(
 )
 def test_rewrite_train_args_parses_with_tyro_run_config(
     tmp_path: pathlib.Path,
-    raw_args: list[str],
+    raw_args: Sequence[str],
     expected_subdir: str | None,
     *,
     expected_resume: bool,
@@ -115,7 +116,7 @@ def test_prepare_command_stages_data_and_leaves_non_train_commands_unchanged(
             "JAX_COMPILATION_CACHE_DIR": str(tmp_path / "jax_cache"),
         },
     )
-    assert cmd == ["echo", "hello", "--output-dir", "/foo"]
+    assert cmd == ("echo", "hello", "--output-dir", "/foo")
     assert (local_dir / "metadata.json").is_file()
     assert (tmp_path / "jax_cache").is_dir()
 
@@ -181,7 +182,7 @@ def test_prepare_command_require_gpu_passes_on_gpu_backend(
             "JAX_COMPILATION_CACHE_DIR": str(tmp_path / "jax_cache"),
         },
     )
-    assert cmd == ["echo", "hi"]
+    assert cmd == ("echo", "hi")
     assert "[tinyprot-entrypoint] JAX backend=gpu" in capsys.readouterr().err
 
 
@@ -196,7 +197,7 @@ def test_prepare_command_require_gpu_passes_on_gpu_backend(
 def test_prepare_command_skips_gpu_check_when_unset_or_disabled(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
-    env_overrides: dict[str, str],
+    env_overrides: Mapping[str, str],
 ) -> None:
     def _unexpected_call() -> str:
         raise AssertionError("verify_gpu_backend should not be called")
@@ -209,4 +210,4 @@ def test_prepare_command_skips_gpu_check_when_unset_or_disabled(
             "JAX_COMPILATION_CACHE_DIR": str(tmp_path / "jax_cache"),
         },
     )
-    assert cmd == ["echo", "hi"]
+    assert cmd == ("echo", "hi")
