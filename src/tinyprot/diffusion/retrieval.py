@@ -50,14 +50,14 @@ class ReferenceDatabase:
     """In-memory reference protein database for homology search and retrieval.
 
     Attributes:
-        accessions: Reference protein accessions (length ``N``).
-        sequences: Reference canonical amino acid sequences (length ``N``).
-        fold_family_ids: Primary fold-family integer IDs (length ``N``).
-        all_pfam_ids: Full set of annotated Pfam accessions per reference protein
-            (length ``N``), avoiding multi-domain false negatives.
-        superkingdom_ids: Superkingdom integer IDs (length ``N``).
-        digital_targets: Optional pre-digitized ``pyhmmer.easel.DigitalSequenceBlock``
-            populated by ``digitize_reference_database`` to reuse across searches.
+        accessions: Reference protein accessions.
+        sequences: Reference canonical amino acid sequences.
+        fold_family_ids: Primary fold-family integer IDs.
+        all_pfam_ids: Full set of annotated Pfam accessions per reference
+            protein, avoiding multi-domain false negatives.
+        superkingdom_ids: Superkingdom integer IDs.
+        digital_targets: Optional pre-digitized pyhmmer target block populated
+            for reuse across searches.
     """
 
     accessions: tuple[str, ...]
@@ -92,7 +92,7 @@ def _require_optional_dep[T](module: T | None, name: str, purpose: str) -> T:
 
 
 def _alignment_identity_min_len(alignment: "pyhmmer_plan7.Alignment") -> float:
-    """Computes alignment identity normalized by ``min(query_len, target_len)``."""
+    """Computes alignment identity normalized by the shorter sequence length."""
     denom = min(alignment.hmm_length, alignment.target_length)
     if denom <= 0:
         return 0.0
@@ -124,7 +124,7 @@ def _empty_retrieval_results(
 def _digitize_sequences(
     sequences: Sequence[str], alphabet: "pyhmmer_easel.Alphabet", *, prefix: str
 ) -> tuple[Any, ...]:
-    """Digitizes non-empty sequences with indexed ``{prefix}_{idx}`` names."""
+    """Digitizes non-empty sequences with prefixed index names."""
     hmmer = _require_optional_dep(pyhmmer, "pyhmmer", "digitizing sequences for phmmer")
     return tuple(
         hmmer.easel.TextSequence(name=f"{prefix}_{idx}", sequence=seq).digitize(alphabet)
@@ -134,10 +134,10 @@ def _digitize_sequences(
 
 
 def digitize_reference_database(ref_db: ReferenceDatabase) -> ReferenceDatabase:
-    """Returns ``ref_db`` with ``digital_targets`` pre-digitized for ``phmmer`` (idempotent).
+    """Pre-digitizes reference targets for phmmer search idempotently.
 
     Raises:
-        ImportError: If ``pyhmmer`` is not installed.
+        ImportError: If pyhmmer is not installed.
     """
     hmmer = _require_optional_dep(
         pyhmmer, "pyhmmer", "pre-digitizing reference databases for phmmer"
@@ -158,7 +158,7 @@ def _run_phmmer_search(
     evalue_threshold: float,
     cpus: int,
 ) -> tuple[np.ndarray, np.ndarray, tuple[tuple[int, ...], ...]]:
-    """Runs ``phmmer`` and collects nearest-neighbor IDs and significant hits."""
+    """Runs phmmer and collects nearest-neighbor IDs and significant hits."""
     hmmer = _require_optional_dep(pyhmmer, "pyhmmer", "homology novelty and retrieval evaluation")
     n_queries = len(generated_seqs)
     nn_ids = np.where(exact_matches, 1.0, 0.0).astype(np.float64)
@@ -208,7 +208,7 @@ def _family_retrieval_metrics(
     sig_hit_ref_indices: Sequence[Sequence[int]],
     nn_ids: np.ndarray,
 ) -> Mapping[str, float]:
-    """Computes top-1, top-5, and novel (<50% / <40% ID) Pfam retrieval accuracy."""
+    """Computes top-1, top-5, and novel Pfam retrieval accuracies."""
     eval_count = top1_hits = top5_hits = novel_50_hits = novel_40_hits = 0
     for q_idx, target_pfam in enumerate(target_pfams):
         if target_pfam is None:
@@ -300,26 +300,26 @@ def phmmer_novelty_by_group(
     cpus: int = 1,
     combined_key: str | None = None,
 ) -> Mapping[str, Mapping[str, float]]:
-    """Evaluates ``phmmer`` novelty across named sequence groups in a single DB search.
+    """Evaluates phmmer novelty across named sequence groups in one search.
 
-    Concatenates all non-empty groups into one ``phmmer`` pass so ``ref_db`` is
-    digitized only once, then slices per-query hits to summarize each non-empty
-    group and (when ``combined_key`` is set) the union of all groups.
+    Concatenates all non-empty groups into a single phmmer pass so the reference
+    database is digitized only once, then slices per-query hits to summarize
+    each non-empty group and, when requested, the combined union.
 
     Args:
-        groups: Mapping from group prefix to sequences to score against ``ref_db``.
-        ref_db: Reference database (typically the training split).
+        groups: Mapping from group name to sequences to score.
+        ref_db: Reference database, typically the training split.
         evalue_threshold: Maximum full-sequence E-value for significant hits.
-        cpus: Number of worker threads passed to ``pyhmmer.hmmer.phmmer``.
-        combined_key: Optional output key for combined metrics over all sequences.
+        cpus: Number of worker threads passed to phmmer.
+        combined_key: Optional output key for combined metrics over all groups.
 
     Returns:
-        Immutable mapping from non-empty group name (plus ``combined_key``) to
-        novelty metric mappings.
+        Immutable mapping from each non-empty group name (plus the combined key
+        when provided) to its novelty metrics mapping.
 
     Raises:
-        ImportError: If ``pyhmmer`` is not installed.
-        ValueError: If ``evalue_threshold <= 0`` or ``cpus <= 0``.
+        ImportError: If pyhmmer is not installed.
+        ValueError: If the E-value threshold or thread count is not positive.
     """
     _validate_phmmer_args(evalue_threshold, cpus)
 
@@ -358,26 +358,31 @@ def phmmer_novelty_and_retrieval(
     evalue_threshold: float = 1e-3,
     cpus: int = 1,
 ) -> Mapping[str, float]:
-    """Evaluates memorization, novelty, and conditioned retrieval via ``phmmer``.
+    """Evaluates memorization, novelty, and conditioned retrieval via phmmer.
 
-    Alignment identity for each hit is ``matches / min(query_length, target_length)``
-    maximized over domains. ``nn_id`` is the maximum hit identity (or ``1.0`` for
-    exact matches in ``ref_db.sequences``).
+    Alignment identity for each hit is the number of matches divided by the
+    shorter of the query and target lengths, maximized across domains. The
+    nearest-neighbor identity is the maximum hit identity, or 1.0 for exact
+    matches in the reference database.
 
     Args:
-        generated_seqs: Generated protein sequences to search against ``ref_db``.
-        ref_db: Reference database (typically the training split).
-        target_pfams: Optional per-query target Pfam accession (``None`` excluded).
-        target_superkingdoms: Optional per-query superkingdom ID (``None`` excluded).
+        generated_seqs: Generated protein sequences to search.
+        ref_db: Reference database, typically the training split.
+        target_pfams: Optional per-query target Pfam accessions, excluding
+            missing entries from scoring.
+        target_superkingdoms: Optional per-query target superkingdom IDs,
+            excluding missing entries from scoring.
         evalue_threshold: Maximum full-sequence E-value for significant hits.
-        cpus: Number of worker threads passed to ``pyhmmer.hmmer.phmmer``.
+        cpus: Number of worker threads passed to phmmer.
 
     Returns:
-        Flat immutable mapping of novelty/memorization and optional retrieval accuracies.
+        Flat immutable mapping of novelty, memorization, and optional retrieval
+        accuracy metrics.
 
     Raises:
-        ImportError: If ``pyhmmer`` is not installed.
-        ValueError: If arguments have invalid lengths or non-positive thresholds.
+        ImportError: If pyhmmer is not installed.
+        ValueError: If target lengths mismatch queries or thresholds are not
+            positive.
     """
     _validate_phmmer_args(evalue_threshold, cpus)
 
@@ -418,24 +423,26 @@ def pairwise_identity_diversity(
     max_seqs: int = 256,
     cluster_threshold: float = 0.50,
 ) -> Mapping[str, float]:
-    """Computes pairwise Smith-Waterman identity diversity using ``pyopal`` SIMD.
+    """Computes pairwise Smith-Waterman identity diversity using pyopal SIMD.
 
-    Aligns up to ``max_seqs`` leading sequences with BLOSUM62 Smith-Waterman
-    (gap open ``11``, gap extend ``1``) using ``exact_matches / min(len_a, len_b)``,
-    then applies greedy CD-HIT-style clustering ordered by descending length.
+    Aligns leading sequences up to the cap with BLOSUM62 Smith-Waterman (gap
+    open 11, gap extend 1), normalizing exact matches by the shorter sequence
+    length, then applies greedy CD-HIT-style clustering ordered by descending
+    length.
 
     Args:
         seqs: Protein sequences to evaluate.
-        max_seqs: Maximum number of sequences to include (leading prefix slice).
-        cluster_threshold: Identity threshold in ``(0, 1]`` for greedy clustering.
+        max_seqs: Maximum number of leading sequences to include.
+        cluster_threshold: Identity threshold in (0, 1] for greedy clustering.
 
     Returns:
-        Immutable mapping with ``pw_id_mean``, ``pw_id_p95``, and
-        ``effective_50id_cluster_ratio``.
+        Immutable mapping with pw_id_mean, pw_id_p95, and
+        effective_50id_cluster_ratio.
 
     Raises:
-        ImportError: If ``pyopal`` is not installed.
-        ValueError: If ``max_seqs <= 0`` or ``cluster_threshold`` is outside ``(0, 1]``.
+        ImportError: If pyopal is not installed.
+        ValueError: If the sequence cap is non-positive or the clustering
+            threshold is outside (0, 1].
     """
     opal = _require_optional_dep(pyopal, "pyopal", "SIMD pairwise identity diversity evaluation")
 

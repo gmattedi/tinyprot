@@ -19,15 +19,18 @@ class LossOutput:
 
     Attributes:
         total_loss: Mean per-example continuous-time NELBO over the batch.
-        mdlm_loss: Mean NELBO over pure i.i.d. MDLM examples (``0.0`` if none).
-        active_region_loss: Mean NELBO over structured active-region examples
-            (``0.0`` if none).
-        per_example_nll: Per-example continuous-time NELBO of shape ``(batch,)``.
-        num_masked_tokens: Total number of masked positions evaluated in the batch.
-        masked_accuracy: Fraction of masked positions whose argmax prediction
-            matches ``clean_tokens`` (``0.0`` if no tokens are masked).
-        z_loss: Mean squared ``logsumexp(logits)`` over evaluated masked
-            positions when ``compute_z_loss=True``, otherwise ``0.0``.
+        mdlm_loss: Mean NELBO over pure i.i.d. MDLM examples, or 0.0 if none
+            are present.
+        active_region_loss: Mean NELBO over structured active-region examples,
+            or 0.0 if none are present.
+        per_example_nll: Per-example continuous-time NELBO for each batch
+            element.
+        num_masked_tokens: Total number of masked positions evaluated in the
+            batch.
+        masked_accuracy: Fraction of masked positions whose top prediction
+            matches the ground-truth residue, or 0.0 if no tokens are masked.
+        z_loss: Mean squared log-partition value over evaluated masked
+            positions when z-loss regularization is enabled, otherwise 0.0.
     """
 
     total_loss: jt.Float[jt.Array, ""]
@@ -43,7 +46,7 @@ def _masked_mean(
     values: jt.Float[jt.Array, "..."],
     mask: jt.Bool[jt.Array, "..."],
 ) -> jt.Float[jt.Array, ""]:
-    """Computes the mean of ``values`` over ``mask``, returning ``0.0`` if empty."""
+    """Computes the mean over active mask entries, returning 0.0 if empty."""
     count = jnp.sum(mask, dtype=jnp.int32)
     safe_sum = jnp.sum(jnp.where(mask, values, jnp.float32(0.0)))
     return jnp.where(
@@ -68,34 +71,35 @@ def mdlm_nelbo_loss(  # noqa: PLR0917
 ) -> LossOutput:
     """Computes the exact continuous-time SUBS MDLM NELBO loss.
 
-    For each example ``b``, evaluates:
-        ``per_example_nll[b] = w(t_b) * sum_{i in M_b} CE(logits[b, i], x[b, i]) / denom_b``
-    where ``w(t) = -alpha'(t) / (1 - alpha(t))`` (optionally capped at
-    ``noise_config.max_loss_weight`` when ``clip_weight=True``) and
-    ``denom_b = max(|A_b|, min_active_tokens)`` when ``clip_weight=True`` or
-    exact ``max(|A_b|, 1)`` when ``clip_weight=False``.
+    For each example, sums cross-entropy over masked canonical amino-acid
+    positions, divides by the active-token denominator, and scales by the
+    continuous-time noise weight -alpha'(t) / (1 - alpha(t)). When weight
+    clipping is enabled, the noise weight is capped at the configured maximum
+    and the denominator is floored at the configured minimum active-token count;
+    otherwise the exact noise weight and active-token count (at least 1) are
+    used.
 
-    Non-AA tokens (``[BOS]``, ``[EOS]``, ``[PAD]``) are clamped safely before
-    gathering log-probabilities and strictly zeroed out via ``masked_positions``.
+    Special tokens (BOS, EOS, PAD) are clamped safely before gathering
+    log-probabilities and excluded from the loss.
 
     Args:
-        logits: Denoiser logits over the 20 canonical amino acids, shape ``(B, L, 20)``.
-        clean_tokens: Ground-truth token IDs of shape ``(B, L)``.
-        masked_positions: Boolean mask ``True`` at positions masked in the forward pass.
-        active_mask: Boolean mask ``True`` at positions eligible for masking.
-        t: Per-example noise levels in ``[t_min, 1.0]`` of shape ``(B,)``.
+        logits: Denoiser logits over the 20 canonical amino acids.
+        clean_tokens: Ground-truth token IDs for each sequence.
+        masked_positions: Boolean mask indicating positions masked in the
+            forward process.
+        active_mask: Boolean mask indicating positions eligible for masking.
+        t: Per-example noise levels in the configured schedule range.
         noise_config: Diffusion noise schedule configuration.
-        is_active_region: Optional boolean indicator of shape ``(B,)`` marking
-            structured active-region examples. Defaults to all ``False``.
-        clip_weight: If ``True``, caps ``w(t)`` at ``noise_config.max_loss_weight``
-            and floors ``active_counts`` at ``noise_config.min_active_tokens``.
-        compute_z_loss: If ``True``, computes mean ``logsumexp(logits) ** 2``
-            over evaluated masked positions and stores it in ``LossOutput.z_loss``
-            without altering the pure NELBO fields.
+        is_active_region: Optional per-example boolean indicator marking
+            structured active-region examples. Defaults to all false.
+        clip_weight: Whether to cap the noise weight and floor the active-token
+            denominator using the noise schedule configuration.
+        compute_z_loss: Whether to compute the mean squared log-partition value
+            over evaluated masked positions without altering the NELBO fields.
 
     Returns:
-        ``LossOutput`` containing total, split, and per-example losses, accuracy,
-        and optional logit ``z_loss``.
+        Structured loss diagnostics containing total, split, and per-example
+        losses, masked token accuracy, and optional logit z-loss.
     """
     logits_f32 = jnp.asarray(logits, dtype=jnp.float32)
     log_probs = jax.nn.log_softmax(logits_f32, axis=-1)

@@ -28,7 +28,7 @@ _FAM_C = (
 
 
 def _mutate_positions(seq: str, keep_pred: Callable[[int], bool], seed: int) -> str:
-    """Mutates residues where ``not keep_pred(idx)`` to a distinct canonical AA."""
+    """Mutates unpreserved positions to distinct canonical amino acids."""
     rng = np.random.default_rng(seed)
     chars = list(seq)
     for idx, ch in enumerate(chars):
