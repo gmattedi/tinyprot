@@ -74,15 +74,15 @@ uv run tinyprot-sample \
 
 ### Held-Out `TEST` Benchmarks (`base-35k-v2`)
 
-**Model & Cost:** **41.45M parameters**, trained for **35,000 steps** (~3h14m on 1× Spot NVIDIA A100 40GB, **~$3.85**), best EMA checkpoint selected at step 30,000, evaluated with `Ancestral` (64 steps, `T=1.0`, `CFG=1.5`) on the homology-free (30% MMseqs2 ID) Swiss-Prot `TEST` split (`N = 28,239`).
+**Model & Cost:** **41.45M parameters**, trained for **35,000 steps** (~3h14m on 1× Spot NVIDIA A100 40GB, **~$3.85**), best EMA checkpoint selected at step 30,000, evaluated with `Ancestral` (64 steps, `T=1.0`, `CFG=1.5`) on the homology-free (30% MMseqs2 ID) Swiss-Prot `TEST` split (`N = 3,021`).
 
 | Category | `base-35k-v2` (`TEST`) | Matched Swiss-Prot Baseline / Notes |
 | :--- | :--- | :--- |
 | **Perplexity (`PPL`)** | `15.13` full cond / `16.20` uncond (`ΔNLL_cond = +0.068 nats`) | Unigram `18.21`, bigram `18.00` |
 | **Physicochemical Steering** (`5` properties) | `R²_mean = 0.9906` (`GRAVY R² = 0.996` / MAE `0.023`, `pI R² = 0.978` / MAE `0.252`, `aromaticity R² = 0.996`, `frac_charged R² = 0.994`, `net_charge R² = 0.989`) | Target vs. realized across held-out `TEST` conditioning targets |
 | **Sequence Realism** (cond / uncond) | `aa_jsd_1mer = 0.00014 / 0.00079`, `aa_jsd_2mer = 0.00098 / 0.00253`, `init_M = 98.8% / 99.0%`, `low_complexity = 1.31% / 0.59%`, `distinct_3mer = 0.955 / 0.963` | Real `val512`: `aa_jsd_2mer = 0.00086`, `init_M = 99.3%`, `low_complexity = 1.52%`, `distinct_3mer = 0.951` |
-| **Pfam Family Retrieval** (`phmmer E < 1e-3`, 512 draws / 256 families) | `2.93%` Top-1 recall (`15/512`), `2.15%` novel `<40%` train-ID recall, **`65.2%` precision given hit** (`15/23`) | ~690× above random train Pfam prior; `0.0%` exact train matches & `0.0%` `nn_id > 80%` |
-| **Diversity & Span Editing** (`pyopal` + 30% spans) | `effective_50id = 1.000`, `global_pw_id = 6.00%` (`p95 = 13.46%`), `clamp_integrity = 100%`, `inpaint family_retention = 50.0%`, `within_inpaint_pos_entropy = 3.12 bits`, `junction_2mer_jsd = 0.409` | Real `test`: `global_pw_id = 5.92%` (`p95 = 13.46%`); real Swiss-Prot finite-sample baseline at `128/256` seams: `0.419` |
+| **Pfam Family Retrieval** (`phmmer E < 1e-3`, 512 draws / 256 families) | `2.93%` Top-1 recall (`15/512`), `2.15%` novel `<40%` train-ID recall, **`65.2%` precision given hit** (`15/23`) | ~690× hit-conditional precision enrichment (`65.2%` vs. `0.095%` mean train Pfam prior); `0.0%` exact train matches & `0.0%` `nn_id > 80%` |
+| **Diversity & Span Editing** (`pyopal` + 30% spans) | `effective_50id = 1.000`, `global_pw_id = 6.00%` (`p95 = 13.46%`), `clamp_integrity = 100%`, `span family_retention = 50.0%`, `within_inpaint_pos_entropy = 3.12 bits`, `junction_2mer_jsd = 0.409` | Real `test`: `global_pw_id = 5.92%` (`p95 = 13.46%`); real Swiss-Prot finite-sample baseline at `128/256` seams: `0.419` |
 
 ### Example Outputs (CPU, `base-35k-v2`)
 
