@@ -27,7 +27,7 @@
 
 ## Quickstart
 
-Run inference locally in under a minute — works on CPU with no GPU, `gcloud`, `pyhmmer`, or dataset download required.
+Run inference locally:
 
 ```bash
 # 1. Install core runtime dependencies (add --extra cuda12 on NVIDIA GPUs)
