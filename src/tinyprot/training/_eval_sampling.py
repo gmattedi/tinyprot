@@ -1,4 +1,4 @@
-"""Batched sampling, conditioning fidelity, retrieval, inpaint, and diversity evaluators."""
+"""Batched sampling, fidelity, retrieval, inpaint, and diversity evaluators."""
 
 from collections.abc import Callable, Sequence
 import math
@@ -23,7 +23,7 @@ _MIN_WITHIN_COND_K: Final = 2
 
 
 def _draw_dataset_indices(rng: jt.Array, dataset_len: int, count: int) -> np.ndarray:
-    """Deterministically selects ``count`` example indices from ``range(dataset_len)``."""
+    """Deterministically selects example indices from the dataset range."""
     seed = int(jax.random.bits(rng, dtype=jnp.uint32))
     return np.random.default_rng(seed).choice(dataset_len, size=count, replace=count > dataset_len)
 
@@ -33,7 +33,7 @@ def _de_novo_prompts_for_indices(
     indices: Sequence[int] | np.ndarray,
     max_aa_len: int,
 ) -> tuple[prompts_lib.PromptSpec, ...]:
-    """Builds length-capped de novo prompts matching ``dataset`` lengths at ``indices``."""
+    """Builds length-capped de novo prompts matching selected dataset lengths."""
     return tuple(
         prompts_lib.de_novo_prompt(
             min(len(dataset.sequences[int(idx)]), max_aa_len),
@@ -53,7 +53,7 @@ def _sample_prompts_batched(
     cond_cont_mask: np.ndarray,
     cond_cat: np.ndarray,
 ) -> tuple[str, ...]:
-    """Samples prompts in bucketed batches and returns decoded sequences in input order."""
+    """Samples prompts in bucketed batches and returns sequences in input order."""
     if not prompts:
         return ()
 
@@ -105,7 +105,7 @@ def _sample_from_dataset(
     prompts: Sequence[prompts_lib.PromptSpec],
     rng: jt.Array,
 ) -> tuple[str, ...]:
-    """Samples ``prompts`` conditioned on the ``dataset`` targets at ``indices``."""
+    """Samples prompts conditioned on selected dataset target attributes."""
     idx_arr = np.asarray(indices, dtype=np.int64)
     return _sample_prompts_batched(
         ctx,
@@ -178,7 +178,7 @@ def sample_cond_and_uncond(
 
 
 def build_reference_database(dataset: data_source.ProteinDataset) -> retrieval.ReferenceDatabase:
-    """Converts a ``ProteinDataset`` into a ``retrieval.ReferenceDatabase``."""
+    """Converts a protein dataset into a homology retrieval reference database."""
     return retrieval.ReferenceDatabase(
         accessions=dataset.accessions,
         sequences=dataset.sequences,
@@ -193,7 +193,7 @@ def _primary_pfam_for_example(
     metadata: data_source.DatasetMetadata,
     idx: int,
 ) -> str | None:
-    """Returns the primary Pfam accession for ``dataset[idx]``, or ``None``."""
+    """Returns the primary Pfam accession for a dataset example, if available."""
     fam_offset = int(dataset.cond_cat[idx, 1]) - data_source.FOLD_FAMILY_OFFSET
     if 0 <= fam_offset < len(metadata.fold_families):
         return metadata.fold_families[fam_offset]
@@ -213,7 +213,7 @@ def evaluate_family_retrieval(
     samples_per_family: int,
     retrieval_cpus: int,
 ) -> immutabledict.immutabledict[str, float]:
-    """Generates fold-family-conditioned sequences and runs ``phmmer`` retrieval."""
+    """Generates fold-family-conditioned sequences and runs phmmer retrieval."""
     if samples_per_family <= 0 or not metadata.fold_families:
         return immutabledict.immutabledict()
 
@@ -286,7 +286,7 @@ def _build_span_prompts(
     mode: likelihood.SpanMode,
     frac: float,
 ) -> tuple[tuple[prompts_lib.PromptSpec, ...], tuple[np.ndarray, ...], tuple[tuple[int, ...], ...]]:
-    """Builds clamped ``PromptSpec`` objects and seam positions for span evaluation."""
+    """Builds clamped span prompts and seam positions for completion evaluation."""
     examples = [dataset[idx] for idx in indices]
     pad_len = max(int(ex.tokens.shape[0]) for ex in examples)
     collated = batch_lib.collate_examples(examples, pad_len=pad_len)
@@ -320,7 +320,7 @@ def _score_span_completions(
     completed: Sequence[str],
     active_masks: Sequence[np.ndarray],
 ) -> tuple[float, float]:
-    """Computes ``(clamp_integrity, span_recovery_id)`` over completed span samples."""
+    """Computes clamp integrity and span recovery identity over completions."""
     clamped_total = clamped_matches = active_total = active_matches = 0
     for orig, comp, active_res in zip(orig_seqs, completed, active_masks, strict=True):
         same_len = len(comp) == len(orig)
@@ -347,7 +347,7 @@ def evaluate_inpaint_outpaint_sampling(
     num_inpaint_samples: int,
     retrieval_cpus: int,
 ) -> immutabledict.immutabledict[str, float]:
-    """Runs inpaint/outpaint sampling checking clamp integrity, recovery, seams, and retention."""
+    """Evaluates span completions for integrity, recovery, seams, and retention."""
     n_eval = min(num_inpaint_samples, len(test_dataset))
     if n_eval <= 0:
         return immutabledict.immutabledict()
@@ -403,7 +403,7 @@ def evaluate_diversity(
     num_within_cond_targets: int,
     within_cond_k: int,
 ) -> immutabledict.immutabledict[str, float]:
-    """Computes global and within-condition SIMD pairwise identity and positional entropy."""
+    """Computes global and within-condition pairwise identity and entropy."""
     results: dict[str, float] = {}
     if uncond_seqs:
         gdiv = retrieval.pairwise_identity_diversity(

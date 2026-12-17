@@ -1,4 +1,4 @@
-"""Shared private test fixtures and synthetic dataset builders for training/eval tests."""
+"""Shared test fixtures and synthetic dataset builders for training tests."""
 
 from collections.abc import Sequence
 import pathlib
@@ -42,7 +42,7 @@ _NUM_NON_NULL_SUPERKINGDOMS: Final = 3
 
 
 def micro_model_config(*, max_seq_len: int = 32) -> config_lib.ModelConfig:
-    """Builds a minimal fast float32 ``ModelConfig`` for CPU tests."""
+    """Builds a minimal float32 model configuration for fast CPU tests."""
     return config_lib.ModelConfig(
         featurizer=config_lib.FeaturizerConfig(
             hidden_dim=32, time_embed_dim=16, num_superkingdoms=5, num_fold_families=8
@@ -66,7 +66,7 @@ def micro_train_config(
     decay_steps: int = 10,
     ema_decay: float = 0.8,
 ) -> config_lib.TrainConfig:
-    """Builds a minimal ``TrainConfig`` paired with ``micro_model_config``."""
+    """Builds a minimal training configuration paired with the micro model."""
     return config_lib.TrainConfig(
         model=micro_model_config(max_seq_len=max_seq_len),
         learning_rate=1e-3,
@@ -80,7 +80,7 @@ def micro_train_config(
 
 
 def make_sample_batch(pad_len: int = 16) -> batch_lib.ProteinBatch:
-    """Builds a deterministic two-example ``ProteinBatch`` padded to ``pad_len``."""
+    """Builds a deterministic two-example batch padded to the requested length."""
     seq_short = "MKTLLVAGK"
     seq_long = "MKTLLVAGKDEFWYHR" if pad_len >= _LONG_BATCH_PAD_THRESHOLD else "ACDEFGHIKL"
     examples = [
@@ -107,7 +107,7 @@ def init_denoiser_variables(
     pad_len: int = 64,
     seed: int = 0,
 ) -> flax_typing.VariableDict:
-    """Initializes ``denoiser`` variable dict from the first example of ``dataset``."""
+    """Initializes denoiser variables from the first example of a dataset."""
     sample_batch = batch_lib.collate_examples([dataset[0]], pad_len=pad_len)
     return denoiser_lib.init_batch(denoiser, jax.random.key(seed), sample_batch)
 
@@ -119,7 +119,7 @@ def build_metadata(
     num_test: int,
     fold_families: tuple[str, ...] = DEFAULT_FOLD_FAMILIES,
 ) -> data_source.DatasetMetadata:
-    """Computes ``DatasetMetadata`` with real property stats from ``train_sequences``."""
+    """Computes dataset metadata with real property statistics from sequences."""
     prop_matrix = np.stack([properties.compute_properties(seq) for seq in train_sequences], axis=0)
     mean = tuple(float(x) for x in np.mean(prop_matrix, axis=0).tolist())
     std = tuple(max(float(x), _MIN_PROP_STD) for x in np.std(prop_matrix, axis=0).tolist())
@@ -139,7 +139,7 @@ def write_parquet_split(
     fold_families: Sequence[str] = DEFAULT_FOLD_FAMILIES,
     prefix: str = "S",
 ) -> pathlib.Path:
-    """Writes a synthetic protein split Parquet file matching ``ProteinDataset`` schema."""
+    """Writes a synthetic protein split Parquet file with the standard schema."""
     rows = [
         {
             "accession": f"{prefix}{idx:04d}",
@@ -164,7 +164,7 @@ def create_synthetic_data_dir(
     eval_seqs: Sequence[str] = EVAL_SEQUENCES,
     buckets: tuple[int, ...] = (64,),
 ) -> tuple[config_lib.DataConfig, data_source.DatasetMetadata]:
-    """Writes synthetic train/val/test Parquet splits and ``metadata.json`` under ``tmp_path``."""
+    """Writes synthetic train, val, and test splits with metadata under a directory."""
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     metadata = build_metadata(train_seqs, num_val=len(eval_seqs), num_test=len(eval_seqs))
@@ -203,7 +203,7 @@ def make_synthetic_splits(
     data_source.ProteinDataset,
     data_source.ProteinDataset,
 ]:
-    """Creates synthetic ``(metadata, train_dataset, eval_dataset)`` backed by Parquet files."""
+    """Creates synthetic metadata and train and evaluation datasets on disk."""
     data_cfg, metadata = create_synthetic_data_dir(
         tmp_path, train_seqs=train_seqs, eval_seqs=eval_seqs
     )

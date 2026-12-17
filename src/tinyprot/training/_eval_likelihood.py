@@ -77,7 +77,7 @@ class EvalContext:
 
     @property
     def max_aa_len(self) -> int:
-        """Maximum canonical AA sequence length fitting both ``denoiser`` and ``buckets``."""
+        """Maximum canonical amino acid length fitting both model and length buckets."""
         return min(self.denoiser.config.trunk.max_seq_len, self.buckets[-1]) - 2
 
 
@@ -88,7 +88,7 @@ def make_eval_context(
     buckets: Sequence[int],
     batch_size: int,
 ) -> EvalContext:
-    """Normalizes ``params`` and ``buckets`` into a reusable ``EvalContext``."""
+    """Normalizes parameters and length buckets into a reusable evaluation context."""
     if "params" in params and isinstance(params["params"], Mapping):
         variables, raw_params = params, params["params"]
     else:
@@ -104,7 +104,7 @@ def make_eval_context(
 
 
 def safe_exp(value: float) -> float:
-    """Computes ``exp(value)`` cleanly without raising ``OverflowError``."""
+    """Computes the exponential without overflowing into an exception."""
     if math.isnan(value):
         return float("nan")
     if value > _MAX_EXP_NLL:
@@ -116,7 +116,7 @@ def apply_cond_mode(
     batch: batch_lib.ProteinBatch,
     mode: CondMode,
 ) -> batch_lib.ProteinBatch:
-    """Returns a copy of ``batch`` with conditioning zeroed according to ``mode``."""
+    """Returns a batch copy with conditioning zeroed for the given ablation mode."""
     if mode is CondMode.FULL:
         return batch
     if mode is CondMode.UNCOND:
@@ -143,7 +143,7 @@ def make_span_mask(
     mode: SpanMode,
     frac: float,
 ) -> jt.Bool[jt.Array, "batch seq"]:
-    """Creates a deterministic inpaint or N-/C-terminal outpaint mask for ``batch``."""
+    """Creates a deterministic inpaint or N-/C-terminal outpaint mask for a batch."""
     if mode is SpanMode.INPAINT:
         return masking.make_inpaint_span_mask(batch.residue_mask, batch.lengths, frac=frac)
     if mode is SpanMode.OUTPAINT_N:
@@ -325,7 +325,7 @@ def evaluate_fixed_t_accuracy(
     batches: Sequence[batch_lib.ProteinBatch],
     rng: jt.Array,
 ) -> immutabledict.immutabledict[str, float]:
-    """Computes masked recovery accuracy at fixed noise levels ``t in {0.15, 0.50, 0.85}``."""
+    """Computes masked recovery accuracy at fixed noise levels 0.15, 0.50, and 0.85."""
     results: dict[str, float] = {}
     for level_idx, (metric_name, t_val) in enumerate(_FIXED_T_LEVELS):
         level_rng = jax.random.fold_in(rng, level_idx)

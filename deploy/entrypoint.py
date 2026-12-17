@@ -2,18 +2,15 @@
 """Container entrypoint for tinyprot GPU jobs on Vertex AI.
 
 Features:
-    1. Logs available GPU hardware via ``nvidia-smi`` (best-effort).
-    2. When ``TINYPROT_REQUIRE_GPU`` is truthy (``1``/``true``/``yes``),
-       verifies ``jax.default_backend() == "gpu"`` and fails fast with a
-       ``RuntimeError`` if CUDA failed to initialize.
-    3. If ``TINYPROT_GCS_DATA_DIR`` is set, stages Parquet splits and
-       ``metadata.json`` once into local disk (``TINYPROT_LOCAL_DATA_DIR``,
-       default ``/tmp/tinyprot_data``) to avoid repeated GCS FUSE Class B reads.
-    4. If ``TINYPROT_AUTO_RESUME_ROOT`` is set and the command is
-       ``tinyprot-train``, detects an existing ``checkpoints/latest.msgpack``
-       (directly under the root or in its latest timestamped subdirectory) and
-       rewrites ``--output-dir`` with ``--resume`` so Spot preemptions
-       automatically resume from the exact last checkpoint.
+    1. Logs available GPU hardware via nvidia-smi on a best-effort basis.
+    2. When TINYPROT_REQUIRE_GPU is enabled (1, true, or yes), verifies that
+       JAX initializes on a GPU backend and fails fast if CUDA is unavailable.
+    3. When TINYPROT_GCS_DATA_DIR is set, stages the Parquet splits and
+       metadata once to local disk (TINYPROT_LOCAL_DATA_DIR, defaulting to
+       /tmp/tinyprot_data) to avoid repeated GCS FUSE Class B reads.
+    4. When TINYPROT_AUTO_RESUME_ROOT is set for tinyprot-train, locates the
+       latest saved checkpoint under that directory and rewrites the output
+       and resume flags so Spot preemptions continue from the last checkpoint.
 """
 
 from collections.abc import Mapping, Sequence
@@ -44,7 +41,7 @@ def _log(message: str) -> None:
 
 
 def log_gpu_info() -> str | None:
-    """Logs GPU name and total VRAM via ``nvidia-smi`` if available."""
+    """Logs GPU name and total VRAM via nvidia-smi if available."""
     nvidia_smi = shutil.which("nvidia-smi")
     if nvidia_smi is None:
         return None
@@ -64,10 +61,10 @@ def log_gpu_info() -> str | None:
 def verify_gpu_backend() -> str:
     """Verifies JAX initializes on a GPU backend to fail fast on broken CUDA setups.
 
-    Keeps ``import jax`` lazy so non-GPU invocations remain stdlib-only and instant.
+    Imports JAX lazily so non-GPU invocations stay fast and stdlib-only.
 
     Returns:
-        The active JAX default backend name (guaranteed to be ``"gpu"``).
+        The active JAX default backend name, guaranteed to be gpu.
 
     Raises:
         RuntimeError: If JAX initializes on a non-GPU backend.
@@ -88,17 +85,19 @@ def verify_gpu_backend() -> str:
 def stage_gcs_data(gcs_dir: pathlib.Path, local_dir: pathlib.Path) -> tuple[int, int]:
     """Copies dataset splits once from a GCS FUSE mount to local NVMe/SSD.
 
-    Uses atomic temp-file + ``os.replace`` writes so partial copies never linger.
+    Writes through temporary files and atomic replacement so partial copies
+    never linger on disk.
 
     Args:
         gcs_dir: Source directory containing the prepared Parquet and JSON files.
         local_dir: Destination local directory.
 
     Returns:
-        ``(copied, cached)`` file counts.
+        Pair of copied and cached file counts.
 
     Raises:
-        FileNotFoundError: If a required dataset file is missing in ``gcs_dir``.
+        FileNotFoundError: If a required dataset file is missing from the source
+            directory.
     """
     local_dir.mkdir(parents=True, exist_ok=True)
     copied = 0
@@ -127,11 +126,11 @@ def stage_gcs_data(gcs_dir: pathlib.Path, local_dir: pathlib.Path) -> tuple[int,
 
 
 def find_resume_dir(root: pathlib.Path) -> pathlib.Path | None:
-    """Returns the latest run directory under ``root`` containing ``latest.msgpack``.
+    """Returns the latest run directory containing a resumable checkpoint.
 
-    Checks ``root/checkpoints/latest.msgpack`` first, then scans immediate
-    subdirectories (e.g. ``YYYYMMDD_HHMMSS``) and picks the lexicographically
-    latest one containing ``checkpoints/latest.msgpack``.
+    Checks the root directory itself first, then scans immediate timestamped
+    subdirectories and picks the lexicographically latest one with a saved
+    latest checkpoint.
     """
     if (root / _CHECKPOINTS_RELPATH).is_file():
         return root
@@ -149,10 +148,9 @@ def find_resume_dir(root: pathlib.Path) -> pathlib.Path | None:
 
 
 def rewrite_train_args(argv: Sequence[str], resume_root: pathlib.Path) -> tuple[str, ...]:
-    """Rewrites ``tinyprot-train`` args to resume from the latest checkpoint under ``resume_root``.
+    """Rewrites tinyprot-train arguments to auto-resume from the latest checkpoint.
 
-    Non-``tinyprot-train`` commands and invocations containing ``--no-resume``
-    are returned unchanged.
+    Other commands and invocations passing --no-resume are returned unchanged.
     """
     args = tuple(argv)
     if not args or args[0] != "tinyprot-train" or "--no-resume" in args[1:]:
