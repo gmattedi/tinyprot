@@ -78,7 +78,7 @@ MODE_DEFAULTS: Final[Mapping[JobMode, ModeDefaults]] = {
         num_steps=35_000,
         eval_every=2_500,
         checkpoint_every=2_500,
-        expected_cost_note="Typical 35k-step run (~2.5-3h on Spot A100): ~$3.00-$3.60",
+        expected_cost_note="Typical 35k-step run (~3-3.5h on Spot A100): ~$3.50-$4.00",
     ),
     "eval": ModeDefaults(
         run_name="tinyprot-base",
@@ -87,7 +87,7 @@ MODE_DEFAULTS: Final[Mapping[JobMode, ModeDefaults]] = {
         num_steps=None,
         eval_every=None,
         checkpoint_every=None,
-        expected_cost_note="Typical Tier 3 test eval (~5-10 min): ~$0.10-$0.20 on Spot A100",
+        expected_cost_note="Typical Tier 3 test eval (~15 min): ~$0.30 on Spot A100",
     ),
 }
 
@@ -97,12 +97,12 @@ class SubmitConfig:
     """CLI configuration for submitting a Vertex AI Custom Job.
 
     Attributes:
-        project: GCP project ID (defaults to ``$GCP_PROJECT`` or active gcloud project).
-        region: Single GCP region co-located with GCS & AR (default: ``us-central1``).
-        bucket: GCS bucket name without ``gs://`` (default: ``<project>-tinyprot``).
-        ar_repo: Artifact Registry repository name (default: ``tinyprot``).
-        image_name: Container image name inside ``ar_repo`` (default: ``train``).
-        image_tag: Container image tag (default: ``latest``).
+        project: GCP project ID (falls back to ``$GCP_PROJECT`` or active gcloud project).
+        region: Single GCP region co-located with GCS & AR.
+        bucket: GCS bucket name without ``gs://`` (falls back to ``<project>-tinyprot``).
+        ar_repo: Artifact Registry repository name.
+        image_name: Container image name inside ``ar_repo``.
+        image_tag: Container image tag.
         gpu: GPU preset (``t4``, ``l4``, ``a100``, or ``h100``).
         strategy: Provisioning strategy (``SPOT`` or ``ON_DEMAND``).
         mode: Job profile (``smoke``, ``train``, or ``eval``).
@@ -168,6 +168,62 @@ def _data_path_args() -> list[str]:
     ]
 
 
+def _resolve_positive(override: int | None, default: int | None, name: str) -> int:
+    """Resolves an optional positive integer override against a required default."""
+    value = default if override is None else override
+    if value is None or value <= 0:
+        raise ValueError(f"{name} must be positive, got {value}.")
+    return value
+
+
+def _build_train_args(
+    config: SubmitConfig,
+    defaults: ModeDefaults,
+    batch_size: int,
+    gcs_run_root: str,
+) -> list[str]:
+    """Builds ``tinyprot-train`` container arguments for ``smoke`` or ``train`` mode."""
+    num_steps = _resolve_positive(config.num_steps, defaults.num_steps, "num_steps")
+    eval_every = _resolve_positive(config.eval_every, defaults.eval_every, "eval_every")
+    ckpt_every = _resolve_positive(
+        config.checkpoint_every, defaults.checkpoint_every, "checkpoint_every"
+    )
+    is_smoke = config.mode == "smoke"
+    args = [
+        "tinyprot-train",
+        "--output-dir",
+        gcs_run_root,
+        *_data_path_args(),
+        "--batch-size",
+        str(batch_size),
+        "--eval-batch-size",
+        "64" if is_smoke else "128",
+        "--num-steps",
+        str(num_steps),
+        "--log-every",
+        "10" if is_smoke else "50",
+        "--eval-every",
+        str(eval_every),
+        "--checkpoint-every",
+        str(ckpt_every),
+        "--train.decay-steps",
+        str(num_steps),
+        "--resume",
+    ]
+    if is_smoke:
+        args.extend(
+            [
+                "--val-num-t-draws",
+                "1",
+                "--val-num-samples",
+                "16",
+                "--train.warmup-steps",
+                str(min(5, num_steps)),
+            ]
+        )
+    return args
+
+
 def _build_container_args(
     config: SubmitConfig,
     defaults: ModeDefaults,
@@ -175,10 +231,7 @@ def _build_container_args(
     gcs_run_root: str,
 ) -> list[str]:
     """Builds verbatim ``tinyprot-train`` or ``tinyprot-eval`` container args."""
-    batch_size = config.batch_size if config.batch_size is not None else defaults.batch_size
-    if batch_size <= 0:
-        raise ValueError(f"batch_size must be positive, got {batch_size}.")
-
+    batch_size = _resolve_positive(config.batch_size, defaults.batch_size, "batch_size")
     if config.mode == "eval":
         args = [
             "tinyprot-eval",
@@ -195,53 +248,7 @@ def _build_container_args(
             str(gpu_spec.vcpus),
         ]
     else:
-        assert defaults.num_steps is not None
-        assert defaults.eval_every is not None
-        assert defaults.checkpoint_every is not None
-        num_steps = config.num_steps if config.num_steps is not None else defaults.num_steps
-        eval_every = config.eval_every if config.eval_every is not None else defaults.eval_every
-        ckpt_every = (
-            config.checkpoint_every
-            if config.checkpoint_every is not None
-            else defaults.checkpoint_every
-        )
-        if num_steps <= 0 or eval_every <= 0 or ckpt_every <= 0:
-            raise ValueError("num_steps, eval_every, and checkpoint_every must all be positive.")
-
-        is_smoke = config.mode == "smoke"
-        args = [
-            "tinyprot-train",
-            "--output-dir",
-            gcs_run_root,
-            *_data_path_args(),
-            "--batch-size",
-            str(batch_size),
-            "--eval-batch-size",
-            "64" if is_smoke else "128",
-            "--num-steps",
-            str(num_steps),
-            "--log-every",
-            "10" if is_smoke else "50",
-            "--eval-every",
-            str(eval_every),
-            "--checkpoint-every",
-            str(ckpt_every),
-            "--train.decay-steps",
-            str(num_steps),
-            "--resume",
-        ]
-        if is_smoke:
-            args.extend(
-                [
-                    "--val-num-t-draws",
-                    "1",
-                    "--val-num-samples",
-                    "16",
-                    "--train.warmup-steps",
-                    str(min(5, num_steps)),
-                ]
-            )
-
+        args = _build_train_args(config, defaults, batch_size, gcs_run_root)
     args.extend(config.extra_args)
     return args
 
@@ -252,40 +259,27 @@ def build_job_plan(
     now: dt.datetime | None = None,
 ) -> ResolvedJobPlan:
     """Resolves a ``SubmitConfig`` into a validated Vertex AI job spec and cost estimate."""
-    project = _gcp_common.resolve_project(
-        config.project,
-        fallback_placeholder="my-gcp-project" if config.dry_run else None,
+    ctx = _gcp_common.resolve_gcp_context(
+        config.project, config.region, config.bucket, dry_run=config.dry_run
     )
-    region = _gcp_common.validate_single_region(config.region)
-    bucket = _gcp_common.resolve_bucket(config.bucket, project)
-
     defaults = MODE_DEFAULTS[config.mode]
     run_name = config.run_name or defaults.run_name
-    timeout_s = config.timeout_s if config.timeout_s is not None else defaults.timeout_s
-    if timeout_s <= 0:
-        raise ValueError(f"timeout_s must be positive, got {timeout_s}.")
+    timeout_s = _resolve_positive(config.timeout_s, defaults.timeout_s, "timeout_s")
 
     gpu_spec = GPU_SPECS[config.gpu]
-    if config.strategy == "SPOT":
-        vertex_strategy = "SPOT"
-        hourly_rate = gpu_spec.spot_usd_per_hr
-        restart_on_worker_restart = True
-    else:
-        vertex_strategy = "STANDARD"
-        hourly_rate = gpu_spec.ondemand_usd_per_hr
-        restart_on_worker_restart = False
+    is_spot = config.strategy == "SPOT"
+    vertex_strategy = "SPOT" if is_spot else "STANDARD"
+    hourly_rate = gpu_spec.spot_usd_per_hr if is_spot else gpu_spec.ondemand_usd_per_hr
 
-    gcs_data_dir = f"/gcs/{bucket}/tinyprot/data"
-    gcs_run_root = f"/gcs/{bucket}/tinyprot/runs/{run_name}"
-    gcs_jax_cache = f"/gcs/{bucket}/tmp/jax_cache"
+    gcs_run_root = f"/gcs/{ctx.bucket}/tinyprot/runs/{run_name}"
     image_uri = (
-        f"{region}-docker.pkg.dev/{project}/{config.ar_repo}/{config.image_name}:{config.image_tag}"
+        f"{ctx.region}-docker.pkg.dev/{ctx.project}/{config.ar_repo}/"
+        f"{config.image_name}:{config.image_tag}"
     )
-
-    env_list: list[dict[str, str]] = [
-        {"name": "TINYPROT_GCS_DATA_DIR", "value": gcs_data_dir},
+    env_list = [
+        {"name": "TINYPROT_GCS_DATA_DIR", "value": f"/gcs/{ctx.bucket}/tinyprot/data"},
         {"name": "TINYPROT_REQUIRE_GPU", "value": "1"},
-        {"name": "JAX_COMPILATION_CACHE_DIR", "value": gcs_jax_cache},
+        {"name": "JAX_COMPILATION_CACHE_DIR", "value": f"/gcs/{ctx.bucket}/tmp/jax_cache"},
     ]
     if config.mode != "eval":
         env_list.append({"name": "TINYPROT_AUTO_RESUME_ROOT", "value": gcs_run_root})
@@ -294,7 +288,7 @@ def build_job_plan(
         "scheduling": {
             "timeout": f"{timeout_s}s",
             "strategy": vertex_strategy,
-            "restartJobOnWorkerRestart": restart_on_worker_restart,
+            "restartJobOnWorkerRestart": is_spot,
         },
         "workerPoolSpecs": [
             {
@@ -314,21 +308,18 @@ def build_job_plan(
     }
 
     timestamp = (now or dt.datetime.now(tz=dt.UTC)).strftime("%Y%m%d-%H%M%S")
-    display_name = f"tinyprot-{config.mode}-{run_name}-{timestamp}"
-    max_cost_usd = hourly_rate * (timeout_s / 3600.0)
-
     return ResolvedJobPlan(
-        project=project,
-        region=region,
-        bucket=bucket,
+        project=ctx.project,
+        region=ctx.region,
+        bucket=ctx.bucket,
         run_name=run_name,
-        display_name=display_name,
+        display_name=f"tinyprot-{config.mode}-{run_name}-{timestamp}",
         gpu_spec=gpu_spec,
         strategy=config.strategy,
         vertex_strategy=vertex_strategy,
         hourly_rate_usd=hourly_rate,
         timeout_s=timeout_s,
-        max_cost_usd=max_cost_usd,
+        max_cost_usd=hourly_rate * (timeout_s / 3600.0),
         expected_cost_note=defaults.expected_cost_note,
         custom_job_spec=custom_job_spec,
     )
@@ -426,7 +417,7 @@ def run_submit(
     print_cost_estimate(plan, config.mode, out)
 
     yaml_text = dump_yaml(plan.custom_job_spec) + "\n"
-    gcloud = "gcloud" if config.dry_run else _gcp_common.find_gcloud()
+    gcloud = _gcp_common.resolve_gcloud(dry_run=config.dry_run)
 
     with tempfile.TemporaryDirectory() as tmp_str:
         config_path = pathlib.Path(tmp_str) / "vertex_config.yaml"

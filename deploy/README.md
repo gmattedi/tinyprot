@@ -69,7 +69,7 @@ uv run python deploy/submit_vertex.py --mode smoke --dry-run
 uv run python deploy/submit_vertex.py --mode smoke
 ```
 
-## 5. Full Spot A100 Training (~$3.00–$3.60)
+## 5. Full Spot A100 Training (~$3.50–$4.00)
 
 Launch the full 35k-step `tinyprot-base` run (`batch_size=256`, `eval_every=2500`, `checkpoint_every=2500`, `timeout_s=21600`):
 
@@ -89,9 +89,9 @@ GPU and strategy options:
 
 Pass extra `tinyprot-train` or `tinyprot-eval` flags after `--` (e.g., `-- --seed 42`). If Spot capacity is unavailable, switch to `--strategy ON_DEMAND`.
 
-## 6. Post-Training Tier 3 Evaluation (~$0.10–$0.20)
+## 6. Post-Training Tier 3 Evaluation (~$0.30)
 
-Run full `tinyprot-eval` (conditioning attribution, `pyhmmer` novelty/Pfam retrieval, `pyopal` diversity) on the saved `BEST` checkpoint (`--retrieval-cpus` automatically matches the selected GPU preset's vCPUs; typical runtime ~5–10 min on Spot A100):
+Run full `tinyprot-eval` (conditioning attribution, `pyhmmer` novelty/Pfam retrieval, `pyopal` diversity) on the saved `BEST` checkpoint (`--retrieval-cpus` automatically matches the selected GPU preset's vCPUs; typical runtime ~15 min on Spot A100):
 
 ```bash
 uv run python deploy/submit_vertex.py --mode eval --run-name tinyprot-base --dry-run

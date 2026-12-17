@@ -1,15 +1,15 @@
-# Git & virtual environments
+# Git, virtual environments & local agent files
 .git
 .venv
 venv
 uv.lock
+.agents/
 
 # Data, runs, checkpoints & generated artifacts
 data/
 runs/
 outputs/
 checkpoints/
-pretrained_weights/
 wandb/
 *.parquet
 *.msgpack
@@ -18,9 +18,13 @@ wandb/
 *.fasta
 
 # Docs, notebooks & build/test caches
+build/
+dist/
+*.egg-info/
 site/
 docs/
 notebooks/
+Makefile
 mkdocs.yml
 .pre-commit-config.yaml
 .pytest_cache/
@@ -36,7 +40,6 @@ mkdocs.yml
 src/**/*_test.py
 src/**/_test_utils.py
 deploy/*_test.py
-deploy/README.md
 deploy/_gcp_common.py
 deploy/setup_gcp.py
 deploy/submit_vertex.py

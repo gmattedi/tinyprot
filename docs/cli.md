@@ -53,7 +53,7 @@ Passing a parent experiment directory (e.g., `runs/base`) automatically resolves
 
 ### Sampling (`tinyprot-sample`)
 
-When sampling from a self-contained release bundle (e.g., `runs/base-35k-v2`), `metadata.json` is automatically discovered from `<checkpoint-dir>/metadata.json` — no `--metadata-path` flag or local `data/` directory is required.
+Sampling only requires the core dependencies (`uv sync` on CPU, or `uv sync --extra cuda12` on NVIDIA GPUs — no `gcloud`, `pyhmmer`, or dataset download needed). Both `tinyprot-sample` and `tinyprot-eval` restore weights via [`load_variables_checkpoint`](api/training.md#tinyprot.training.checkpoint.load_variables_checkpoint), seamlessly loading either full `TrainState` training checkpoints or lean inference-only checkpoints exported with [`export_inference_checkpoint`](api/training.md#tinyprot.training.checkpoint.export_inference_checkpoint) without allocating optimizer state. When sampling from a self-contained release bundle (e.g., `runs/base-35k-v2`), `metadata.json` is automatically discovered from `<checkpoint-dir>/metadata.json` — no `--metadata-path` flag or local `data/` directory is required.
 
 De novo sampling:
 

@@ -5,8 +5,19 @@ build-backend = "uv_build"
 [project]
 name = "tinyprot"
 version = "0.1.0"
-description = "Demo discrete diffusion model for 1D sequence generation in JAX."
+description = "Compact JAX/Flax discrete diffusion model for 1D protein sequence generation."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Giulio Mattedi" }]
+keywords = [
+    "protein-design",
+    "discrete-diffusion",
+    "mdlm",
+    "jax",
+    "flax",
+    "bioinformatics",
+]
 requires-python = ">=3.12"
 dependencies = [
     "flax>=0.12.12",
@@ -38,6 +49,11 @@ eval = ["pyhmmer>=0.11.0", "pyopal>=0.5.0"]
 tinyprot-train = "tinyprot.runner:train_main"
 tinyprot-eval = "tinyprot.runner:eval_main"
 tinyprot-sample = "tinyprot.runner:sample_main"
+
+[project.urls]
+Homepage = "https://github.com/gmattedi/tinyprot"
+Repository = "https://github.com/gmattedi/tinyprot"
+Issues = "https://github.com/gmattedi/tinyprot/issues"
 
 [dependency-groups]
 dev = [
@@ -72,7 +88,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"data/*.py" = ["INP001", "S310"]
+"data/*.py" = ["INP001"]
 "deploy/*.py" = ["INP001", "S108", "S603"]
 "**/*_test.py" = ["ANN201", "D", "PLR2004", "SLF001"]
 "**/*.ipynb" = ["T201"]

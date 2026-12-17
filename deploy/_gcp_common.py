@@ -1,5 +1,6 @@
 """Shared GCP project, region, bucket, and gcloud CLI helpers for deploy scripts."""
 
+import dataclasses
 import os
 import re
 import shutil
@@ -8,7 +9,17 @@ from typing import Final
 
 DEFAULT_REGION: Final[str] = "us-central1"
 DEFAULT_AR_REPO: Final[str] = "tinyprot"
+_DRY_RUN_PROJECT_PLACEHOLDER: Final[str] = "my-gcp-project"
 _SINGLE_REGION_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z]+-[a-z]+[0-9]+$")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class GcpContext:
+    """Validated GCP project, single region, and GCS bucket name."""
+
+    project: str
+    region: str
+    bucket: str
 
 
 def find_gcloud() -> str:
@@ -17,6 +28,11 @@ def find_gcloud() -> str:
     if gcloud is None:
         raise FileNotFoundError("gcloud CLI not found on PATH. Install Google Cloud SDK first.")
     return gcloud
+
+
+def resolve_gcloud(*, dry_run: bool) -> str:
+    """Returns ``"gcloud"`` in dry-run mode or the resolved executable path otherwise."""
+    return "gcloud" if dry_run else find_gcloud()
 
 
 def resolve_project(project: str | None, *, fallback_placeholder: str | None = None) -> str:
@@ -54,3 +70,20 @@ def resolve_bucket(bucket: str | None, project: str) -> str:
     """Resolves the GCS bucket name (without ``gs://`` prefix)."""
     raw = (bucket or os.environ.get("GCS_BUCKET", "")).strip() or f"{project}-tinyprot"
     return raw.removeprefix("gs://").rstrip("/")
+
+
+def resolve_gcp_context(
+    project: str | None,
+    region: str,
+    bucket: str | None,
+    *,
+    dry_run: bool = False,
+) -> GcpContext:
+    """Resolves and validates project, single-region, and bucket settings together."""
+    resolved_project = resolve_project(
+        project,
+        fallback_placeholder=_DRY_RUN_PROJECT_PLACEHOLDER if dry_run else None,
+    )
+    resolved_region = validate_single_region(region)
+    resolved_bucket = resolve_bucket(bucket, resolved_project)
+    return GcpContext(project=resolved_project, region=resolved_region, bucket=resolved_bucket)

@@ -22,7 +22,7 @@ ENV UV_COMPILE_BYTECODE=1 \
 WORKDIR /app
 
 # Layer 1 (cached dependencies): resolve & install CUDA 12 JAX + eval extras.
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md LICENSE ./
 RUN uv sync --no-cache --no-dev --extra cuda12 --extra eval --no-install-project
 
 # Layer 2 (project source & container entrypoint).
