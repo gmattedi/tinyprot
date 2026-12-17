@@ -1,8 +1,8 @@
 """Cost-guarded Vertex AI Custom Job submitter for tinyprot.
 
-Defaults to a cheap 30-step smoke test on a Spot A100 in ``us-central1`` with a
-hard timeout and always prints a pre-spend cost estimate table before
-submitting (or previews the generated ``config.yaml`` in ``--dry-run`` mode).
+Defaults to a cheap 30-step smoke test on a Spot A100 in us-central1 with a
+hard timeout, and always prints a pre-spend cost estimate table before
+submitting or previewing the generated job specification in dry-run mode.
 """
 
 from collections.abc import Mapping, Sequence
@@ -32,7 +32,7 @@ type JobMode = Literal["smoke", "train", "eval"]
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class GpuSpec:
-    """Vertex AI machine spec and approximate ``us-central1`` hourly pricing."""
+    """Vertex AI machine spec and approximate us-central1 hourly pricing."""
 
     machine_type: str
     accelerator_type: str
@@ -102,24 +102,24 @@ class SubmitConfig:
     """CLI configuration for submitting a Vertex AI Custom Job.
 
     Attributes:
-        project: GCP project ID (falls back to ``$GCP_PROJECT`` or active gcloud project).
-        region: Single GCP region co-located with GCS & AR.
-        bucket: GCS bucket name without ``gs://`` (falls back to ``$GCS_BUCKET`` or
-            ``<project>-tinyprot``).
+        project: GCP project ID, falling back to GCP_PROJECT or active gcloud config.
+        region: Single GCP region co-located with GCS and Artifact Registry.
+        bucket: Bare GCS bucket name without scheme, falling back to GCS_BUCKET or
+            the project-scoped default.
         ar_repo: Artifact Registry repository name.
-        image_name: Container image name inside ``ar_repo``.
+        image_name: Container image name inside the Artifact Registry repository.
         image_tag: Container image tag.
-        gpu: GPU preset (``t4``, ``l4``, ``a100``, or ``h100``).
-        strategy: Provisioning strategy (``SPOT`` or ``ON_DEMAND``).
-        mode: Job profile (``smoke``, ``train``, or ``eval``).
-        run_name: Run directory name under ``gs://<bucket>/tinyprot/runs/<name>``.
+        gpu: GPU preset (t4, l4, a100, or h100).
+        strategy: Provisioning strategy (SPOT or ON_DEMAND).
+        mode: Job profile (smoke, train, or eval).
+        run_name: Run directory name under the bucket's runs prefix.
         timeout_s: Hard Vertex AI job timeout in seconds.
         batch_size: Optional batch size override for the chosen mode.
-        num_steps: Optional ``--num-steps`` override (``smoke`` / ``train``).
-        eval_every: Optional ``--eval-every`` override (``smoke`` / ``train``).
-        checkpoint_every: Optional ``--checkpoint-every`` override (``smoke`` / ``train``).
-        extra_args: Extra CLI tokens appended verbatim to ``tinyprot-train`` / ``tinyprot-eval``.
-        dry_run: Print cost estimate, generated ``config.yaml``, and command without submitting.
+        num_steps: Optional training step count override for smoke or train modes.
+        eval_every: Optional evaluation interval override for smoke or train modes.
+        checkpoint_every: Optional checkpoint interval override for smoke or train modes.
+        extra_args: Extra CLI arguments appended verbatim to the container command.
+        dry_run: Print cost estimate, job YAML, and command without submitting.
     """
 
     project: str | None = None
@@ -188,7 +188,7 @@ def _build_train_args(
     batch_size: int,
     gcs_run_root: str,
 ) -> tuple[str, ...]:
-    """Builds ``tinyprot-train`` container arguments for ``smoke`` or ``train`` mode."""
+    """Builds tinyprot-train container arguments for smoke or train mode."""
     num_steps = _resolve_positive(config.num_steps, defaults.num_steps, "num_steps")
     eval_every = _resolve_positive(config.eval_every, defaults.eval_every, "eval_every")
     ckpt_every = _resolve_positive(
@@ -235,7 +235,7 @@ def _build_container_args(
     gpu_spec: GpuSpec,
     gcs_run_root: str,
 ) -> tuple[str, ...]:
-    """Builds verbatim ``tinyprot-train`` or ``tinyprot-eval`` container args."""
+    """Builds container arguments for tinyprot-train or tinyprot-eval."""
     batch_size = _resolve_positive(config.batch_size, defaults.batch_size, "batch_size")
     if config.mode == "eval":
         base_args: tuple[str, ...] = (
@@ -262,7 +262,7 @@ def build_job_plan(
     *,
     now: dt.datetime | None = None,
 ) -> ResolvedJobPlan:
-    """Resolves a ``SubmitConfig`` into a validated Vertex AI job spec and cost estimate."""
+    """Resolves job settings into a validated Vertex AI spec and cost estimate."""
     ctx = _gcp_common.resolve_gcp_context(
         config.project, config.region, config.bucket, dry_run=config.dry_run
     )
@@ -415,7 +415,7 @@ def run_submit(
     *,
     console: rich_console.Console | None = None,
 ) -> ResolvedJobPlan:
-    """Prints the pre-spend cost estimate and submits (or previews) the Vertex AI job."""
+    """Prints the cost estimate and submits or previews the Vertex AI job."""
     out = console or rich_console.Console()
     plan = build_job_plan(config)
     print_cost_estimate(plan, config.mode, out)
@@ -451,7 +451,7 @@ def run_submit(
 
 
 def parse_submit_config(args: Sequence[str] | None = None) -> SubmitConfig:
-    """Parses ``SubmitConfig`` via ``tyro``, forwarding any CLI tokens after ``--``."""
+    """Parses CLI submission options, forwarding extra tokens after a double dash."""
     raw = list(sys.argv[1:] if args is None else args)
     if "--" in raw:
         split_idx = raw.index("--")
@@ -465,7 +465,7 @@ def parse_submit_config(args: Sequence[str] | None = None) -> SubmitConfig:
 
 
 def main(args: Sequence[str] | None = None) -> None:
-    """CLI entrypoint for ``deploy/submit_vertex.py``."""
+    """CLI entrypoint for Vertex AI job submission."""
     run_submit(parse_submit_config(args))
 
 

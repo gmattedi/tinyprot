@@ -1,4 +1,4 @@
-"""CLI entrypoints and programmatic runners for training, evaluation, and sampling."""
+"""CLI entrypoints and runners for training, evaluation, and sampling."""
 
 from collections.abc import Mapping, Sequence
 import json
@@ -49,7 +49,7 @@ def _configure_logging() -> None:
 def _build_variables_template(
     denoiser: denoiser_lib.ProteinDenoiser,
 ) -> flax_typing.VariableDict:
-    """Constructs a zero-allocation ``ShapeDtypeStruct`` variable template for ``denoiser``."""
+    """Constructs a zero-allocation abstract variable template for the denoiser."""
     model_cfg = denoiser.config
     num_cont = model_cfg.featurizer.num_cont_props
     dummy_batch = batch_lib.collate_examples(
@@ -104,7 +104,7 @@ def _resolve_sample_metadata_path(
     run_dir: pathlib.Path,
     saved_cfg: config_lib.RunConfig,
 ) -> pathlib.Path:
-    """Resolves dataset metadata JSON path with precedence for self-contained bundles."""
+    """Resolves the metadata JSON path, preferring self-contained run bundles."""
     if sample_config.metadata_path is not None:
         return sample_config.metadata_path
 
@@ -131,7 +131,7 @@ def _resolve_sample_metadata_path(
 def _resolve_split_path(
     data_config: config_lib.DataConfig, split: config_lib.Split
 ) -> pathlib.Path:
-    """Maps a ``Split`` enum to its corresponding Parquet path in ``data_config``."""
+    """Maps a dataset split to its corresponding Parquet file path."""
     paths = {
         config_lib.Split.TRAIN: data_config.train_path,
         config_lib.Split.VAL: data_config.val_path,
@@ -204,7 +204,7 @@ def _print_sample_table(rows: Sequence[tuple[str, str, Mapping[str, float]]]) ->
 def _build_sample_prompts(
     sample_config: config_lib.SampleConfig, max_aa_len: int
 ) -> tuple[tuple[prompts_lib.PromptSpec, ...], tuple[str, ...]]:
-    """Constructs prompt specifications and human-readable labels from ``SampleConfig``."""
+    """Constructs prompt specifications and human-readable labels for sampling."""
     raw = sample_config.prompts or (
         (sample_config.prompt,) if sample_config.prompt is not None else ()
     )
@@ -358,7 +358,7 @@ def run_eval(eval_config: config_lib.EvalConfig) -> immutabledict.immutabledict[
 
 
 def run_sample(sample_config: config_lib.SampleConfig) -> tuple[str, ...]:
-    """Loads a trained checkpoint, samples sequences, writes FASTA, and prints a table."""
+    """Loads a checkpoint, samples sequences, writes FASTA, and prints a table."""
     run_dir, saved_cfg, denoiser, variables = _load_run_and_variables(
         sample_config.checkpoint_dir, sample_config.checkpoint_name, use_ema=sample_config.use_ema
     )
@@ -398,19 +398,19 @@ def run_sample(sample_config: config_lib.SampleConfig) -> tuple[str, ...]:
 
 
 def train_main(args: Sequence[str] | None = None) -> None:
-    """CLI entrypoint for ``tinyprot-train``."""
+    """CLI entrypoint for tinyprot-train."""
     _configure_logging()
     run_train(tyro.cli(config_lib.RunConfig, args=args))
 
 
 def eval_main(args: Sequence[str] | None = None) -> None:
-    """CLI entrypoint for ``tinyprot-eval``."""
+    """CLI entrypoint for tinyprot-eval."""
     _configure_logging()
     run_eval(tyro.cli(config_lib.EvalConfig, args=args))
 
 
 def sample_main(args: Sequence[str] | None = None) -> None:
-    """CLI entrypoint for ``tinyprot-sample``."""
+    """CLI entrypoint for tinyprot-sample."""
     _configure_logging()
     run_sample(tyro.cli(config_lib.SampleConfig, args=args))
 

@@ -21,7 +21,7 @@ _PARAMS_PREFIX: Final = ".params"
 
 
 def _is_typed_prng_key(value: object) -> bool:
-    """Returns whether ``value`` is a JAX typed PRNG key array or abstract spec."""
+    """Returns whether a leaf is a JAX typed PRNG key array or abstract spec."""
     return isinstance(value, (jax.Array, jax.ShapeDtypeStruct)) and bool(
         jax.dtypes.issubdtype(value.dtype, jax.dtypes.prng_key)
     )
@@ -41,7 +41,7 @@ def _encode_leaf(leaf: object) -> object:
 def _flatten_tree(
     tree: object,
 ) -> tuple[tuple[str, ...], tuple[object, ...], jax.tree_util.PyTreeDef]:
-    """Flattens ``tree`` into key path strings, raw leaves, and PyTreeDef."""
+    """Flattens a PyTree into key path strings, raw leaves, and its tree definition."""
     entries, treedef = jax.tree_util.tree_flatten_with_path(tree)
     paths = tuple(jax.tree_util.keystr(key_path) for key_path, _ in entries)
     leaves = tuple(leaf for _, leaf in entries)
@@ -67,7 +67,7 @@ def _extract_indexed_items(container: object, field_name: str) -> tuple[object, 
 
 
 def _restore_raw_entries(raw_bytes: bytes) -> tuple[tuple[str, ...], tuple[object, ...]]:
-    """Decodes raw MessagePack checkpoint bytes into parallel ``(paths, leaves)`` tuples."""
+    """Decodes raw MessagePack checkpoint bytes into parallel path and leaf tuples."""
     restored = serialization.msgpack_restore(raw_bytes)
     if not isinstance(restored, dict) or "paths" not in restored or "leaves" not in restored:
         raise ValueError("Malformed checkpoint payload: expected 'paths' and 'leaves' entries.")
@@ -91,7 +91,7 @@ def _validate_array_leaf(
     expected_dtype: np.dtype[Any],
     expected_shape: tuple[int, ...],
 ) -> np.ndarray:
-    """Converts ``restored_leaf`` to a NumPy array and validates dtype and shape."""
+    """Converts a restored leaf to a NumPy array and validates its dtype and shape."""
     raw_arr = np.asarray(restored_leaf)
     if raw_arr.dtype != expected_dtype:
         raise ValueError(
@@ -105,7 +105,7 @@ def _validate_array_leaf(
 
 
 def _decode_leaf(path_str: str, template_leaf: object, restored_leaf: object) -> object:
-    """Restores a deserialized leaf to match ``template_leaf`` type, dtype, and shape."""
+    """Restores a deserialized leaf to match its template type, dtype, and shape."""
     if _is_typed_prng_key(template_leaf):
         template_spec = cast("jax.Array | jax.ShapeDtypeStruct", template_leaf)
         expected_data = (
@@ -142,7 +142,7 @@ def _decode_tree[T](
     restored_paths: tuple[str, ...],
     restored_leaves: tuple[object, ...],
 ) -> T:
-    """Validates restored paths/leaves against ``template`` and reconstructs the PyTree."""
+    """Validates restored paths and leaves against a template and rebuilds the tree."""
     template_paths, template_leaves, treedef = _flatten_tree(template)
     if restored_paths != template_paths:
         raise ValueError(
@@ -164,17 +164,17 @@ def _decode_tree[T](
 
 
 def _matches_subtree_prefix(path_str: str, prefix: str) -> bool:
-    """Returns whether ``path_str`` lies inside the attribute subtree ``prefix``."""
+    """Returns whether a flattened key path lies inside an attribute subtree."""
     return path_str == prefix or path_str.startswith((f"{prefix}[", f"{prefix}."))
 
 
 def save_checkpoint[T](path: pathlib.Path, state: T) -> pathlib.Path:
     """Atomically serializes a JAX PyTree checkpoint to a MessagePack file.
 
-    Writes the MessagePack payload to a temporary file in ``path.parent``,
-    flushes and fsyncs it, and atomically replaces ``path`` via ``os.replace``.
+    Writes the MessagePack payload to a temporary file in the destination
+    directory, flushes and fsyncs it, and atomically replaces the target file.
     If serialization or disk I/O fails, the temporary file is removed so any
-    previously saved checkpoint at ``path`` remains intact.
+    previously saved checkpoint remains intact.
     """
     paths, leaves, _ = _flatten_tree(state)
     payload: dict[str, object] = {
@@ -207,15 +207,15 @@ def save_checkpoint[T](path: pathlib.Path, state: T) -> pathlib.Path:
 
 
 def load_checkpoint[T](path: pathlib.Path, template: T) -> T:
-    """Restores a JAX PyTree checkpoint from a MessagePack file into ``template``.
+    """Restores a JAX PyTree checkpoint from a MessagePack file into a template.
 
-    ``template`` may contain concrete arrays or abstract ``jax.ShapeDtypeStruct``
-    leaves (for example from ``jax.eval_shape``).
+    The template may contain concrete arrays or abstract shape-and-dtype leaves,
+    such as those produced by abstract shape evaluation.
 
     Raises:
-        FileNotFoundError: If ``path`` does not exist.
-        ValueError: If the checkpoint structure or any leaf shape/dtype does not
-            match ``template``.
+        FileNotFoundError: If the checkpoint file does not exist.
+        ValueError: If the checkpoint structure or any leaf shape or dtype does
+            not match the template.
     """
     restored_paths, restored_leaves = _restore_raw_entries(path.read_bytes())
     return _decode_tree(template, restored_paths, restored_leaves)
@@ -227,29 +227,28 @@ def load_variables_checkpoint(
     *,
     use_ema: bool = True,
 ) -> flax_typing.VariableDict:
-    """Restores model variables from a lean inference or full ``TrainState`` checkpoint.
+    """Restores model variables from an inference or full training checkpoint.
 
-    Supports both:
-    - Lean inference-only checkpoints saved directly with ``save_checkpoint(dst, variables)``.
-    - Full ``TrainState`` checkpoints containing ``.ema_params`` and ``.params`` subtrees,
-      extracting only the requested weights without allocating optimizer state.
+    Supports both lean inference-only variable checkpoints and full
+    training-state checkpoints containing EMA and raw parameter subtrees,
+    extracting only the requested weights without allocating optimizer state.
 
     Args:
         path: Path to the MessagePack checkpoint file.
-        variables_template: Variable dictionary template (concrete arrays or
-            ``jax.ShapeDtypeStruct`` leaves from ``jax.eval_shape``).
-        use_ema: Whether to extract ``.ema_params`` (``True``) or ``.params``
-            (``False``) when loading a full ``TrainState`` checkpoint. Ignored
-            with a warning for lean inference-only checkpoints.
+        variables_template: Variable dictionary template containing concrete
+            arrays or abstract shape-and-dtype leaves.
+        use_ema: Whether to extract EMA parameters instead of raw parameters
+            when loading a full training-state checkpoint. Ignored with a
+            warning for lean inference-only checkpoints.
 
     Returns:
-        Restored Flax variable dictionary matching ``variables_template``.
+        Restored Flax variable dictionary matching the template.
 
     Raises:
-        FileNotFoundError: If ``path`` does not exist.
-        ValueError: If ``path`` matches neither a lean variables checkpoint nor
-            a ``TrainState`` checkpoint for ``variables_template``, or if any
-            leaf shape/dtype mismatches.
+        FileNotFoundError: If the checkpoint file does not exist.
+        ValueError: If the checkpoint matches neither a lean variables
+            checkpoint nor a full training-state checkpoint for the template,
+            or if any leaf shape or dtype mismatches.
     """
     restored_paths, restored_leaves = _restore_raw_entries(path.read_bytes())
     template_paths, _, _ = _flatten_tree(variables_template)
@@ -289,22 +288,22 @@ def export_inference_checkpoint(
     *,
     use_ema: bool = True,
 ) -> pathlib.Path:
-    """Exports lean inference-only model variables from ``src_path`` to ``dst_path``.
+    """Exports lean inference-only model variables to a new checkpoint file.
 
-    Loads only the requested model variables via ``load_variables_checkpoint``
-    (never allocating optimizer state) and atomically writes them to
-    ``dst_path`` via ``save_checkpoint``.
+    Loads only the requested model variables without allocating optimizer state
+    and writes them atomically to the destination path.
 
     Args:
-        src_path: Source checkpoint file (full ``TrainState`` or lean variables).
+        src_path: Source checkpoint file storing a full training state or lean
+            variables.
         dst_path: Destination path for the exported lean MessagePack checkpoint.
-        variables_template: Variable dictionary template (concrete arrays or
-            ``jax.ShapeDtypeStruct`` leaves from ``jax.eval_shape``).
-        use_ema: Whether to export ``.ema_params`` (``True``) or ``.params``
-            (``False``) when ``src_path`` is a full ``TrainState`` checkpoint.
+        variables_template: Variable dictionary template containing concrete
+            arrays or abstract shape-and-dtype leaves.
+        use_ema: Whether to export EMA parameters instead of raw parameters
+            when the source is a full training-state checkpoint.
 
     Returns:
-        ``dst_path`` after atomic write.
+        Destination checkpoint path after the atomic write completes.
     """
     variables = load_variables_checkpoint(src_path, variables_template, use_ema=use_ema)
     return save_checkpoint(dst_path, variables)
@@ -314,8 +313,8 @@ def resolve_run_dir(run_dir: pathlib.Path) -> pathlib.Path:
     """Resolves a direct run directory or experiment parent to the latest run.
 
     Raises:
-        FileNotFoundError: If neither ``run_dir`` nor any immediate child
-            directory contains a ``checkpoints/`` subdirectory.
+        FileNotFoundError: If neither the given directory nor any immediate
+            child directory contains a checkpoints subdirectory.
     """
     checkpoints_name = config_lib.ArtifactName.CHECKPOINTS_DIR
     if (run_dir / checkpoints_name).is_dir():

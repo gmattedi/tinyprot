@@ -192,7 +192,7 @@ def append_metrics_jsonl(
     step: int,
     metrics: Mapping[str, float],
 ) -> None:
-    """Appends one metric record as a JSON line to ``path``."""
+    """Appends one metric record as a JSON line to the metrics file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     record: dict[str, object] = {"step": int(step), "split": str(split)}
     record.update({name: float(value) for name, value in metrics.items()})
@@ -315,7 +315,7 @@ class _StepWindow:
 
 @dataclasses.dataclass(slots=True)
 class _RunRecorder:
-    """Manages TensorBoard, JSONL metrics, and atomic checkpoint persistence for a run."""
+    """Manages TensorBoard, JSONL metrics, and atomic checkpoints for a run."""
 
     checkpoints_dir: pathlib.Path
     metrics_path: pathlib.Path
@@ -376,16 +376,17 @@ def train_loop(
 
     Args:
         run_config: End-to-end training configuration.
-        train_dataset: Training ``ProteinDataset``.
-        val_dataset: Optional validation ``ProteinDataset`` passed to ``eval_fn``.
-        eval_fn: Optional callback ``(state, val_dataset, rng) -> Mapping[str, float]``
-            invoked every ``run_config.eval_every`` steps and on the final step.
-        resume_dir: Optional run directory (or parent experiment directory) to
-            resume from ``checkpoints/latest.msgpack``.
+        train_dataset: Training protein dataset.
+        val_dataset: Optional validation dataset passed to the evaluation
+            callback.
+        eval_fn: Optional validation callback invoked at each configured
+            evaluation interval and on the final step.
+        resume_dir: Optional run directory or parent experiment directory to
+            resume from its latest saved checkpoint.
 
     Returns:
-        Active run directory containing ``config.json``, ``metrics.jsonl``,
-        TensorBoard event logs, and ``checkpoints/``.
+        Active run directory containing the saved configuration, metrics log,
+        TensorBoard event logs, and checkpoints subdirectory.
     """
     active_run_dir, resume_ckpt = _prepare_run_dir(run_config, resume_dir)
     checkpoints_dir = active_run_dir / config_lib.ArtifactName.CHECKPOINTS_DIR

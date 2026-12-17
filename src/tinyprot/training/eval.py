@@ -23,7 +23,7 @@ _DEFAULT_TEST_SPAN_FRACS: Final = (0.15, 0.30, 0.50)
 
 
 def _log_stage(name: str, start_time: float) -> float:
-    """Logs elapsed wall-clock time for a Tier 3 eval stage and returns the new timestamp."""
+    """Logs elapsed wall-clock time for a Tier 3 stage and returns now."""
     now = time.monotonic()
     _LOGGER.info("Tier 3 eval [%s] done in %.1fs", name, now - start_time)
     return now
@@ -103,13 +103,14 @@ def evaluate_validation(  # noqa: PLR0917
     num_cond_samples: int = 128,
     num_uncond_samples: int = 128,
 ) -> immutabledict.immutabledict[str, float]:
-    """Runs Tier 2 fast validation: exact NELBO, fixed-t accuracy, spans, and samples.
+    """Runs Tier 2 fast validation for NELBO, fixed-t accuracy, spans, and samples.
 
     Args:
-        params: Model parameters (either ``{"params": ...}`` or raw params dict).
-        denoiser: Configured ``ProteinDenoiser`` module.
-        val_dataset: Validation ``ProteinDataset``.
-        metadata: Dataset normalization metadata (kept for signature symmetry).
+        params: Model parameters, either wrapped in a variables mapping or as a
+            raw parameter dictionary.
+        denoiser: Configured protein denoiser module.
+        val_dataset: Validation protein dataset.
+        metadata: Dataset normalization metadata, kept for signature symmetry.
         noise_config: Diffusion noise schedule configuration.
         sampling_config: Reverse diffusion sampler and CFG settings.
         rng: JAX PRNG key.
@@ -143,18 +144,19 @@ def make_val_eval_fn(
     run_config: config_lib.RunConfig,
     metadata: data_source.DatasetMetadata,
 ) -> train_lib.EvalFn:
-    """Creates a reusable ``train.train_loop`` validation callback using ``ema_params``.
+    """Creates a reusable training-loop validation callback using EMA weights.
 
     JIT-compiles the validation kernels once and reuses them across every
     validation interval during training.
 
     Args:
-        denoiser: Configured ``ProteinDenoiser`` module.
+        denoiser: Configured protein denoiser module.
         run_config: End-to-end training configuration.
-        metadata: Dataset normalization metadata (kept for signature symmetry).
+        metadata: Dataset normalization metadata, kept for signature symmetry.
 
     Returns:
-        Callback ``eval_fn(state, val_dataset, rng) -> Mapping[str, float]``.
+        Validation callback taking training state, validation dataset, and RNG
+        key and returning a mapping of metric names to scalar values.
     """
     del metadata  # Unused.
     kernels = likelihood.build_eval_kernels(denoiser, run_config.train.noise, run_config.sampling)
@@ -206,40 +208,41 @@ def evaluate_test(  # noqa: PLR0917
     within_cond_k: int = 16,
     retrieval_cpus: int = 1,
 ) -> immutabledict.immutabledict[str, float]:
-    """Runs Tier 3 full test evaluation: attribution, multi-frac spans, retrieval, and diversity.
+    """Runs Tier 3 test evaluation for attribution, spans, retrieval, and diversity.
 
     Args:
-        params: Model parameters (either ``{"params": ...}`` or raw params dict).
-        denoiser: Configured ``ProteinDenoiser`` module.
-        test_dataset: Held-out test ``ProteinDataset``.
+        params: Model parameters, either wrapped in a variables mapping or as a
+            raw parameter dictionary.
+        denoiser: Configured protein denoiser module.
+        test_dataset: Held-out test protein dataset.
         metadata: Dataset normalization metadata and Pfam vocabulary.
         noise_config: Diffusion noise schedule configuration.
         sampling_config: Reverse diffusion sampler and CFG settings.
         rng: JAX PRNG key.
         buckets: Static length buckets for batched evaluation.
         batch_size: Evaluation and sampling batch size.
-        train_dataset: Training split used as the ``phmmer`` reference database
-            when ``run_retrieval=True``.
+        train_dataset: Training split used as the phmmer reference database
+            when retrieval evaluation is enabled.
         num_t_draws: Number of stratified timestep draws per batch for attribution NELBO.
         num_cond_samples: Number of conditioned de novo samples.
         num_uncond_samples: Number of unconditional de novo samples.
-        inpaint_fracs: Span mask fractions for deterministic inpaint/outpaint NLL & accuracy.
-        run_retrieval: Whether to run ``pyhmmer`` novelty, family retrieval, and
-            family-retention evaluation (requires ``train_dataset``).
-        run_diversity: Whether to run ``pyopal`` global/within-condition pairwise
-            identity diversity and positional entropy evaluation.
+        inpaint_fracs: Span mask fractions for deterministic inpaint and outpaint metrics.
+        run_retrieval: Whether to run pyhmmer novelty, family retrieval, and
+            family-retention evaluation; requires a training dataset.
+        run_diversity: Whether to run pyopal global and within-condition
+            pairwise identity diversity and positional entropy evaluation.
         family_samples_per_family: Conditioned samples per Pfam fold family for retrieval.
         num_inpaint_samples: Number of test sequences for inpaint/outpaint sampling eval.
         num_within_cond_targets: Number of targets for within-condition diversity eval.
         within_cond_k: Number of repeated completions per target for within-condition eval.
-        retrieval_cpus: Worker threads passed to ``pyhmmer.hmmer.phmmer``.
+        retrieval_cpus: Number of worker threads for phmmer homology search.
 
     Returns:
         Flat immutable mapping containing all Tier 3 test metrics.
 
     Raises:
-        ValueError: If ``num_t_draws <= 0`` or ``run_retrieval=True`` with
-            ``train_dataset=None``.
+        ValueError: If the timestep draw count is non-positive, or if retrieval
+            evaluation is enabled without a training dataset.
     """
     if num_t_draws <= 0:
         raise ValueError(f"num_t_draws must be positive, got {num_t_draws}.")

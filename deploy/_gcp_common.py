@@ -23,7 +23,7 @@ class GcpContext:
 
 
 def find_gcloud() -> str:
-    """Returns the resolved ``gcloud`` executable path or raises ``FileNotFoundError``."""
+    """Returns the resolved gcloud executable path or raises if not found."""
     gcloud = shutil.which("gcloud")
     if gcloud is None:
         raise FileNotFoundError("gcloud CLI not found on PATH. Install Google Cloud SDK first.")
@@ -31,12 +31,12 @@ def find_gcloud() -> str:
 
 
 def resolve_gcloud(*, dry_run: bool) -> str:
-    """Returns ``"gcloud"`` in dry-run mode or the resolved executable path otherwise."""
+    """Returns the literal gcloud name on dry runs, or its resolved path."""
     return "gcloud" if dry_run else find_gcloud()
 
 
 def resolve_project(project: str | None, *, fallback_placeholder: str | None = None) -> str:
-    """Resolves the GCP project ID from flag, ``GCP_PROJECT`` env var, or gcloud config."""
+    """Resolves the GCP project ID from flag, GCP_PROJECT, or gcloud config."""
     candidate = (project or os.environ.get("GCP_PROJECT", "")).strip()
     if not candidate:
         gcloud = shutil.which("gcloud")
@@ -57,7 +57,7 @@ def resolve_project(project: str | None, *, fallback_placeholder: str | None = N
 
 
 def validate_single_region(region: str) -> str:
-    """Validates that ``region`` is a single GCP region (e.g. ``us-central1``)."""
+    """Validates that the given region is a single GCP region like us-central1."""
     cleaned = region.strip()
     if not _SINGLE_REGION_RE.match(cleaned):
         raise ValueError(
@@ -67,7 +67,7 @@ def validate_single_region(region: str) -> str:
 
 
 def resolve_bucket(bucket: str | None, project: str) -> str:
-    """Resolves the GCS bucket name (without ``gs://``) from flag, ``GCS_BUCKET``, or default."""
+    """Resolves the bare GCS bucket name from flag, GCS_BUCKET, or project default."""
     raw = (bucket or os.environ.get("GCS_BUCKET", "")).strip() or f"{project}-tinyprot"
     return raw.removeprefix("gs://").rstrip("/")
 

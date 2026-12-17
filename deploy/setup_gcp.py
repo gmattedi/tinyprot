@@ -1,7 +1,7 @@
 """One-time, idempotent GCP resource bootstrap for tinyprot.
 
 Strictly co-locates GCS, Artifact Registry, and Vertex AI resources in a single
-region (default: ``us-central1``) and attaches cost-guard lifecycle and cleanup
+region (defaulting to us-central1) and attaches cost-guard lifecycle and cleanup
 policies.
 """
 
@@ -31,10 +31,10 @@ class SetupConfig:
     """CLI configuration for one-time GCP resource bootstrap.
 
     Attributes:
-        project: GCP project ID (falls back to ``$GCP_PROJECT`` or active gcloud project).
+        project: GCP project ID, falling back to GCP_PROJECT or active gcloud config.
         region: Single GCP region for all resources.
-        bucket: GCS bucket name without ``gs://`` (falls back to ``$GCS_BUCKET`` or
-            ``<project>-tinyprot``).
+        bucket: Bare GCS bucket name without scheme, falling back to GCS_BUCKET or
+            the project-scoped default.
         ar_repo: Artifact Registry Docker repository name.
         dry_run: Print planned commands and JSON policies without executing.
     """
@@ -47,7 +47,7 @@ class SetupConfig:
 
 
 def gcs_lifecycle_policy() -> Mapping[str, Any]:
-    """Returns the GCS bucket lifecycle policy (1d multipart abort, 7d ``tmp/`` delete)."""
+    """Returns the GCS lifecycle policy for multipart aborts and 7-day tmp cleanup."""
     return {
         "rule": [
             {
@@ -63,7 +63,7 @@ def gcs_lifecycle_policy() -> Mapping[str, Any]:
 
 
 def ar_cleanup_policy() -> tuple[Mapping[str, Any], ...]:
-    """Returns the Artifact Registry cleanup policy (keep 3 recent, delete old/untagged > 1d)."""
+    """Returns the Artifact Registry policy keeping 3 versions and pruning old ones."""
     return (
         {
             "name": "keep-recent-tagged",
@@ -84,7 +84,7 @@ def ar_cleanup_policy() -> tuple[Mapping[str, Any], ...]:
 
 
 def cloudbuild_lifecycle_policy() -> Mapping[str, Any]:
-    """Returns the 7-day delete lifecycle policy for ``gs://<project>_cloudbuild``."""
+    """Returns the 7-day object deletion policy for the Cloud Build staging bucket."""
     return {
         "rule": [
             {
@@ -96,13 +96,13 @@ def cloudbuild_lifecycle_policy() -> Mapping[str, Any]:
 
 
 def _resource_exists(cmd: Sequence[str]) -> bool:
-    """Returns whether a ``gcloud ... describe`` command succeeds."""
+    """Returns whether a gcloud describe command exits cleanly."""
     result = subprocess.run(cmd, check=False, capture_output=True, text=True)
     return result.returncode == 0
 
 
 def _run_step(cmd: Sequence[str], *, dry_run: bool, console: rich_console.Console) -> None:
-    """Prints and optionally executes a ``gcloud`` command."""
+    """Prints and optionally executes a gcloud command."""
     console.print(f"+ {shlex.join(cmd)}", markup=False, soft_wrap=True)
     if not dry_run:
         subprocess.run(cmd, check=True)
@@ -130,7 +130,7 @@ def _bucket_cmd(
     project: str,
     *extra_args: str,
 ) -> tuple[str, ...]:
-    """Builds a ``gcloud storage buckets <subcommand>`` command."""
+    """Builds a gcloud storage buckets subcommand invocation."""
     return (
         gcloud,
         "storage",
@@ -172,7 +172,7 @@ def _write_policies(
 
 
 def run_setup(config: SetupConfig, *, console: rich_console.Console | None = None) -> None:
-    """Idempotently creates and configures GCP resources for ``tinyprot``."""
+    """Idempotently creates and configures GCP resources for tinyprot."""
     out = console or rich_console.Console()
     ctx = _gcp_common.resolve_gcp_context(
         config.project, config.region, config.bucket, dry_run=config.dry_run
@@ -276,7 +276,7 @@ def run_setup(config: SetupConfig, *, console: rich_console.Console | None = Non
 
 
 def main(args: Sequence[str] | None = None) -> None:
-    """CLI entrypoint for ``deploy/setup_gcp.py``."""
+    """CLI entrypoint for GCP resource bootstrap."""
     run_setup(tyro.cli(SetupConfig, args=args))
 
 

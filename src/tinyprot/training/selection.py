@@ -38,7 +38,7 @@ LOW_COMPLEXITY_KEYS: Final = (
 
 
 def _finite_float(metrics: Mapping[str, object], key: str) -> float | None:
-    """Returns ``metrics[key]`` as a finite float, or ``None`` if absent/invalid."""
+    """Returns a metric entry as a finite float, or None if absent or invalid."""
     raw = metrics.get(key)
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
@@ -47,7 +47,7 @@ def _finite_float(metrics: Mapping[str, object], key: str) -> float | None:
 
 
 def _finite_mean(metrics: Mapping[str, object], keys: tuple[str, ...]) -> float | None:
-    """Returns the mean of all finite values present in ``metrics`` for ``keys``."""
+    """Returns the mean of all finite metric values present for the given keys."""
     values = [val for key in keys if (val := _finite_float(metrics, key)) is not None]
     if not values:
         return None
@@ -57,17 +57,17 @@ def _finite_mean(metrics: Mapping[str, object], keys: tuple[str, ...]) -> float 
 def compute_selection_score(metrics: Mapping[str, object]) -> float | None:
     """Computes the unified lower-is-better checkpoint selection score.
 
-    Combines available likelihood terms (``nll_cond``, ``nll_uncond``, and mean
-    span NLL across inpaint/outpaint tasks) using renormalized weights, then adds
-    calibrated nat-equivalent penalties for conditioning fidelity (``gen/r2_mean``),
-    2-mer distributional realism, and low-complexity collapse when present.
+    Combines available conditional, unconditional, and mean span likelihood
+    terms using renormalized weights, then adds calibrated nat-equivalent
+    penalties for conditioning fidelity, 2-mer distributional realism, and
+    low-complexity collapse when present.
 
     Args:
         metrics: Flat mapping of validation metric names to scalar values.
 
     Returns:
-        Finite selection score (lower is better), or ``None`` if required
-        likelihood metrics are missing/non-finite or the combined score is
+        Finite lower-is-better selection score, or None if required likelihood
+        metrics are missing or non-finite, or if the combined score is
         non-finite.
     """
     has_nll_cond = metrics.get("nll_cond") is not None
@@ -112,13 +112,13 @@ def compute_selection_score(metrics: Mapping[str, object]) -> float | None:
 
 
 def extract_selection_score(record: Mapping[str, object]) -> float | None:
-    """Extracts a logged ``selection_score`` or computes it for legacy records.
+    """Extracts a logged selection score or computes it for legacy records.
 
     Args:
-        record: Parsed validation record from ``metrics.jsonl``.
+        record: Parsed validation record from the metrics log.
 
     Returns:
-        Finite selection score if available, otherwise ``None``.
+        Finite selection score if available, otherwise None.
     """
     logged = _finite_float(record, SELECTION_SCORE_KEY)
     if logged is not None:
@@ -127,14 +127,14 @@ def extract_selection_score(record: Mapping[str, object]) -> float | None:
 
 
 def load_best_selection_score(metrics_path: pathlib.Path, best_ckpt_path: pathlib.Path) -> float:
-    """Recovers the best logged validation selection score when ``best.msgpack`` exists.
+    """Recovers the best logged validation score when a best checkpoint exists.
 
     Args:
-        metrics_path: Path to the run's ``metrics.jsonl`` log.
-        best_ckpt_path: Path to ``checkpoints/best.msgpack``.
+        metrics_path: Path to the run's JSONL metrics log.
+        best_ckpt_path: Path to the saved best checkpoint file.
 
     Returns:
-        Lowest finite validation selection score, or ``math.inf`` if unavailable.
+        Lowest finite validation selection score, or infinity if unavailable.
     """
     if not best_ckpt_path.is_file() or not metrics_path.is_file():
         return math.inf
