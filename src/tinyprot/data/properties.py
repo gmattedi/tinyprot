@@ -1,4 +1,4 @@
-"""Exact deterministic physicochemical property calculators and taxonomy enums."""
+"""Deterministic physicochemical property calculators and taxonomy enums."""
 
 import collections
 import enum
@@ -75,7 +75,7 @@ _PI_TOL: Final = 1e-4
 
 
 class Superkingdom(enum.IntEnum):
-    """Categorical superkingdom IDs (``0`` is the CFG null token)."""
+    """Categorical superkingdom IDs (0 is the CFG null token)."""
 
     NULL = 0
     BACTERIA = 1
@@ -95,7 +95,7 @@ _SUPERKINGDOM_BY_NAME: Final = immutabledict.immutabledict(
 
 
 def parse_superkingdom(label: str | None) -> int:
-    """Maps a superkingdom name to its ID, defaulting unknown values to ``NULL``."""
+    """Maps a superkingdom name to its ID, defaulting unknown values to NULL."""
     if label is None:
         return int(Superkingdom.NULL)
     normalized = label.strip().lower()
@@ -111,7 +111,7 @@ def _validate_sequence(seq: str) -> None:
 
 
 def _net_charge_from_counts(counts: collections.Counter[str], ph: float) -> float:
-    """Computes Henderson-Hasselbalch net charge at ``ph`` from residue counts."""
+    """Computes Henderson-Hasselbalch net charge from residue counts."""
     positive = 1.0 / (1.0 + math.pow(10.0, ph - N_TERM_PKA))
     for aa, pka in BASIC_PKAS.items():
         count = counts[aa]
@@ -128,7 +128,7 @@ def _net_charge_from_counts(counts: collections.Counter[str], ph: float) -> floa
 
 
 def net_charge(seq: str, ph: float = PHYSIOLOGICAL_PH) -> float:
-    """Computes total Henderson-Hasselbalch net charge of ``seq`` at ``ph``.
+    """Computes total Henderson-Hasselbalch net charge of a sequence at a pH.
 
     Uses standard pKa values: N-term 8.6, C-term 3.6, D 3.9, E 4.1, H 6.0,
     C 8.5, Y 10.1, K 10.8, and R 12.5.
@@ -145,7 +145,7 @@ def net_charge(seq: str, ph: float = PHYSIOLOGICAL_PH) -> float:
 
 
 def _isoelectric_point_from_counts(counts: collections.Counter[str]) -> float:
-    """Finds ``net_charge(seq, pH) == 0`` on ``[0.0, 14.0]`` via bisection."""
+    """Finds the zero-charge pH in [0.0, 14.0] via bisection."""
     lo = _PI_MIN_PH
     hi = _PI_MAX_PH
     while hi - lo > _PI_TOL:
@@ -164,7 +164,8 @@ def compute_properties_dict(seq: str) -> immutabledict.immutabledict[str, float]
         seq: Canonical uppercase protein sequence.
 
     Returns:
-        Immutable mapping from each name in ``CONT_PROPERTY_NAMES`` to its float value.
+        Immutable mapping from each canonical continuous property name to its
+        float value.
     """
     _validate_sequence(seq)
     length = len(seq)
@@ -189,13 +190,13 @@ def compute_properties_dict(seq: str) -> immutabledict.immutabledict[str, float]
 
 
 def compute_properties(seq: str) -> np.ndarray:
-    """Computes the six continuous properties in canonical order as ``float32``."""
+    """Computes the six continuous properties in canonical order as float32."""
     values = compute_properties_dict(seq)
     return np.array([values[name] for name in CONT_PROPERTY_NAMES], dtype=np.float32)
 
 
 def _as_property_array(values: np.ndarray) -> np.ndarray:
-    """Converts ``values`` to ``float32`` and checks the trailing property dim."""
+    """Converts property values to float32 and validates the trailing dimension."""
     arr = np.asarray(values, dtype=np.float32)
     if arr.ndim == 0 or arr.shape[-1] != NUM_CONT_PROPERTIES:
         raise ValueError(
@@ -229,15 +230,15 @@ class PropertyStats(pydantic.BaseModel):
         values: np.ndarray,
         mask: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Z-scores ``values`` along the last axis and zeroes masked entries.
+        """Z-scores property values along the last axis and zeroes masked entries.
 
         Args:
-            values: Array of shape ``(..., 6)``.
-            mask: Optional boolean mask broadcastable to ``values`` where
-                ``True`` marks observed entries and ``False`` zeroes the output.
+            values: Property array with trailing dimension 6.
+            mask: Optional boolean mask broadcastable to the values array where
+                True marks observed entries and False zeroes the output.
 
         Returns:
-            Normalized ``float32`` array with the same shape as ``values``.
+            Normalized float32 array with the same shape as the input.
         """
         arr = _as_property_array(values)
         mean = np.asarray(self.mean, dtype=np.float32)

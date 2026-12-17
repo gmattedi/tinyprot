@@ -1,4 +1,4 @@
-"""Protein diffusion output head projecting hidden states to 20 canonical AA logits."""
+"""Protein diffusion head projecting hidden states to 20 canonical AA logits."""
 
 from typing import override
 
@@ -11,7 +11,7 @@ from tinyprot.data import vocab
 
 
 class ProteinDiffusionHead(nn.Module):
-    """Final AdaLN-Zero + RMSNorm projection to exact SUBS 20-AA logits in float32.
+    """Final AdaLN-Zero and RMSNorm projection to exact 20-AA logits in float32.
 
     Attributes:
         hidden_dim: Input residual stream dimension from the 1D trunk.
@@ -27,7 +27,7 @@ class ProteinDiffusionHead(nn.Module):
         h: jt.Float[jt.Array, "batch seq hidden_dim"],
         c: jt.Float[jt.Array, "batch hidden_dim"],
     ) -> jt.Float[jt.Array, "batch seq 20"]:
-        """Projects trunk hidden states ``h`` conditioned on ``c`` to 20-AA logits."""
+        """Projects conditioned trunk hidden states to canonical 20-AA logits."""
         mod = nn.Dense(
             2 * self.hidden_dim,
             kernel_init=nn.initializers.zeros,

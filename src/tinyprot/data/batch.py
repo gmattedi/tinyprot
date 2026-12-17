@@ -17,10 +17,10 @@ class ProteinExample:
     """Unpadded single protein example ready for bucketed collation.
 
     Attributes:
-        tokens: 1D ``int32`` token array ``[BOS] + aa_ids + [EOS]``.
-        cond_cont: 1D ``float32`` array of z-scored continuous properties.
-        cond_cont_mask: 1D ``bool`` array marking observed continuous properties.
-        cond_cat: 1D ``int32`` array ``[superkingdom_id, fold_family_id]``.
+        tokens: 1D int32 token array with [BOS], amino acid IDs, and [EOS].
+        cond_cont: 1D float32 array of z-scored continuous properties.
+        cond_cont_mask: 1D boolean array marking observed continuous properties.
+        cond_cat: 1D int32 array of superkingdom and fold-family IDs.
     """
 
     tokens: np.ndarray
@@ -33,17 +33,16 @@ class ProteinExample:
 @jt.typed
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class ProteinBatch:
-    """Padded batch of protein sequences and conditioning targets as a JAX PyTree.
+    """Padded batch of protein sequences and conditioning targets as a PyTree.
 
     Attributes:
-        tokens: Token IDs ``[BOS] + residues + [EOS] + [PAD]...``.
-        seq_mask: ``True`` on ``[BOS]..[EOS]``, ``False`` on ``[PAD]``.
-        residue_mask: ``True`` on residue positions, ``False`` on
-            ``[BOS]``, ``[EOS]``, and ``[PAD]``.
-        lengths: Unpadded token length per sequence including ``[BOS]`` and ``[EOS]``.
-        cond_cont: Z-scored continuous properties, ``0.0`` where masked.
-        cond_cont_mask: ``True`` where each continuous property is observed.
-        cond_cat: Categorical conditioning IDs ``[superkingdom_id, fold_family_id]``.
+        tokens: Token IDs laid out as [BOS], residues, [EOS], and trailing [PAD].
+        seq_mask: True on [BOS] through [EOS], False on [PAD].
+        residue_mask: True on residue positions, False on [BOS], [EOS], and [PAD].
+        lengths: Unpadded token length per sequence including [BOS] and [EOS].
+        cond_cont: Z-scored continuous properties, zeroed where masked.
+        cond_cont_mask: True where each continuous property is observed.
+        cond_cat: Categorical conditioning IDs for superkingdom and fold family.
     """
 
     tokens: jt.Int[jt.Array, "batch seq"]
@@ -56,18 +55,18 @@ class ProteinBatch:
 
 
 def select_bucket(token_len: int, buckets: Sequence[int]) -> int:
-    """Returns the smallest bucket length in ``buckets`` that fits ``token_len``.
+    """Returns the smallest static bucket length that fits a token sequence.
 
     Args:
-        token_len: Total sequence length in tokens (including ``[BOS]``/``[EOS]``).
+        token_len: Total sequence length in tokens, including [BOS] and [EOS].
         buckets: Strictly ascending positive static bucket lengths.
 
     Returns:
-        Smallest bucket ``b >= token_len``.
+        Smallest bucket length greater than or equal to the token length.
 
     Raises:
-        ValueError: If ``buckets`` is invalid, ``token_len <= 0``, or
-            ``token_len`` exceeds the largest bucket.
+        ValueError: If the bucket sequence is invalid, the token length is
+            non-positive, or it exceeds the largest bucket.
     """
     validated_buckets = config_lib.validate_buckets(buckets)
     if token_len <= 0:
@@ -86,7 +85,7 @@ def _extract_example_arrays(
     pad_len: int,
     num_cont: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Validates and converts one ``ProteinExample`` into typed NumPy arrays."""
+    """Validates and converts one protein example into typed NumPy arrays."""
     tok = np.asarray(example.tokens, dtype=np.int32)
     if tok.ndim != 1:
         raise ValueError(f"Example {idx} tokens must be 1D, got shape {tok.shape}.")
@@ -108,18 +107,19 @@ def _extract_example_arrays(
 
 
 def collate_examples(examples: Sequence[ProteinExample], pad_len: int) -> ProteinBatch:
-    """Pads a sequence of ``ProteinExample`` instances into a ``ProteinBatch``.
+    """Pads a sequence of protein examples into a collated batch.
 
     Args:
         examples: Non-empty sequence of unpadded protein examples.
         pad_len: Target static sequence length to pad to.
 
     Returns:
-        ``ProteinBatch`` with arrays backed by JAX arrays.
+        Collated protein batch backed by JAX arrays.
 
     Raises:
-        ValueError: If ``examples`` is empty, ``pad_len <= 0``, or example shapes
-            are inconsistent or exceed ``pad_len``.
+        ValueError: If no examples are provided, the target length is
+            non-positive, or example shapes are inconsistent or exceed the
+            target length.
     """
     if not examples:
         raise ValueError("Cannot collate an empty sequence of examples.")

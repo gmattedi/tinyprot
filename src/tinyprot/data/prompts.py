@@ -1,4 +1,4 @@
-"""Prompt DSL parser for de novo generation, inpainting, outpainting, and motifs."""
+"""Prompt DSL parser for de novo, inpainting, outpainting, and motif tasks."""
 
 from collections.abc import Sequence
 import dataclasses
@@ -13,15 +13,15 @@ WILDCARD_CHARS: Final = frozenset({"_", "X"})
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class PromptSpec:
-    """Parsed generation prompt with ``[BOS]`` and ``[EOS]`` boundary tokens.
+    """Parsed generation prompt with [BOS] and [EOS] boundary tokens.
 
     Attributes:
-        tokens: 1D ``int32`` token array of length ``seq_len + 2`` with
-            ``BOS_ID`` at index ``0``, ``EOS_ID`` at index ``seq_len + 1``,
-            canonical AA IDs at clamped positions, and ``MASK_ID`` elsewhere.
-        clamp_mask: 1D ``bool`` array of length ``seq_len + 2`` that is ``True``
-            on clamped AA residues as well as ``[BOS]`` and ``[EOS]``.
-        seq_len: Number of amino acid positions excluding ``[BOS]`` and ``[EOS]``.
+        tokens: 1D int32 token array of length seq_len + 2 with BOS at index 0,
+            EOS at the final index, canonical amino acid IDs at clamped
+            positions, and MASK elsewhere.
+        clamp_mask: 1D boolean array of length seq_len + 2 that is True on
+            clamped amino acid residues as well as [BOS] and [EOS].
+        seq_len: Number of amino acid positions excluding [BOS] and [EOS].
     """
 
     tokens: np.ndarray
@@ -60,18 +60,18 @@ def _build_prompt_spec(
 
 
 def de_novo_prompt(length: int, max_seq_len: int = 510) -> PromptSpec:
-    """Creates a fully masked de novo prompt of ``length`` amino acids.
+    """Creates a fully masked de novo prompt of the requested residue length.
 
     Args:
         length: Number of amino acid residues to generate.
         max_seq_len: Maximum allowed amino acid sequence length.
 
     Returns:
-        ``PromptSpec`` with ``[BOS]`` and ``[EOS]`` clamped and all ``length``
-        internal positions set to ``MASK_ID``.
+        Prompt specification with [BOS] and [EOS] clamped and all internal
+        residue positions masked.
 
     Raises:
-        ValueError: If ``length`` or ``max_seq_len`` is out of bounds.
+        ValueError: If the requested length or maximum length is out of bounds.
     """
     _validate_length(length, max_seq_len)
 
@@ -87,7 +87,7 @@ def de_novo_prompt(length: int, max_seq_len: int = 510) -> PromptSpec:
 
 
 def _parse_bracket_span(prompt: str, start: int) -> tuple[int, int]:
-    """Parses a ``[N]`` span starting at ``prompt[start] == '['``."""
+    """Parses a bracketed [N] mask span starting at an opening bracket."""
     close_idx = prompt.find("]", start + 1)
     if close_idx == -1:
         raise ValueError(f"Unclosed '[' at position {start} in prompt {prompt!r}.")
@@ -110,26 +110,26 @@ def parse_prompt(prompt: str, max_seq_len: int = 510) -> PromptSpec:
     """Parses a sequence prompt into clamped tokens and masked spans.
 
     Supported syntax:
-      - Uppercase canonical amino acids (``ACDEFGHIKLMNPQRSTVWY``): clamped.
-      - Single-position wildcards ``_`` or ``X``: masked.
-      - Bracketed integer spans ``[N]`` with ``N >= 1``: ``N`` masked positions.
+      - Uppercase canonical amino acids (ACDEFGHIKLMNPQRSTVWY): clamped.
+      - Single-position wildcards _ or X: masked.
+      - Bracketed integer spans [N] with N >= 1: N masked positions.
 
     Examples:
-      - Inpainting: ``"MKTLLV[30]GKLPA"``
-      - Outpainting: ``"[40]MKTLLVAGK[40]"``
-      - Motif scaffolding: ``"[25]HE__H[40]E[20]"``
-      - De novo: ``"[150]"``
+      - Inpainting: "MKTLLV[30]GKLPA"
+      - Outpainting: "[40]MKTLLVAGK[40]"
+      - Motif scaffolding: "[25]HE__H[40]E[20]"
+      - De novo: "[150]"
 
     Args:
         prompt: Prompt specification string.
         max_seq_len: Maximum allowed amino acid sequence length.
 
     Returns:
-        Parsed ``PromptSpec``.
+        Parsed prompt specification.
 
     Raises:
         ValueError: If the prompt is empty, malformed, contains invalid symbols,
-            or exceeds ``max_seq_len``.
+            or exceeds the maximum allowed sequence length.
     """
     if max_seq_len <= 0:
         raise ValueError(f"max_seq_len must be positive, got {max_seq_len}.")
