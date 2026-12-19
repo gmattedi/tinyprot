@@ -12,8 +12,7 @@ import pytest
 from tinyprot import config as config_lib
 from tinyprot.data import batch as batch_lib
 from tinyprot.model import denoiser as denoiser_lib
-from tinyprot.training import _test_utils as test_utils
-from tinyprot.training import checkpoint, train
+from tinyprot.training import checkpoint, test_utils, train
 
 
 def test_prng_keys_and_mixed_dtypes_round_trip(tmp_path: pathlib.Path):

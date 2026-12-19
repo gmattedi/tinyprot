@@ -38,9 +38,9 @@ mkdocs.yml
 
 # Tests & deploy scripts not needed inside the container
 src/**/*_test.py
-src/**/_test_utils.py
+src/**/test_utils.py
 deploy/*_test.py
-deploy/_gcp_common.py
+deploy/gcp_common.py
 deploy/setup_gcp.py
 deploy/submit_vertex.py
 

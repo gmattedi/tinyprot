@@ -15,8 +15,7 @@ from tinyprot import jaxtypes as jt
 from tinyprot.data import batch as batch_lib
 from tinyprot.data import prompts as prompts_lib
 from tinyprot.data import properties, vocab
-from tinyprot.diffusion import _sampling_steps as sampling_steps
-from tinyprot.diffusion import schedule
+from tinyprot.diffusion import sampling_steps, schedule
 from tinyprot.model import denoiser as denoiser_lib
 
 

@@ -239,3 +239,86 @@ def test_data_prefix_normalization_and_validation(
     env_list = plan.custom_job_spec["workerPoolSpecs"][0]["containerSpec"]["env"]
     env_map = {entry["name"]: entry["value"] for entry in env_list}
     assert env_map["TINYPROT_GCS_DATA_DIR"] == expected_gcs_dir
+
+
+@pytest.mark.parametrize("mode", ("smoke", "train", "eval"))
+def test_pfam256_preset_resolves_v04_defaults_and_parses_with_tyro(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: submit_vertex.JobMode,
+) -> None:
+    monkeypatch.delenv("GCS_BUCKET", raising=False)
+    cfg = submit_vertex.SubmitConfig(project="demo-proj", preset="pfam256", mode=mode, dry_run=True)
+    plan = submit_vertex.build_job_plan(cfg)
+    container = plan.custom_job_spec["workerPoolSpecs"][0]["containerSpec"]
+    env_map = {entry["name"]: entry["value"] for entry in container["env"]}
+    assert env_map["TINYPROT_GCS_DATA_DIR"] == "/gcs/demo-proj-tinyprot/tinyprot/data_v04"
+
+    args = container["args"]
+    if mode == "eval":
+        assert args[0] == "tinyprot-eval"
+        eval_cfg = tyro.cli(config_lib.EvalConfig, args=args[1:])
+        assert eval_cfg.data.buckets == (128, 256)
+        assert eval_cfg.data.min_seq_len == 50
+        assert eval_cfg.data.max_seq_len == 254
+        assert eval_cfg.sampling.sampler is config_lib.SamplerType.MAXPROB_CONF
+        assert eval_cfg.sampling.temperature == pytest.approx(0.80)
+        return
+
+    assert args[0] == "tinyprot-train"
+    run_cfg = tyro.cli(config_lib.RunConfig, args=args[1:])
+    assert run_cfg.data.buckets == (128, 256)
+    assert run_cfg.data.min_seq_len == 50
+    assert run_cfg.data.max_seq_len == 254
+    assert run_cfg.data.cluster_balance_gamma == 0.0
+    assert run_cfg.train.model.trunk.max_seq_len == 256
+    assert run_cfg.train.model.trunk.remat is False
+    assert run_cfg.train.model.trunk.dropout_rate == pytest.approx(0.05)
+    assert run_cfg.train.model.trunk.drop_path_rate == pytest.approx(0.05)
+    assert run_cfg.train.model.featurizer.num_superkingdoms == 0
+    assert run_cfg.train.model.featurizer.cont_jitter_std == pytest.approx(0.03)
+    assert run_cfg.train.model.featurizer.cont_dropout_rate == pytest.approx(0.05)
+    assert run_cfg.train.model.featurizer.p_prop_drop == pytest.approx(0.35)
+    assert run_cfg.train.learning_rate == pytest.approx(4e-4)
+    assert run_cfg.train.min_learning_rate == pytest.approx(2e-5)
+    assert run_cfg.train.weight_decay == pytest.approx(0.03)
+    if mode == "smoke":
+        assert run_cfg.num_steps == 30
+        assert run_cfg.train.warmup_steps == 5
+        assert run_cfg.train.decay_steps == 30
+    else:
+        assert run_cfg.num_steps == 80_000
+        assert run_cfg.eval_every == 5_000
+        assert run_cfg.checkpoint_every == 5_000
+        assert run_cfg.train.warmup_steps == 2_000
+        assert run_cfg.train.decay_steps == 80_000
+
+
+def test_pfam256_preset_cli_parsing_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GCS_BUCKET", raising=False)
+    parsed = submit_vertex.parse_submit_config(
+        [
+            "--project",
+            "demo-proj",
+            "--preset",
+            "pfam256",
+            "--mode",
+            "train",
+            "--data-prefix",
+            "tinyprot/custom_pfam",
+            "--num-steps",
+            "1000",
+            "--dry-run",
+            "--",
+            "--train.learning-rate",
+            "2e-4",
+        ]
+    )
+    assert parsed.preset == "pfam256"
+    plan = submit_vertex.build_job_plan(parsed)
+    container = plan.custom_job_spec["workerPoolSpecs"][0]["containerSpec"]
+    env_map = {entry["name"]: entry["value"] for entry in container["env"]}
+    assert env_map["TINYPROT_GCS_DATA_DIR"] == "/gcs/demo-proj-tinyprot/tinyprot/custom_pfam"
+    run_cfg = tyro.cli(config_lib.RunConfig, args=container["args"][1:])
+    assert run_cfg.num_steps == 1_000
+    assert run_cfg.train.warmup_steps == 1_000
+    assert run_cfg.train.learning_rate == pytest.approx(2e-4)

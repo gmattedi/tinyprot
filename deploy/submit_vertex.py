@@ -5,10 +5,9 @@ hard timeout, and always prints a pre-spend cost estimate table before
 submitting or previewing the generated job specification in dry-run mode.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 import dataclasses
 import datetime as dt
-import json
 import pathlib
 import shlex
 import subprocess
@@ -16,7 +15,7 @@ import sys
 import tempfile
 from typing import Any, Final, Literal
 
-import _gcp_common
+import gcp_common
 import immutabledict
 from rich import console as rich_console
 from rich import table as rich_table
@@ -24,10 +23,10 @@ import tyro
 
 LOCAL_DATA_DIR: Final = "/tmp/tinyprot_data"
 
-
 type GpuPreset = Literal["t4", "l4", "a100", "h100"]
 type Strategy = Literal["SPOT", "ON_DEMAND"]
 type JobMode = Literal["smoke", "train", "eval"]
+type Preset = Literal["swissprot", "pfam256"]
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -53,6 +52,19 @@ class ModeDefaults:
     eval_every: int | None
     checkpoint_every: int | None
     expected_cost_note: str
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class PresetSpec:
+    """Dataset and hyperparameter preset bundled for Vertex AI job submission."""
+
+    data_prefix: str
+    train_num_steps: int
+    train_eval_every: int
+    train_checkpoint_every: int
+    train_warmup_steps: int | None
+    train_flags: tuple[str, ...]
+    eval_flags: tuple[str, ...]
 
 
 GPU_SPECS: Final = immutabledict.immutabledict[GpuPreset, GpuSpec](
@@ -96,6 +108,50 @@ MODE_DEFAULTS: Final = immutabledict.immutabledict[JobMode, ModeDefaults](
     }
 )
 
+_PFAM256_DATA_FLAGS: Final = tuple(
+    shlex.split("--data.buckets 128 256 --data.min-seq-len 50 --data.max-seq-len 254")
+)
+_PFAM256_TRAIN_FLAGS: Final = (
+    *_PFAM256_DATA_FLAGS,
+    *shlex.split(
+        "--data.cluster-balance-gamma 0.0 "
+        "--train.model.trunk.max-seq-len 256 --train.model.trunk.no-remat "
+        "--train.model.trunk.dropout-rate 0.05 --train.model.trunk.drop-path-rate 0.05 "
+        "--train.model.featurizer.num-superkingdoms 0 "
+        "--train.model.featurizer.cont-jitter-std 0.03 "
+        "--train.model.featurizer.cont-dropout-rate 0.05 "
+        "--train.model.featurizer.p-prop-drop 0.35 "
+        "--train.learning-rate 4e-4 --train.min-learning-rate 2e-5 --train.weight-decay 0.03"
+    ),
+)
+_PFAM256_EVAL_FLAGS: Final = (
+    *_PFAM256_DATA_FLAGS,
+    *shlex.split("--sampling.sampler MAXPROB_CONF --sampling.temperature 0.80"),
+)
+
+PRESETS: Final = immutabledict.immutabledict[Preset, PresetSpec](
+    {
+        "swissprot": PresetSpec(
+            data_prefix="tinyprot/data",
+            train_num_steps=35_000,
+            train_eval_every=2_500,
+            train_checkpoint_every=2_500,
+            train_warmup_steps=None,
+            train_flags=(),
+            eval_flags=(),
+        ),
+        "pfam256": PresetSpec(
+            data_prefix="tinyprot/data_v04",
+            train_num_steps=80_000,
+            train_eval_every=5_000,
+            train_checkpoint_every=5_000,
+            train_warmup_steps=2_000,
+            train_flags=_PFAM256_TRAIN_FLAGS,
+            eval_flags=_PFAM256_EVAL_FLAGS,
+        ),
+    }
+)
+
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class SubmitConfig:
@@ -106,8 +162,9 @@ class SubmitConfig:
         region: Single GCP region co-located with GCS and Artifact Registry.
         bucket: Bare GCS bucket name without scheme, falling back to GCS_BUCKET or
             the project-scoped default.
-        data_prefix: Bucket-relative prefix containing train, val, test Parquet
-            files and metadata.json.
+        preset: Dataset and hyperparameter preset (swissprot or pfam256).
+        data_prefix: Optional bucket-relative prefix override containing train,
+            val, test Parquet files and metadata.json.
         ar_repo: Artifact Registry repository name.
         image_name: Container image name inside the Artifact Registry repository.
         image_tag: Container image tag.
@@ -125,10 +182,11 @@ class SubmitConfig:
     """
 
     project: str | None = None
-    region: str = _gcp_common.DEFAULT_REGION
+    region: str = gcp_common.DEFAULT_REGION
     bucket: str | None = None
-    data_prefix: str = "tinyprot/data"
-    ar_repo: str = _gcp_common.DEFAULT_AR_REPO
+    preset: Literal["swissprot", "pfam256"] = "swissprot"
+    data_prefix: str | None = None
+    ar_repo: str = gcp_common.DEFAULT_AR_REPO
     image_name: str = "train"
     image_tag: str = "latest"
     gpu: Literal["t4", "l4", "a100", "h100"] = "a100"
@@ -165,15 +223,13 @@ class ResolvedJobPlan:
 
 def _data_path_args() -> tuple[str, ...]:
     """Returns the standard staged local dataset CLI flags."""
-    return (
-        "--data.train-path",
-        f"{LOCAL_DATA_DIR}/train.parquet",
-        "--data.val-path",
-        f"{LOCAL_DATA_DIR}/val.parquet",
-        "--data.test-path",
-        f"{LOCAL_DATA_DIR}/test.parquet",
-        "--data.metadata-path",
-        f"{LOCAL_DATA_DIR}/metadata.json",
+    return tuple(
+        shlex.split(
+            f"--data.train-path {LOCAL_DATA_DIR}/train.parquet "
+            f"--data.val-path {LOCAL_DATA_DIR}/val.parquet "
+            f"--data.test-path {LOCAL_DATA_DIR}/test.parquet "
+            f"--data.metadata-path {LOCAL_DATA_DIR}/metadata.json"
+        )
     )
 
 
@@ -188,53 +244,48 @@ def _resolve_positive(override: int | None, default: int | None, name: str) -> i
 def _build_train_args(
     config: SubmitConfig,
     defaults: ModeDefaults,
+    preset: PresetSpec,
     batch_size: int,
     gcs_run_root: str,
 ) -> tuple[str, ...]:
     """Builds tinyprot-train container arguments for smoke or train mode."""
-    num_steps = _resolve_positive(config.num_steps, defaults.num_steps, "num_steps")
-    eval_every = _resolve_positive(config.eval_every, defaults.eval_every, "eval_every")
-    ckpt_every = _resolve_positive(
-        config.checkpoint_every, defaults.checkpoint_every, "checkpoint_every"
-    )
     is_smoke = config.mode == "smoke"
-    args: tuple[str, ...] = (
+    default_steps = defaults.num_steps if is_smoke else preset.train_num_steps
+    default_eval = defaults.eval_every if is_smoke else preset.train_eval_every
+    default_ckpt = defaults.checkpoint_every if is_smoke else preset.train_checkpoint_every
+
+    num_steps = _resolve_positive(config.num_steps, default_steps, "num_steps")
+    eval_every = _resolve_positive(config.eval_every, default_eval, "eval_every")
+    ckpt_every = _resolve_positive(config.checkpoint_every, default_ckpt, "checkpoint_every")
+
+    args: list[str] = [
         "tinyprot-train",
         "--output-dir",
         gcs_run_root,
         *_data_path_args(),
-        "--batch-size",
-        str(batch_size),
-        "--eval-batch-size",
-        "64" if is_smoke else "128",
-        "--num-steps",
-        str(num_steps),
-        "--log-every",
-        "10" if is_smoke else "50",
-        "--eval-every",
-        str(eval_every),
-        "--checkpoint-every",
-        str(ckpt_every),
-        "--train.decay-steps",
-        str(num_steps),
-        "--resume",
-    )
+        *preset.train_flags,
+        *shlex.split(
+            f"--batch-size {batch_size} --eval-batch-size {64 if is_smoke else 128} "
+            f"--num-steps {num_steps} --log-every {10 if is_smoke else 50} "
+            f"--eval-every {eval_every} --checkpoint-every {ckpt_every} "
+            f"--train.decay-steps {num_steps} --resume"
+        ),
+    ]
     if is_smoke:
-        return (
-            *args,
-            "--val-num-t-draws",
-            "1",
-            "--val-num-samples",
-            "16",
-            "--train.warmup-steps",
-            str(min(5, num_steps)),
+        args.extend(
+            shlex.split(
+                f"--val-num-t-draws 1 --val-num-samples 16 --train.warmup-steps {min(5, num_steps)}"
+            )
         )
-    return args
+    elif preset.train_warmup_steps is not None:
+        args.extend(("--train.warmup-steps", str(min(preset.train_warmup_steps, num_steps))))
+    return tuple(args)
 
 
 def _build_container_args(
     config: SubmitConfig,
     defaults: ModeDefaults,
+    preset: PresetSpec,
     gpu_spec: GpuSpec,
     gcs_run_root: str,
 ) -> tuple[str, ...]:
@@ -245,18 +296,13 @@ def _build_container_args(
             "tinyprot-eval",
             "--checkpoint-dir",
             gcs_run_root,
-            "--split",
-            "TEST",
-            "--checkpoint-name",
-            "BEST",
+            *shlex.split("--split TEST --checkpoint-name BEST"),
             *_data_path_args(),
-            "--batch-size",
-            str(batch_size),
-            "--retrieval-cpus",
-            str(gpu_spec.vcpus),
+            *preset.eval_flags,
+            *shlex.split(f"--batch-size {batch_size} --retrieval-cpus {gpu_spec.vcpus}"),
         )
     else:
-        base_args = _build_train_args(config, defaults, batch_size, gcs_run_root)
+        base_args = _build_train_args(config, defaults, preset, batch_size, gcs_run_root)
     return (*base_args, *config.extra_args)
 
 
@@ -266,10 +312,11 @@ def build_job_plan(
     now: dt.datetime | None = None,
 ) -> ResolvedJobPlan:
     """Resolves job settings into a validated Vertex AI spec and cost estimate."""
-    ctx = _gcp_common.resolve_gcp_context(
+    ctx = gcp_common.resolve_gcp_context(
         config.project, config.region, config.bucket, dry_run=config.dry_run
     )
     defaults = MODE_DEFAULTS[config.mode]
+    preset = PRESETS[config.preset]
     run_name = config.run_name or defaults.run_name
     timeout_s = _resolve_positive(config.timeout_s, defaults.timeout_s, "timeout_s")
 
@@ -278,7 +325,8 @@ def build_job_plan(
     vertex_strategy = "SPOT" if is_spot else "STANDARD"
     hourly_rate = gpu_spec.spot_usd_per_hr if is_spot else gpu_spec.ondemand_usd_per_hr
 
-    data_prefix = config.data_prefix.strip().strip("/")
+    raw_prefix = preset.data_prefix if config.data_prefix is None else config.data_prefix
+    data_prefix = raw_prefix.strip().strip("/")
     if not data_prefix:
         raise ValueError(f"data_prefix must be non-empty, got {config.data_prefix!r}.")
 
@@ -311,7 +359,9 @@ def build_job_plan(
                 "replicaCount": 1,
                 "containerSpec": {
                     "imageUri": image_uri,
-                    "args": list(_build_container_args(config, defaults, gpu_spec, gcs_run_root)),
+                    "args": list(
+                        _build_container_args(config, defaults, preset, gpu_spec, gcs_run_root)
+                    ),
                     "env": env_list,
                 },
             }
@@ -336,59 +386,24 @@ def build_job_plan(
     )
 
 
-def _format_yaml_scalar(value: object) -> str:
-    """Formats a primitive Python value as a valid YAML 1.2 scalar."""
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, (int, float)):
-        return str(value)
-    return json.dumps(str(value))
-
-
-def dump_yaml(data: object, *, indent: int = 0) -> str:
-    """Serializes nested dicts/lists/primitives to clean YAML without external deps."""
-    prefix = " " * indent
-    if isinstance(data, Mapping):
-        lines: list[str] = []
-        for key, val in data.items():
-            if isinstance(val, (Mapping, list)):
-                lines.append(f"{prefix}{key}:")
-                lines.append(dump_yaml(val, indent=indent + 2))
-            else:
-                lines.append(f"{prefix}{key}: {_format_yaml_scalar(val)}")
-        return "\n".join(lines)
-    if isinstance(data, list):
-        lines = []
-        for item in data:
-            if isinstance(item, Mapping):
-                sub_lines = dump_yaml(item, indent=indent + 2).splitlines()
-                first = sub_lines[0].lstrip()
-                lines.append(f"{prefix}- {first}")
-                lines.extend(sub_lines[1:])
-            elif isinstance(item, list):
-                lines.append(f"{prefix}-")
-                lines.append(dump_yaml(item, indent=indent + 2))
-            else:
-                lines.append(f"{prefix}- {_format_yaml_scalar(item)}")
-        return "\n".join(lines)
-    return f"{prefix}{_format_yaml_scalar(data)}"
+dump_yaml = gcp_common.dump_yaml
 
 
 def print_cost_estimate(
     plan: ResolvedJobPlan,
     mode: JobMode,
     console: rich_console.Console,
+    *,
+    preset: Preset = "swissprot",
 ) -> None:
     """Displays the mandatory pre-spend cost estimate table."""
     table = rich_table.Table(
-        title="tinyprot Vertex AI Pre-Spend Estimate",
-        show_header=False,
-        box=None,
+        title="tinyprot Vertex AI Pre-Spend Estimate", show_header=False, box=None
     )
     table.add_column("Field", style="bold cyan")
     table.add_column("Value")
     rows = (
-        ("Mode", str(mode)),
+        ("Mode / Preset", f"{mode} ({preset})"),
         ("Run Name", plan.run_name),
         ("Region", f"{plan.region} (co-located with GCS & AR: $0.00 egress)"),
         (
@@ -425,10 +440,10 @@ def run_submit(
     """Prints the cost estimate and submits or previews the Vertex AI job."""
     out = console or rich_console.Console()
     plan = build_job_plan(config)
-    print_cost_estimate(plan, config.mode, out)
+    print_cost_estimate(plan, config.mode, out, preset=config.preset)
 
     yaml_text = dump_yaml(plan.custom_job_spec) + "\n"
-    gcloud = _gcp_common.resolve_gcloud(dry_run=config.dry_run)
+    gcloud = gcp_common.resolve_gcloud(dry_run=config.dry_run)
 
     with tempfile.TemporaryDirectory() as tmp_str:
         config_path = pathlib.Path(tmp_str) / "vertex_config.yaml"

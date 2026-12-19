@@ -14,8 +14,8 @@ from tinyprot import config as config_lib
 from tinyprot.data import batch as batch_lib
 from tinyprot.data import data_source, vocab
 from tinyprot.model import denoiser as denoiser_lib
-from tinyprot.training import _test_utils as test_utils
 from tinyprot.training import eval as eval_lib
+from tinyprot.training import test_utils
 from tinyprot.training import train as train_lib
 
 _FAST_SAMPLING: Final = config_lib.SamplingConfig(
@@ -420,3 +420,26 @@ def test_evaluate_test_retrieval_errors_decoupled_inpaint_and_bucket_cap(tmp_pat
         run_retrieval=True,
     )
     assert math.isfinite(capped_res["retrieval/family_top1_acc"])
+
+
+def test_evaluate_test_skips_superkingdom_retrieval_when_disabled(tmp_path: pathlib.Path):
+    metadata, train_ds, test_ds = test_utils.make_synthetic_splits(tmp_path)
+    base_cfg = config_lib.tiny_model_config()
+    no_sk_cfg = base_cfg.model_copy(
+        update={"featurizer": base_cfg.featurizer.model_copy(update={"num_superkingdoms": 0})}
+    )
+    denoiser = denoiser_lib.ProteinDenoiser(config=no_sk_cfg)
+    variables = test_utils.init_denoiser_variables(denoiser, test_ds, pad_len=64, seed=17)
+
+    results = _run_test(
+        variables,
+        denoiser,
+        test_ds,
+        metadata,
+        train_dataset=train_ds,
+        run_retrieval=True,
+        run_diversity=False,
+        family_samples_per_family=1,
+    )
+    assert math.isfinite(results["retrieval/family_top1_acc"])
+    assert "retrieval/superkingdom_top1_acc" not in results

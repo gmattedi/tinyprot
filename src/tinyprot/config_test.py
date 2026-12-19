@@ -117,12 +117,14 @@ def test_v1_run_config_json_loads_with_v2_defaults():
     assert loaded.sampling.sampler is config.SamplerType.REMDM
     assert loaded.sampling.gumbel_noise_scale == 0.5
     assert loaded.num_steps == 50_000
+    assert config.FeaturizerConfig(num_superkingdoms=0).num_superkingdoms == 0
 
 
 @pytest.mark.parametrize(
     ("factory", "match"),
     (
         (lambda: config.FeaturizerConfig(time_embed_dim=63), "time_embed_dim must be even"),
+        (lambda: config.FeaturizerConfig(num_superkingdoms=1), "num_superkingdoms must be 0"),
         (lambda: config.TrunkConfig(hidden_dim=512, num_heads=6), "divisible by num_heads"),
         (lambda: config.TrunkConfig(hidden_dim=36, num_heads=4), "must be even for RoPE"),
         (

@@ -13,8 +13,8 @@ from tinyprot import jaxtypes as jt
 from tinyprot.data import data_source
 from tinyprot.diffusion import retrieval
 from tinyprot.model import denoiser as denoiser_lib
-from tinyprot.training import _eval_likelihood as likelihood
-from tinyprot.training import _eval_sampling as eval_sampling
+from tinyprot.training import eval_likelihood as likelihood
+from tinyprot.training import eval_sampling
 from tinyprot.training import train as train_lib
 
 _LOGGER: Final = logging.getLogger(__name__)
