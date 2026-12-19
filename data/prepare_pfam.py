@@ -15,15 +15,11 @@ import multiprocessing
 import pathlib
 from typing import Final
 
-import numpy as np
 import pandas as pd
-import pyarrow as pa
-import pyarrow.parquet as pq
 import rich.console
-import rich.table
 import tyro
 
-from tinyprot.data import _pfam_stream, batch, data_source, properties
+from tinyprot.data import _pfam_stream, _prepare_common, batch, data_source, properties
 
 PFAM_HMM_DAT_URL: Final = _pfam_stream.PFAM_HMM_DAT_URL
 PFAM_FASTA_URL: Final = _pfam_stream.PFAM_FASTA_URL
@@ -37,21 +33,7 @@ parse_pfam_fasta_header = _pfam_stream.parse_pfam_fasta_header
 iter_pfam_fasta_records = _pfam_stream.iter_pfam_fasta_records
 select_top_pfam_families = _pfam_stream.select_top_pfam_families
 
-_PARALLEL_PROP_MIN_ROWS: Final = 2_000
-_PROP_CHUNK_SIZE: Final = 4_096
 _PARALLEL_FAMILY_MIN_COUNT: Final = 8
-_PARQUET_SCHEMA: Final = pa.schema(
-    [
-        ("accession", pa.string()),
-        ("sequence", pa.string()),
-        ("superkingdom_id", pa.int32()),
-        ("fold_family_id", pa.int32()),
-        ("cluster_id", pa.string()),
-        ("cluster_size", pa.int32()),
-        ("all_pfam_ids", pa.list_(pa.string())),
-        *[(name, pa.float32()) for name in properties.CONT_PROPERTY_NAMES],
-    ]
-)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -176,7 +158,7 @@ def _split_family_clusters(
         clusters,
         key=lambda cid: (
             -len(clusters[cid]),
-            _pfam_stream.hash_key(cfg.seed, f"{family.pfam_acc}:{cid}"),
+            _prepare_common.hash_key(cfg.seed, f"{family.pfam_acc}:{cid}"),
             cid,
         ),
     )
@@ -190,7 +172,7 @@ def _split_family_clusters(
         ordered[1:],
         key=lambda cid: (
             len(clusters[cid]),
-            _pfam_stream.hash_key(cfg.seed, f"{family.pfam_acc}:{cid}"),
+            _prepare_common.hash_key(cfg.seed, f"{family.pfam_acc}:{cid}"),
             cid,
         ),
     )
@@ -249,50 +231,6 @@ def _split_family_worker(
     return _split_family_clusters(family, fold_family_id=fold_family_id, cfg=cfg)
 
 
-def _compute_split_properties(
-    frame: pd.DataFrame,
-    *,
-    threads: int,
-    parallel_min_rows: int = _PARALLEL_PROP_MIN_ROWS,
-    chunk_size: int = _PROP_CHUNK_SIZE,
-) -> np.ndarray:
-    if frame.empty:
-        return np.empty((0, properties.NUM_CONT_PROPERTIES), dtype=np.float32)
-    seqs = frame["sequence"].astype(str).tolist()
-    if threads <= 1 or len(seqs) < parallel_min_rows:
-        return properties.compute_properties_chunk(seqs)
-    chunks = [tuple(seqs[i : i + chunk_size]) for i in range(0, len(seqs), chunk_size)]
-    mp_ctx = multiprocessing.get_context("spawn")
-    with concurrent.futures.ProcessPoolExecutor(max_workers=threads, mp_context=mp_ctx) as pool:
-        return np.concatenate(list(pool.map(properties.compute_properties_chunk, chunks)), axis=0)
-
-
-def _fit_property_stats(train_props: np.ndarray) -> properties.PropertyStats:
-    if train_props.shape[0] == 0:
-        raise ValueError("Cannot fit PropertyStats on an empty training split.")
-    return properties.PropertyStats(
-        mean=tuple(float(v) for v in train_props.mean(axis=0, dtype=np.float64).tolist()),
-        std=tuple(
-            float(v) if v > 0.0 else 1.0 for v in train_props.std(axis=0, dtype=np.float64).tolist()
-        ),
-    )
-
-
-def _write_split_parquet(frame: pd.DataFrame, raw_props: np.ndarray, path: pathlib.Path) -> None:
-    arrays: list[object] = [
-        frame["accession"].astype(str).tolist(),
-        frame["sequence"].astype(str).tolist(),
-        frame["superkingdom_id"].to_numpy(dtype=np.int32),
-        frame["fold_family_id"].to_numpy(dtype=np.int32),
-        frame["cluster_id"].astype(str).tolist(),
-        frame["cluster_size"].to_numpy(dtype=np.int32),
-        [list(pfams) for pfams in frame["all_pfam_ids"].tolist()],
-        *[raw_props[:, i].astype(np.float32) for i in range(properties.NUM_CONT_PROPERTIES)],
-    ]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.Table.from_arrays(arrays, schema=_PARQUET_SCHEMA), path)
-
-
 def _validate_config(cfg: PreparePfamConfig) -> None:
     if cfg.min_seq_len < 1 or cfg.min_seq_len > cfg.max_seq_len:
         raise ValueError(f"Invalid sequence length bounds: {cfg.min_seq_len}..{cfg.max_seq_len}.")
@@ -321,25 +259,9 @@ def _print_summary(
     selected: Sequence[SelectedFamily],
     output_dir: pathlib.Path,
 ) -> None:
-    table = rich.table.Table(title=f"Pfam-A Domain Dataset Summary ({output_dir})")
-    table.add_column("Split", style="bold")
-    table.add_column("Sequences", justify="right")
-    table.add_column("Families", justify="right")
-    table.add_column("Clusters", justify="right")
-    table.add_column("Length Range", justify="right")
-    for name, frame in split_frames:
-        if frame.empty:
-            table.add_row(name, "0", "0", "0", "-")
-        else:
-            lengths = [len(seq) for seq in frame["sequence"].astype(str).tolist()]
-            table.add_row(
-                name,
-                f"{len(frame):,}",
-                f"{frame['fold_family_id'].nunique():,}",
-                f"{frame['cluster_id'].nunique():,}",
-                f"{min(lengths)}..{max(lengths)}",
-            )
-    console.print(table)
+    _prepare_common.print_split_summary(
+        console, f"Pfam-A Domain Dataset Summary ({output_dir})", split_frames
+    )
     top_preview = ", ".join(f"{fam.pfam_acc} ({fam.total_valid_count:,})" for fam in selected[:5])
     console.print(f"Selected {len(selected)} globular Domain families. Top: {top_preview}")
 
@@ -393,26 +315,23 @@ def prepare_pfam_dataset(cfg: PreparePfamConfig) -> data_source.DatasetMetadata:
         val_rows.extend(v_rows)
         test_rows.extend(e_rows)
 
-    empty_cols = list(data_source.REQUIRED_PARQUET_COLUMNS)
-    split_frames = (
-        ("train", pd.DataFrame(train_rows) if train_rows else pd.DataFrame(columns=empty_cols)),
-        ("val", pd.DataFrame(val_rows) if val_rows else pd.DataFrame(columns=empty_cols)),
-        ("test", pd.DataFrame(test_rows) if test_rows else pd.DataFrame(columns=empty_cols)),
-    )
-    props = {
-        name: _compute_split_properties(frame, threads=cfg.threads) for name, frame in split_frames
-    }
-    metadata = data_source.DatasetMetadata(
-        property_stats=_fit_property_stats(props["train"]),
+    train_df = pd.DataFrame(train_rows) if train_rows else _prepare_common.empty_split_frame()
+    val_df = pd.DataFrame(val_rows) if val_rows else _prepare_common.empty_split_frame()
+    test_df = pd.DataFrame(test_rows) if test_rows else _prepare_common.empty_split_frame()
+    metadata = _prepare_common.write_prepared_dataset(
+        train_df,
+        val_df,
+        test_df,
         fold_families=tuple(fam.pfam_acc for fam in selected),
-        num_train=len(split_frames[0][1]),
-        num_val=len(split_frames[1][1]),
-        num_test=len(split_frames[2][1]),
+        output_dir=cfg.output_dir,
+        threads=cfg.threads,
     )
-    for name, frame in split_frames:
-        _write_split_parquet(frame, props[name], cfg.output_dir / f"{name}.parquet")
-    metadata.save_json(cfg.output_dir / "metadata.json")
-    _print_summary(console, split_frames, selected, cfg.output_dir)
+    _print_summary(
+        console,
+        (("train", train_df), ("val", val_df), ("test", test_df)),
+        selected,
+        cfg.output_dir,
+    )
     return metadata
 
 

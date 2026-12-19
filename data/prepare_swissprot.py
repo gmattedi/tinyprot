@@ -12,19 +12,17 @@ from typing import Final
 
 import numpy as np
 import pandas as pd
-import pyarrow as pa
-import pyarrow.parquet as pq
 import rich.console
 import tyro
 
 from tinyprot import config
 from tinyprot.data import (
+    _prepare_common,
     _swissprot_audit,
     _swissprot_clean,
     _swissprot_split,
     batch,
     data_source,
-    properties,
 )
 
 SWISSPROT_STREAM_URL: Final = _swissprot_clean.SWISSPROT_STREAM_URL
@@ -54,22 +52,10 @@ cluster_with_mmseqs = _swissprot_split.cluster_with_mmseqs
 build_splits = _swissprot_split.build_splits
 
 audit_split_leakage = _swissprot_audit.audit_split_leakage
-
-_PARQUET_SCHEMA: Final = pa.schema(
-    [
-        ("accession", pa.string()),
-        ("sequence", pa.string()),
-        ("superkingdom_id", pa.int32()),
-        ("fold_family_id", pa.int32()),
-        ("cluster_id", pa.string()),
-        ("cluster_size", pa.int32()),
-        ("all_pfam_ids", pa.list_(pa.string())),
-        *[(name, pa.float32()) for name in properties.CONT_PROPERTY_NAMES],
-    ]
-)
+fit_property_stats = _prepare_common.fit_property_stats
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class PrepareConfig:
     """CLI configuration for preparing Swiss-Prot Parquet splits."""
 
@@ -141,56 +127,22 @@ def assign_fold_family_id(
     return max(mapped_ids, default=data_source.FOLD_FAMILY_OTHER_ID)
 
 
-def _compute_split_properties(sequences: Sequence[str]) -> np.ndarray:
-    """Computes the six continuous properties for every sequence as float32."""
-    if not sequences:
-        return np.empty((0, properties.NUM_CONT_PROPERTIES), dtype=np.float32)
-    return np.stack([properties.compute_properties(seq) for seq in sequences], axis=0)
-
-
-def fit_property_stats(train_props: np.ndarray) -> properties.PropertyStats:
-    """Fits z-score normalization statistics strictly on training properties.
-
-    Any constant property (zero standard deviation) falls back to a standard
-    deviation of 1.0 so z-scoring maps it cleanly to 0.0.
-    """
-    if train_props.ndim != 2 or train_props.shape[1] != properties.NUM_CONT_PROPERTIES:  # noqa: PLR2004
-        raise ValueError(
-            f"Expected shape (N, {properties.NUM_CONT_PROPERTIES}), got {train_props.shape}."
-        )
-    if train_props.shape[0] == 0:
-        raise ValueError("Cannot fit PropertyStats on an empty training split.")
-
-    means = train_props.mean(axis=0, dtype=np.float64)
-    stds = train_props.std(axis=0, dtype=np.float64)
-    return properties.PropertyStats(
-        mean=tuple(float(val) for val in means.tolist()),
-        std=tuple(float(val) if val > 0.0 else 1.0 for val in stds.tolist()),
-    )
-
-
-def _write_split_parquet(
+def _with_fold_family_ids(
     frame: pd.DataFrame,
-    raw_props: np.ndarray,
     pfam_to_id: Mapping[str, int],
-    output_path: pathlib.Path,
-) -> None:
-    """Writes a finalized split table to Parquet with exact schema and dtypes."""
-    pfam_lists = [list(cell) for cell in frame["all_pfam_ids"].tolist()]
-    columns: dict[str, object] = {
-        "accession": [str(x) for x in frame["accession"].tolist()],
-        "sequence": [str(x) for x in frame["sequence"].tolist()],
-        "superkingdom_id": [int(x) for x in frame["superkingdom_id"].tolist()],
-        "fold_family_id": [assign_fold_family_id(pfams, pfam_to_id) for pfams in pfam_lists],
-        "cluster_id": [str(x) for x in frame["cluster_id"].tolist()],
-        "cluster_size": [int(x) for x in frame["cluster_size"].tolist()],
-        "all_pfam_ids": pfam_lists,
-    }
-    for col_idx, prop_name in enumerate(properties.CONT_PROPERTY_NAMES):
-        columns[prop_name] = raw_props[:, col_idx].astype(np.float32)
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.table(columns, schema=_PARQUET_SCHEMA), output_path)
+) -> pd.DataFrame:
+    """Returns a copy of a split frame with computed fold_family_id values."""
+    if frame.empty:
+        return _prepare_common.empty_split_frame()
+    out = frame.copy()
+    out["fold_family_id"] = np.array(
+        [
+            assign_fold_family_id(data_source.parse_pfam_list(cell), pfam_to_id)
+            for cell in frame["all_pfam_ids"].tolist()
+        ],
+        dtype=np.int32,
+    )
+    return out
 
 
 def finalize_and_write_splits(
@@ -198,6 +150,7 @@ def finalize_and_write_splits(
     output_dir: pathlib.Path,
     *,
     num_fold_families: int = DEFAULT_NUM_FOLD_FAMILIES,
+    threads: int = 1,
 ) -> data_source.DatasetMetadata:
     """Fits train-only metadata, computes properties, and writes split files.
 
@@ -206,41 +159,27 @@ def finalize_and_write_splits(
         output_dir: Directory where train.parquet, val.parquet, test.parquet,
             and metadata.json are written.
         num_fold_families: Maximum number of Top-K Pfam families to retain.
+        threads: Number of worker processes for continuous property computation.
 
     Returns:
         Saved dataset metadata instance.
     """
     fold_families = fit_fold_families(
-        [list(cell) for cell in splits.train["all_pfam_ids"].tolist()],
+        [data_source.parse_pfam_list(cell) for cell in splits.train["all_pfam_ids"].tolist()],
         [str(cid) for cid in splits.train["cluster_id"].tolist()],
         num_fold_families=num_fold_families,
     )
     pfam_to_id = {
         pfam_id: data_source.FOLD_FAMILY_OFFSET + idx for idx, pfam_id in enumerate(fold_families)
     }
-
-    split_frames = (("train", splits.train), ("val", splits.val), ("test", splits.test))
-    props_by_split = {
-        name: _compute_split_properties([str(seq) for seq in frame["sequence"].tolist()])
-        for name, frame in split_frames
-    }
-    property_stats = fit_property_stats(props_by_split["train"])
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    for name, frame in split_frames:
-        _write_split_parquet(
-            frame, props_by_split[name], pfam_to_id, output_dir / f"{name}.parquet"
-        )
-
-    metadata = data_source.DatasetMetadata(
-        property_stats=property_stats,
+    return _prepare_common.write_prepared_dataset(
+        _with_fold_family_ids(splits.train, pfam_to_id),
+        _with_fold_family_ids(splits.val, pfam_to_id),
+        _with_fold_family_ids(splits.test, pfam_to_id),
         fold_families=fold_families,
-        num_train=len(splits.train),
-        num_val=len(splits.val),
-        num_test=len(splits.test),
+        output_dir=output_dir,
+        threads=threads,
     )
-    metadata.save_json(output_dir / "metadata.json")
-    return metadata
 
 
 def _validate_prepare_config(cfg: PrepareConfig) -> None:
@@ -319,7 +258,7 @@ def prepare_swissprot(cfg: PrepareConfig) -> data_source.DatasetMetadata:
         )
 
     metadata = finalize_and_write_splits(
-        splits, cfg.output_dir, num_fold_families=cfg.num_fold_families
+        splits, cfg.output_dir, num_fold_families=cfg.num_fold_families, threads=cfg.threads
     )
     console.print(
         f"[bold green]Done![/bold green] Wrote train={metadata.num_train:,}, "

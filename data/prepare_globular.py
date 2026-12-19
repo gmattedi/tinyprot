@@ -6,23 +6,25 @@ across splits, and writes Parquet files alongside metadata.json.
 """
 
 from collections.abc import Iterable, Iterator, Sequence
-import concurrent.futures
 import dataclasses
-import hashlib
-import heapq
 import math
-import multiprocessing
 import pathlib
 from typing import Final
 
 import numpy as np
 import pandas as pd
-import pyarrow as pa
-import pyarrow.parquet as pq
 import rich.console
 import tyro
 
-from tinyprot.data import _swissprot_audit, _swissprot_split, batch, data_source, properties, vocab
+from tinyprot.data import (
+    _prepare_common,
+    _swissprot_audit,
+    _swissprot_split,
+    batch,
+    data_source,
+    properties,
+    vocab,
+)
 
 ESMATLAS_CLUST30_URL: Final = (
     "https://dl.fbaipublicfiles.com/esmatlas/v0/highquality_clust30/highquality_clust30.fasta"
@@ -36,21 +38,6 @@ DEFAULT_TEST_GLOBULAR: Final = 2_500
 DEFAULT_MAX_SWISSPROT_TRAIN: Final = 75_000
 DEFAULT_MAX_SWISSPROT_VAL: Final = 500
 DEFAULT_MAX_SWISSPROT_TEST: Final = 500
-
-_PARALLEL_PROP_MIN_ROWS: Final = 2_000
-_PROP_CHUNK_SIZE: Final = 4_096
-_PARQUET_SCHEMA: Final = pa.schema(
-    [
-        ("accession", pa.string()),
-        ("sequence", pa.string()),
-        ("superkingdom_id", pa.int32()),
-        ("fold_family_id", pa.int32()),
-        ("cluster_id", pa.string()),
-        ("cluster_size", pa.int32()),
-        ("all_pfam_ids", pa.list_(pa.string())),
-        *[(name, pa.float32()) for name in properties.CONT_PROPERTY_NAMES],
-    ]
-)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -78,11 +65,6 @@ class PrepareGlobularConfig:
     threads: int = 4
     http_timeout_s: float = 600.0
     seed: int = 0
-
-
-def _hash_key(seed: int, text: str) -> int:
-    digest = hashlib.blake2b(f"{seed}:{text}".encode(), digest_size=8).digest()
-    return int.from_bytes(digest, byteorder="big", signed=False)
 
 
 def iter_fasta_records(lines: Iterable[str]) -> Iterator[tuple[str, str]]:
@@ -118,24 +100,6 @@ def _iter_fasta_source(cfg: PrepareGlobularConfig) -> Iterator[tuple[str, str]]:
         yield from iter_fasta_records(resp.iter_lines())
 
 
-def _update_reservoir(
-    heap: list[tuple[int, str]],
-    in_heap_acc: dict[str, str],
-    candidate: tuple[int, str, str],
-    total_target: int,
-) -> None:
-    neg_key, acc, seq = candidate
-    if seq in in_heap_acc:
-        in_heap_acc[seq] = min(in_heap_acc[seq], acc)
-    elif len(heap) < total_target:
-        heapq.heappush(heap, (neg_key, seq))
-        in_heap_acc[seq] = acc
-    elif neg_key > heap[0][0]:
-        _, evicted = heapq.heapreplace(heap, (neg_key, seq))
-        del in_heap_acc[evicted]
-        in_heap_acc[seq] = acc
-
-
 def sample_globular_fasta(
     records: Iterable[tuple[str, str]],
     *,
@@ -155,28 +119,19 @@ def sample_globular_fasta(
         acc, seq = raw_acc.strip(), raw_seq.strip().upper()
         if not acc or not (min_seq_len <= len(seq) <= max_seq_len):
             continue
-        neg_key = -_hash_key(seed, seq)
+        neg_key = -_prepare_common.hash_key(seed, seq)
         if len(heap) == total_target and neg_key < heap[0][0]:
             continue
         if vocab.is_canonical_sequence(seq):
-            _update_reservoir(heap, in_heap_acc, (neg_key, acc, seq), total_target)
-    return tuple(
-        (in_heap_acc[seq], seq)
-        for _, seq in sorted(heap, key=lambda entry: (-entry[0], in_heap_acc[entry[1]]))
-    )
-
-
-def _normalize_pfam_list(raw: object) -> tuple[str, ...]:
-    if isinstance(raw, str):
-        return tuple(p.strip() for p in raw.split(";") if p.strip())
-    items = raw.tolist() if isinstance(raw, np.ndarray) else raw
-    if isinstance(items, (list, tuple)):
-        return tuple(s for item in items if item is not None and (s := str(item).strip()))
-    return ()
-
-
-def _empty_split_frame() -> pd.DataFrame:
-    return pd.DataFrame(columns=list(data_source.REQUIRED_PARQUET_COLUMNS))
+            _prepare_common.update_minhash_reservoir(
+                heap,
+                in_heap_acc,
+                neg_key=neg_key,
+                acc=acc,
+                seq=seq,
+                capacity=total_target,
+            )
+    return _prepare_common.sorted_minhash_records(heap, in_heap_acc)
 
 
 def _require_dataframe(obj: object) -> pd.DataFrame:
@@ -197,7 +152,7 @@ def load_swissprot_pfam_split(
     if max_rows < 0:
         raise ValueError(f"max_rows must be >= 0, got {max_rows}.")
     if max_rows == 0:
-        return _empty_split_frame()
+        return _prepare_common.empty_split_frame()
     frame = pd.read_parquet(parquet_path)
     missing = [col for col in data_source.REQUIRED_PARQUET_COLUMNS if col not in frame.columns]
     if missing:
@@ -207,7 +162,7 @@ def load_swissprot_pfam_split(
     if all(col in frame.columns for col in properties.CONT_PROPERTY_NAMES):
         keep_cols.extend(properties.CONT_PROPERTY_NAMES)
     seqs = [str(s).strip().upper() for s in frame["sequence"].tolist()]
-    pfams = [list(_normalize_pfam_list(x)) for x in frame["all_pfam_ids"].tolist()]
+    pfams = [list(data_source.parse_pfam_list(x)) for x in frame["all_pfam_ids"].tolist()]
     valid = [
         bool(pf) and min_seq_len <= len(s) <= max_seq_len and vocab.is_canonical_sequence(s)
         for s, pf in zip(seqs, pfams, strict=True)
@@ -216,14 +171,14 @@ def load_swissprot_pfam_split(
     frame["all_pfam_ids"] = pfams
     filtered = frame.loc[valid, keep_cols]
     if filtered.empty:
-        return _empty_split_frame()
+        return _prepare_common.empty_split_frame()
     accs = filtered["accession"].astype(str).tolist()
     fids = filtered["fold_family_id"].astype(int).tolist()
     order = sorted(
         range(len(filtered)),
         key=lambda i: (
             0 if fids[i] >= data_source.FOLD_FAMILY_OFFSET else 1,
-            _hash_key(seed, accs[i]),
+            _prepare_common.hash_key(seed, accs[i]),
             accs[i],
         ),
     )
@@ -232,7 +187,7 @@ def load_swissprot_pfam_split(
 
 def _globular_rows_to_frame(records: Sequence[tuple[str, str]]) -> pd.DataFrame:
     if not records:
-        return _empty_split_frame()
+        return _prepare_common.empty_split_frame()
     accs, count = [acc for acc, _ in records], len(records)
     return pd.DataFrame(
         {
@@ -252,70 +207,13 @@ def _combine_and_dedupe(
 ) -> pd.DataFrame:
     frames = [f for f in (swissprot_frame, globular_frame) if not f.empty]
     if not frames:
-        return _empty_split_frame()
+        return _prepare_common.empty_split_frame()
     combined = frames[0] if len(frames) == 1 else pd.concat(frames, ignore_index=True)
     if excluded:
         combined = combined.loc[~combined["sequence"].isin(excluded)]
     return _require_dataframe(
         combined.drop_duplicates(subset=["sequence"], keep="first").reset_index(drop=True)
     )
-
-
-def _ensure_properties(
-    frame: pd.DataFrame,
-    *,
-    threads: int,
-    parallel_min_rows: int = _PARALLEL_PROP_MIN_ROWS,
-    chunk_size: int = _PROP_CHUNK_SIZE,
-) -> np.ndarray:
-    if frame.empty:
-        return np.empty((0, properties.NUM_CONT_PROPERTIES), dtype=np.float32)
-    seqs = frame["sequence"].astype(str).tolist()
-    props = (
-        frame[list(properties.CONT_PROPERTY_NAMES)].to_numpy(dtype=np.float32, copy=True)
-        if all(col in frame.columns for col in properties.CONT_PROPERTY_NAMES)
-        else np.full((len(seqs), properties.NUM_CONT_PROPERTIES), np.nan, dtype=np.float32)
-    )
-    missing = np.flatnonzero(~np.all(np.isfinite(props), axis=1))
-    if missing.size == 0:
-        return props
-    target = [seqs[int(i)] for i in missing.tolist()]
-    if threads <= 1 or len(target) < parallel_min_rows:
-        props[missing] = properties.compute_properties_chunk(target)
-    else:
-        chunks = [tuple(target[i : i + chunk_size]) for i in range(0, len(target), chunk_size)]
-        mp_ctx = multiprocessing.get_context("spawn")
-        with concurrent.futures.ProcessPoolExecutor(max_workers=threads, mp_context=mp_ctx) as pool:
-            props[missing] = np.concatenate(
-                list(pool.map(properties.compute_properties_chunk, chunks)), axis=0
-            )
-    return props
-
-
-def _fit_property_stats(train_props: np.ndarray) -> properties.PropertyStats:
-    if train_props.shape[0] == 0:
-        raise ValueError("Cannot fit PropertyStats on an empty training split.")
-    return properties.PropertyStats(
-        mean=tuple(float(v) for v in train_props.mean(axis=0, dtype=np.float64).tolist()),
-        std=tuple(
-            float(v) if v > 0.0 else 1.0 for v in train_props.std(axis=0, dtype=np.float64).tolist()
-        ),
-    )
-
-
-def _write_split_parquet(frame: pd.DataFrame, raw_props: np.ndarray, path: pathlib.Path) -> None:
-    arrays: list[object] = [
-        frame["accession"].astype(str).tolist(),
-        frame["sequence"].astype(str).tolist(),
-        frame["superkingdom_id"].to_numpy(dtype=np.int32),
-        frame["fold_family_id"].to_numpy(dtype=np.int32),
-        frame["cluster_id"].astype(str).tolist(),
-        frame["cluster_size"].to_numpy(dtype=np.int32),
-        [list(_normalize_pfam_list(x)) for x in frame["all_pfam_ids"].tolist()],
-        *[raw_props[:, i].astype(np.float32) for i in range(properties.NUM_CONT_PROPERTIES)],
-    ]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.Table.from_arrays(arrays, schema=_PARQUET_SCHEMA), path)
 
 
 def _validate_config(cfg: PrepareGlobularConfig) -> None:
@@ -334,7 +232,8 @@ def _load_swissprot_mix(
     cfg: PrepareGlobularConfig,
 ) -> tuple[tuple[str, ...], tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]]:
     if cfg.swissprot_dir is None:
-        return (), (_empty_split_frame(), _empty_split_frame(), _empty_split_frame())
+        empty = _prepare_common.empty_split_frame
+        return (), (empty(), empty(), empty())
     sp = cfg.swissprot_dir
     fams = data_source.DatasetMetadata.load_json(sp / "metadata.json").fold_families
     kw = {"min_seq_len": cfg.min_seq_len, "max_seq_len": cfg.max_seq_len, "seed": cfg.seed}
@@ -378,20 +277,16 @@ def prepare_globular_dataset(cfg: PrepareGlobularConfig) -> data_source.DatasetM
         )
 
     split_frames = (("train", splits.train), ("val", splits.val), ("test", splits.test))
-    props = {name: _ensure_properties(frame, threads=cfg.threads) for name, frame in split_frames}
-    metadata = data_source.DatasetMetadata(
-        property_stats=_fit_property_stats(props["train"]),
+    metadata = _prepare_common.write_prepared_dataset(
+        splits.train,
+        splits.val,
+        splits.test,
         fold_families=fold_families,
-        num_train=len(splits.train),
-        num_val=len(splits.val),
-        num_test=len(splits.test),
+        output_dir=cfg.output_dir,
+        threads=cfg.threads,
     )
-    for name, frame in split_frames:
-        _write_split_parquet(frame, props[name], cfg.output_dir / f"{name}.parquet")
-    metadata.save_json(cfg.output_dir / "metadata.json")
-    console.print(
-        f"[bold green]Done![/bold green] train={metadata.num_train:,}, val={metadata.num_val:,}, "
-        f"test={metadata.num_test:,}, pfams={len(metadata.fold_families)} -> {cfg.output_dir}"
+    _prepare_common.print_split_summary(
+        console, f"Globular Dataset Summary ({cfg.output_dir})", split_frames
     )
     return metadata
 

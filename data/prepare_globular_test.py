@@ -95,6 +95,25 @@ def test_sample_globular_fasta_filtering_reproducibility_and_dedup():
     assert acc_by_seq[unique_seqs[0]] == "MGYP000"
 
 
+def _sp_row(
+    accession: str,
+    sequence: str,
+    *,
+    superkingdom_id: int = 1,
+    all_pfam_ids: list[str] | None = None,
+    cluster_id: str | None = None,
+    cluster_size: int = 1,
+) -> dict[str, object]:
+    return {
+        "accession": accession,
+        "sequence": sequence,
+        "superkingdom_id": superkingdom_id,
+        "all_pfam_ids": list(all_pfam_ids) if all_pfam_ids is not None else [],
+        "cluster_id": cluster_id if cluster_id is not None else accession,
+        "cluster_size": cluster_size,
+    }
+
+
 def _write_synthetic_swissprot_dir(
     sp_dir: pathlib.Path,
     *,
@@ -104,107 +123,50 @@ def _write_synthetic_swissprot_dir(
 ) -> data_source.DatasetMetadata:
     rng = np.random.default_rng(123)
     train_rows = [
-        {
-            "accession": "P_TOP_1",
-            "sequence": _random_seq(rng, 70),
-            "superkingdom_id": 1,
-            "all_pfam_ids": ["PF00010"],
-            "cluster_id": "C_TOP_1",
-            "cluster_size": 4,
-        },
-        {
-            "accession": "P_TOP_2",
-            "sequence": shared_train_seq,
-            "superkingdom_id": 3,
-            "all_pfam_ids": ["PF00010", "PF00020"],
-            "cluster_id": "C_TOP_2",
-            "cluster_size": 2,
-        },
-        {
-            "accession": "P_TOP_3",
-            "sequence": shared_train_in_val_seq,
-            "superkingdom_id": 2,
-            "all_pfam_ids": ["PF00020"],
-            "cluster_id": "C_TOP_3",
-            "cluster_size": 1,
-        },
-        {
-            "accession": "P_OTHER_1",
-            "sequence": _random_seq(rng, 80),
-            "superkingdom_id": 1,
-            "all_pfam_ids": ["PF99999"],
-            "cluster_id": "C_OTHER_1",
-            "cluster_size": 3,
-        },
-        {
-            "accession": "P_NO_PFAM",
-            "sequence": _random_seq(rng, 90),
-            "superkingdom_id": 1,
-            "all_pfam_ids": [],
-            "cluster_id": "C_NO_PFAM",
-            "cluster_size": 1,
-        },
-        {
-            "accession": "P_TOO_SHORT",
-            "sequence": _random_seq(rng, 40),
-            "superkingdom_id": 1,
-            "all_pfam_ids": ["PF00010"],
-            "cluster_id": "C_SHORT",
-            "cluster_size": 1,
-        },
+        _sp_row(
+            "P_TOP_1",
+            _random_seq(rng, 70),
+            all_pfam_ids=["PF00010"],
+            cluster_id="C_TOP_1",
+            cluster_size=4,
+        ),
+        _sp_row(
+            "P_TOP_2",
+            shared_train_seq,
+            superkingdom_id=3,
+            all_pfam_ids=["PF00010", "PF00020"],
+            cluster_id="C_TOP_2",
+            cluster_size=2,
+        ),
+        _sp_row(
+            "P_TOP_3",
+            shared_train_in_val_seq,
+            superkingdom_id=2,
+            all_pfam_ids=["PF00020"],
+            cluster_id="C_TOP_3",
+        ),
+        _sp_row(
+            "P_OTHER_1",
+            _random_seq(rng, 80),
+            all_pfam_ids=["PF99999"],
+            cluster_id="C_OTHER_1",
+            cluster_size=3,
+        ),
+        _sp_row("P_NO_PFAM", _random_seq(rng, 90), cluster_id="C_NO_PFAM"),
+        _sp_row(
+            "P_TOO_SHORT", _random_seq(rng, 40), all_pfam_ids=["PF00010"], cluster_id="C_SHORT"
+        ),
     ]
     # Extreme outlier sequences in val/test to verify train-only PropertyStats.
     val_rows = [
-        {
-            "accession": "V_TOP_1",
-            "sequence": "K" * 120,
-            "superkingdom_id": 3,
-            "all_pfam_ids": ["PF00010"],
-            "cluster_id": "V_TOP_1",
-            "cluster_size": 1,
-        },
-        {
-            "accession": "V_DUP_TRAIN",
-            "sequence": shared_train_in_val_seq,
-            "superkingdom_id": 1,
-            "all_pfam_ids": ["PF00020"],
-            "cluster_id": "V_DUP_TRAIN",
-            "cluster_size": 1,
-        },
-        {
-            "accession": "V_SHARED_TEST",
-            "sequence": shared_val_seq,
-            "superkingdom_id": 1,
-            "all_pfam_ids": ["PF00020"],
-            "cluster_id": "V_SHARED_TEST",
-            "cluster_size": 1,
-        },
-        {
-            "accession": "V_OTHER",
-            "sequence": _random_seq(rng, 65),
-            "superkingdom_id": 1,
-            "all_pfam_ids": ["PF99999"],
-            "cluster_id": "V_OTHER",
-            "cluster_size": 1,
-        },
+        _sp_row("V_TOP_1", "K" * 120, superkingdom_id=3, all_pfam_ids=["PF00010"]),
+        _sp_row("V_DUP_TRAIN", shared_train_in_val_seq, all_pfam_ids=["PF00020"]),
+        _sp_row("V_SHARED_TEST", shared_val_seq, all_pfam_ids=["PF00020"]),
+        _sp_row("V_OTHER", _random_seq(rng, 65), all_pfam_ids=["PF99999"]),
     ]
     test_rows = [
-        {
-            "accession": "E_TOP_1",
-            "sequence": "D" * 130,
-            "superkingdom_id": 2,
-            "all_pfam_ids": ["PF00020"],
-            "cluster_id": "E_TOP_1",
-            "cluster_size": 1,
-        },
-        {
-            "accession": "E_DUP_VAL",
-            "sequence": shared_val_seq,
-            "superkingdom_id": 1,
-            "all_pfam_ids": ["PF00020"],
-            "cluster_id": "E_DUP_VAL",
-            "cluster_size": 1,
-        },
+        _sp_row("E_TOP_1", "D" * 130, superkingdom_id=2, all_pfam_ids=["PF00020"]),
+        _sp_row("E_DUP_VAL", shared_val_seq, all_pfam_ids=["PF00020"]),
     ]
     splits = prepare_swissprot.SplitTables(
         train=pd.DataFrame(train_rows),
@@ -366,15 +328,3 @@ def test_prepare_globular_dataset_validates_config_fail_fast(
     )
     with pytest.raises(ValueError, match=match):
         prepare_globular.prepare_globular_dataset(cfg)
-
-
-def test_ensure_properties_spawn_pool_matches_single_thread():
-    rng = np.random.default_rng(77)
-    frame = pd.DataFrame({"sequence": [_random_seq(rng, 55 + i) for i in range(16)]})
-    single = prepare_globular._ensure_properties(frame, threads=1)
-    parallel = prepare_globular._ensure_properties(
-        frame, threads=2, parallel_min_rows=4, chunk_size=5
-    )
-    assert parallel.dtype == np.float32
-    assert parallel.shape == (16, properties.NUM_CONT_PROPERTIES)
-    assert np.array_equal(parallel, single)

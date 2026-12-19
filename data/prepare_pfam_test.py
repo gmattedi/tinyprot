@@ -90,18 +90,8 @@ def _write_synthetic_pfam_files(
     rng = np.random.default_rng(101)
     hmm_blocks = [
         "# STOCKHOLM 1.0",
-        "#=GF ID   Membrane_bad",
-        "#=GF AC   PF99001.1",
-        "#=GF DE   Transmembrane channel domain",
-        "#=GF TP   Domain",
-        "#=GF ML   120",
-        "//",
-        "#=GF ID   Family_bad",
-        "#=GF AC   PF99002.1",
-        "#=GF DE   Globular enzyme",
-        "#=GF TP   Family",
-        "#=GF ML   120",
-        "//",
+        *_hmm_block("Membrane_bad", "PF99001.1", "Transmembrane channel domain", "Domain", "120"),
+        *_hmm_block("Family_bad", "PF99002.1", "Globular enzyme", "Family", "120"),
     ]
     fasta_lines = [
         f">MEMB1/1-70 M1.1 PF99001.1;Membrane_bad;\n{_random_seq(rng, 70)}\n",
@@ -112,14 +102,13 @@ def _write_synthetic_pfam_files(
     for fam_idx in range(num_eligible_families):
         pfam_acc = f"PF{10000 + fam_idx:05d}"
         hmm_blocks.extend(
-            [
-                f"#=GF ID   Glob_{fam_idx}",
-                f"#=GF AC   {pfam_acc}.3",
-                f"#=GF DE   Globular fold domain {fam_idx}",
-                "#=GF TP   Domain",
-                f"#=GF ML   {80 + fam_idx * 5}",
-                "//",
-            ]
+            _hmm_block(
+                f"Glob_{fam_idx}",
+                f"{pfam_acc}.3",
+                f"Globular fold domain {fam_idx}",
+                "Domain",
+                str(80 + fam_idx * 5),
+            )
         )
         # Create distinct clusters (1 large + several small) so train/val/test all populate cleanly.
         num_clusters = 8 + fam_idx
@@ -337,15 +326,6 @@ def test_prepare_pfam_single_cluster_and_empty_eval_splits(tmp_path: pathlib.Pat
 
 
 def test_spawn_multiprocessing_matches_single_thread(tmp_path: pathlib.Path):
-    rng = np.random.default_rng(77)
-    frame = pd.DataFrame({"sequence": [_random_seq(rng, 55 + i) for i in range(16)]})
-    single_props = prepare_pfam._compute_split_properties(frame, threads=1)
-    parallel_props = prepare_pfam._compute_split_properties(
-        frame, threads=2, parallel_min_rows=4, chunk_size=5
-    )
-    assert parallel_props.dtype == np.float32
-    assert np.array_equal(parallel_props, single_props)
-
     hmm_path, fasta_path = _write_synthetic_pfam_files(
         tmp_path, num_eligible_families=8, use_gzip=False
     )

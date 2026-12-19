@@ -94,7 +94,7 @@ def _is_missing_scalar(value: object) -> bool:
     return isinstance(value, (float, np.floating)) and bool(np.isnan(value))
 
 
-def _parse_pfam_list(raw: object) -> tuple[str, ...]:
+def parse_pfam_list(raw: object) -> tuple[str, ...]:
     """Normalizes a Parquet Pfam list cell into stripped strings."""
     if _is_missing_scalar(raw):
         return ()
@@ -132,7 +132,7 @@ class ProteinDataset:
         self.sequences: tuple[str, ...] = tuple(str(x) for x in frame["sequence"].tolist())
         self.cluster_ids: tuple[str, ...] = tuple(str(x) for x in frame["cluster_id"].tolist())
         self.all_pfam_ids: tuple[tuple[str, ...], ...] = tuple(
-            _parse_pfam_list(cell) for cell in frame["all_pfam_ids"].tolist()
+            parse_pfam_list(cell) for cell in frame["all_pfam_ids"].tolist()
         )
 
         self.cluster_sizes: np.ndarray = frame["cluster_size"].to_numpy(dtype=np.int32)

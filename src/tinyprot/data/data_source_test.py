@@ -300,4 +300,4 @@ def test_bucket_iterator_validation(
     ),
 )
 def test_parse_pfam_list_handles_missing_values(raw: object, expected: tuple[str, ...]):
-    assert data_source._parse_pfam_list(raw) == expected
+    assert data_source.parse_pfam_list(raw) == expected
