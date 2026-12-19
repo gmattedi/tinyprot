@@ -14,6 +14,7 @@ from tinyprot import config as config_lib
 from tinyprot.data import batch as batch_lib
 from tinyprot.data import prompts as prompts_lib
 from tinyprot.data import properties, vocab
+from tinyprot.diffusion import _sampling_steps as sampling_steps
 from tinyprot.diffusion import losses, masking, sampling
 from tinyprot.model import _test_utils as model_test_utils
 from tinyprot.model import denoiser as denoiser_lib
@@ -231,7 +232,7 @@ def test_remdm_step_remasks_lowest_stored_conf_and_updates_from_masked():
         sampler: config_lib.SamplerType = _ST.REMDM,
     ) -> tuple[jax.Array, jax.Array]:
         t_v, s_v = jnp.float32(t_s[0]), jnp.float32(t_s[1])
-        return sampling._remdm_step(
+        return sampling_steps.remdm_step(
             jax.random.PRNGKey(seed),
             tok,
             conf,
@@ -297,7 +298,7 @@ def test_maxprob_conf_step_schedule_top_k_and_forward_only():
     def run(
         seed: int, tok: jax.Array, raw: jax.Array, t_s: tuple[float, float], scale: float = 0.0
     ) -> np.ndarray:
-        out = sampling._maxprob_conf_step(
+        out = sampling_steps.maxprob_conf_step(
             jax.random.PRNGKey(seed),
             tok,
             samp_lp,
@@ -324,8 +325,14 @@ def test_maxprob_conf_step_schedule_top_k_and_forward_only():
         vocab.PAD_ID,
     ]
 
+    # k_unmask == 0 (both exact target_masked == m_cur and clipped target_masked > m_cur) is a
+    # strict no-op, even with Gumbel jitter enabled (never unmasks or remasks).
+    next_tok = jnp.asarray(next_np[None, :])
+    assert np.array_equal(run(0, next_tok, raw_lp, (0.4, 0.35), scale=0.0), next_np)
+    assert np.array_equal(run(0, next_tok, raw_lp, (0.7, 0.6), scale=1.0), next_np)
+
     # Final step (s == 0.0) unmasks remaining masked free positions without modifying prior tokens.
-    final_np = run(1, jnp.asarray(next_np[None, :]), raw_lp, (0.1, 0.0))
+    final_np = run(1, next_tok, raw_lp, (0.1, 0.0))
     assert final_np.tolist() == [vocab.BOS_ID, 0, 1, 10, 11, 13, 12, vocab.EOS_ID, vocab.PAD_ID]
 
     # Annealed Gumbel jitter (scale > 0) varies unmask selection across seeds on tied raw scores.
@@ -359,7 +366,7 @@ def test_remdm_probs_parity_and_small_t_stability(
     no_remask: bool,
 ):
     noise_cfg = config_lib.NoiseConfig(schedule=schedule_type, eps=1e-3)
-    p_unmask, sigma_t = sampling._remdm_probs(
+    p_unmask, sigma_t = sampling_steps.remdm_probs(
         jnp.float32(t_val), jnp.float32(s_val), noise_cfg, remask_rate, no_remask=no_remask
     )
     one_minus_eps = 1.0 - noise_cfg.eps

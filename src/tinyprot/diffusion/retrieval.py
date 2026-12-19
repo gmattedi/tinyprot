@@ -86,7 +86,7 @@ def _require_optional_dep[T](module: T | None, name: str, purpose: str) -> T:
     if module is None:
         raise ImportError(
             f"{name} is required for {purpose}. "
-            "Install optional eval dependencies with `uv sync --extra eval`."
+            "Install optional eval dependencies with 'uv sync --extra eval'."
         )
     return module
 
