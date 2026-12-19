@@ -16,8 +16,7 @@ from tinyprot import config as config_lib
 from tinyprot.data import data_source
 from tinyprot.diffusion import losses as losses_lib
 from tinyprot.model import denoiser as denoiser_lib
-from tinyprot.training import _test_utils as test_utils
-from tinyprot.training import checkpoint, selection, train
+from tinyprot.training import checkpoint, selection, test_utils, train
 
 # Mix lengths across bucket 16 (<=14 AAs) and bucket 32 (15..30 AAs).
 _MIXED_BUCKET_SEQS: Final = (

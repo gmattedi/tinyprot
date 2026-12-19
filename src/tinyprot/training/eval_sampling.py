@@ -14,7 +14,7 @@ from tinyprot.data import batch as batch_lib
 from tinyprot.data import data_source, vocab
 from tinyprot.data import prompts as prompts_lib
 from tinyprot.diffusion import metrics, retrieval, sampling
-from tinyprot.training import _eval_likelihood as likelihood
+from tinyprot.training import eval_likelihood as likelihood
 
 _TEST_INPAINT_SAMPLE_FRAC: Final = 0.30
 _FIDELITY_KEY_PREFIXES: Final = ("r2_", "pearson_", "mae_")
@@ -218,6 +218,7 @@ def evaluate_family_retrieval(
         return immutabledict.immutabledict()
 
     num_cont = ctx.denoiser.config.featurizer.num_cont_props
+    has_superkingdom = ctx.denoiser.config.featurizer.num_superkingdoms > 0
     seed = int(jax.random.bits(jax.random.fold_in(rng, 0), dtype=jnp.uint32))
     np_rng = np.random.default_rng(seed)
     train_fam_ids = train_dataset.cond_cat[:, 1]
@@ -231,7 +232,7 @@ def evaluate_family_retrieval(
     cond_cat = np.zeros((total, 2), dtype=np.int32)
     family_prompts: list[prompts_lib.PromptSpec] = []
     target_pfams: list[str | None] = []
-    target_superkingdoms: list[int | None] = []
+    target_superkingdoms: list[int | None] | None = [] if has_superkingdom else None
 
     row = 0
     for fam_idx, pfam_id in enumerate(metadata.fold_families):
@@ -250,13 +251,14 @@ def evaluate_family_retrieval(
         )
         for ref_i in chosen.tolist():
             seq_len = min(len(source_ds.sequences[ref_i]), ctx.max_aa_len)
-            sk_id = int(source_ds.cond_cat[ref_i, 0])
+            sk_id = int(source_ds.cond_cat[ref_i, 0]) if has_superkingdom else 0
             family_prompts.append(prompts_lib.de_novo_prompt(seq_len, max_seq_len=ctx.max_aa_len))
             cond_cont[row, 0] = (np.float32(math.log(seq_len)) - mean_log_len) / std_log_len
             cond_mask[row, 0] = True
             cond_cat[row] = (sk_id, fam_id)
             target_pfams.append(pfam_id)
-            target_superkingdoms.append(sk_id if sk_id > 0 else None)
+            if target_superkingdoms is not None:
+                target_superkingdoms.append(sk_id if sk_id > 0 else None)
             row += 1
 
     generated = _sample_prompts_batched(

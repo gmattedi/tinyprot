@@ -11,7 +11,7 @@ import pytest
 
 from tinyprot import config as config_lib
 from tinyprot.data import batch, vocab
-from tinyprot.model import _test_utils, denoiser
+from tinyprot.model import denoiser, test_utils
 
 
 def _tiny_config(
@@ -97,7 +97,7 @@ def test_denoiser_pad_invariance_mutated_tokens_and_bucket_length():
 
     variables = denoiser.init_batch(model, jax.random.PRNGKey(1), batch16, t)
     active_vars = {
-        "params": _test_utils.perturb_zero_leaves(variables["params"], jax.random.PRNGKey(2))
+        "params": test_utils.perturb_zero_leaves(variables["params"], jax.random.PRNGKey(2))
     }
 
     logits16 = denoiser.forward_batch(model, active_vars, batch16, t)
@@ -133,7 +133,7 @@ def test_denoiser_cfg_null_vs_zero_separation_and_training_flag():
 
     variables = denoiser.init_batch(model, jax.random.PRNGKey(3), zero_obs, t)
     active_vars = {
-        "params": _test_utils.perturb_zero_leaves(variables["params"], jax.random.PRNGKey(4))
+        "params": test_utils.perturb_zero_leaves(variables["params"], jax.random.PRNGKey(4))
     }
 
     logits_zero = denoiser.forward_batch(model, active_vars, zero_obs, t)
@@ -167,7 +167,7 @@ def test_denoiser_bf16_active_blocks_and_gradients():
     t = jnp.array([0.25, 0.75], dtype=jnp.float32)
 
     variables = denoiser.init_batch(model, jax.random.PRNGKey(20), protein_batch, t)
-    active_params = _test_utils.perturb_zero_leaves(variables["params"], jax.random.PRNGKey(21))
+    active_params = test_utils.perturb_zero_leaves(variables["params"], jax.random.PRNGKey(21))
 
     loss, grads = jax.jit(
         jax.value_and_grad(lambda p: _residue_nll_loss(model, p, protein_batch, t))
@@ -229,7 +229,7 @@ def test_denoiser_v2_regularization_zero_new_params_and_stochastic_train(*, rema
     assert reg_count == plain_count
 
     active_vars = {
-        "params": _test_utils.perturb_zero_leaves(vars_reg["params"], jax.random.PRNGKey(71))
+        "params": test_utils.perturb_zero_leaves(vars_reg["params"], jax.random.PRNGKey(71))
     }
 
     # Eval mode is deterministic and never requests a dropout RNG.

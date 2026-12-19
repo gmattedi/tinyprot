@@ -73,12 +73,24 @@ uv run python deploy/submit_vertex.py --mode smoke --region "${GCP_REGION}"
 
 ## 5. Full GPU Training
 
-Launch a 35k-step training run (`batch_size=256`, `eval_every=2500`, `checkpoint_every=2500`, `timeout_s=21600`; typical runtime ~3–3.5h on A100):
+Launch a training run with `--preset swissprot` (default, 35k steps, `max_seq_len=512`) or `--preset pfam256` (Pfam-256 domain preset: `tinyprot/data_v04`, 80k steps, `buckets=(128, 256)`, `num_superkingdoms=0`, no remat, tuned regularization & LR):
 
 ```bash
+# Default Swiss-Prot preset (35k steps; ~3–3.5h on Spot A100)
 uv run python deploy/submit_vertex.py --mode train --run-name tinyprot-base --region "${GCP_REGION}" --dry-run
 uv run python deploy/submit_vertex.py --mode train --run-name tinyprot-base --region "${GCP_REGION}"
+
+# Pfam-256 domain preset (v0.4 defaults; works with --mode smoke, train, or eval)
+uv run python deploy/submit_vertex.py --preset pfam256 --mode train --run-name tinyprot-pfam256 --region "${GCP_REGION}" --dry-run
+uv run python deploy/submit_vertex.py --preset pfam256 --mode train --run-name tinyprot-pfam256 --region "${GCP_REGION}"
 ```
+
+Dataset presets:
+
+| Preset (`--preset`) | Default Data Prefix | Training Profile | Eval Profile |
+| :--- | :--- | :--- | :--- |
+| `swissprot` *(default)* | `tinyprot/data` | 35k steps, eval/ckpt every 2.5k, full `RunConfig` defaults | Default `EvalConfig` |
+| `pfam256` | `tinyprot/data_v04` | 80k steps, eval/ckpt every 5k, `buckets=128 256`, `50–254` aa, `num_superkingdoms=0`, `--no-remat`, `lr=4e-4` (`warmup=2000`, `min_lr=2e-5`, `wd=0.03`) | `buckets=128 256`, `50–254` aa, `MAXPROB_CONF`, `temperature=0.80` |
 
 GPU presets:
 

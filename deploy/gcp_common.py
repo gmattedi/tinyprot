@@ -1,6 +1,8 @@
 """Shared GCP project, region, bucket, and gcloud CLI helpers for deploy scripts."""
 
+from collections.abc import Mapping
 import dataclasses
+import json
 import os
 import re
 import shutil
@@ -87,3 +89,40 @@ def resolve_gcp_context(
     resolved_region = validate_single_region(region)
     resolved_bucket = resolve_bucket(bucket, resolved_project)
     return GcpContext(project=resolved_project, region=resolved_region, bucket=resolved_bucket)
+
+
+def _format_yaml_scalar(value: object) -> str:
+    """Formats a primitive Python value as a valid YAML 1.2 scalar."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return json.dumps(str(value))
+
+
+def dump_yaml(data: object, *, indent: int = 0) -> str:
+    """Serializes nested dicts/lists/primitives to clean YAML without external deps."""
+    prefix = " " * indent
+    if isinstance(data, Mapping):
+        lines: list[str] = []
+        for key, val in data.items():
+            if isinstance(val, (Mapping, list)):
+                lines.append(f"{prefix}{key}:")
+                lines.append(dump_yaml(val, indent=indent + 2))
+            else:
+                lines.append(f"{prefix}{key}: {_format_yaml_scalar(val)}")
+        return "\n".join(lines)
+    if isinstance(data, list):
+        lines = []
+        for item in data:
+            if isinstance(item, Mapping):
+                sub_lines = dump_yaml(item, indent=indent + 2).splitlines()
+                lines.append(f"{prefix}- {sub_lines[0].lstrip()}")
+                lines.extend(sub_lines[1:])
+            elif isinstance(item, list):
+                lines.append(f"{prefix}-")
+                lines.append(dump_yaml(item, indent=indent + 2))
+            else:
+                lines.append(f"{prefix}- {_format_yaml_scalar(item)}")
+        return "\n".join(lines)
+    return f"{prefix}{_format_yaml_scalar(data)}"

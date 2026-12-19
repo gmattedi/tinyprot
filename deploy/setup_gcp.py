@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 from typing import Any, Final
 
-import _gcp_common
+import gcp_common
 from rich import console as rich_console
 import tyro
 
@@ -40,9 +40,9 @@ class SetupConfig:
     """
 
     project: str | None = None
-    region: str = _gcp_common.DEFAULT_REGION
+    region: str = gcp_common.DEFAULT_REGION
     bucket: str | None = None
-    ar_repo: str = _gcp_common.DEFAULT_AR_REPO
+    ar_repo: str = gcp_common.DEFAULT_AR_REPO
     dry_run: bool = False
 
 
@@ -174,10 +174,10 @@ def _write_policies(
 def run_setup(config: SetupConfig, *, console: rich_console.Console | None = None) -> None:
     """Idempotently creates and configures GCP resources for tinyprot."""
     out = console or rich_console.Console()
-    ctx = _gcp_common.resolve_gcp_context(
+    ctx = gcp_common.resolve_gcp_context(
         config.project, config.region, config.bucket, dry_run=config.dry_run
     )
-    gcloud = _gcp_common.resolve_gcloud(dry_run=config.dry_run)
+    gcloud = gcp_common.resolve_gcloud(dry_run=config.dry_run)
 
     out.print("=== tinyprot GCP Bootstrap ===", markup=False)
     out.print(f"Project:       {ctx.project}", markup=False)

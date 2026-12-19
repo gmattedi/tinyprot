@@ -225,3 +225,46 @@ def test_featurizer_cont_dropout_adds_zero_params_and_is_training_only():
     assert isinstance(train_a, featurizer.TrunkInputs)
     assert isinstance(train_b, featurizer.TrunkInputs)
     assert not np.allclose(np.asarray(train_a.c), np.asarray(train_b.c))
+
+
+def test_featurizer_disabled_superkingdom_omits_embed_and_ignores_slot():
+    cfg_with = _tiny_featurizer_config()
+    cfg_none = cfg_with.model_copy(update={"num_superkingdoms": 0})
+    mod_with = featurizer.ProteinFeaturizer(config=cfg_with)
+    mod_none = featurizer.ProteinFeaturizer(config=cfg_none)
+
+    base_args = (
+        jnp.array([[vocab.BOS_ID, 0, 1, vocab.EOS_ID]], dtype=jnp.int32),
+        jnp.ones((1, 4), dtype=bool),
+        jnp.array([4], dtype=jnp.int32),
+        jnp.array([0.5], dtype=jnp.float32),
+        jnp.zeros((1, cfg_none.num_cont_props), dtype=jnp.float32),
+        jnp.ones((1, cfg_none.num_cont_props), dtype=bool),
+    )
+    cat_zero = jnp.array([[0, 3]], dtype=jnp.int32)
+    cat_other = jnp.array([[4, 3]], dtype=jnp.int32)
+
+    vars_with = mod_with.init(jax.random.PRNGKey(0), *base_args, cat_zero)
+    vars_none = mod_none.init(jax.random.PRNGKey(0), *base_args, cat_zero)
+    assert "superkingdom_embed" in vars_with["params"]
+    assert "superkingdom_embed" not in vars_none["params"]
+
+    n_with = sum(leaf.size for leaf in jax.tree_util.tree_leaves(vars_with["params"]))
+    n_none = sum(leaf.size for leaf in jax.tree_util.tree_leaves(vars_none["params"]))
+    assert n_with - n_none == cfg_with.num_superkingdoms * cfg_with.hidden_dim
+
+    out_zero = mod_none.apply(vars_none, *base_args, cat_zero)
+    out_other = mod_none.apply(vars_none, *base_args, cat_other)
+    assert isinstance(out_zero, featurizer.TrunkInputs)
+    assert isinstance(out_other, featurizer.TrunkInputs)
+    assert np.array_equal(np.asarray(out_zero.c), np.asarray(out_other.c))
+
+    _, _, dropped_cat = featurizer.apply_cfg_dropout(
+        base_args[4],
+        base_args[5],
+        cat_zero,
+        rng=jax.random.PRNGKey(5),
+        p_uncond=0.1,
+        p_prop_drop=0.35,
+    )
+    assert int(dropped_cat[0, 0]) == 0

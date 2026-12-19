@@ -82,7 +82,7 @@ Default sampling uses `sampler="ancestral"`, `num_steps=64`, `temperature=1.0`, 
 - Embeds the 24-token vocabulary into `hidden_dim` (default `512`) and zeroes `[PAD]` positions using `seq_mask`.
 - Encodes scalar diffusion time $t \in [0, 1]$ with sinusoidal Fourier features (`time_embed_dim = 128`, scaled by `1000.0`) followed by a 2-layer SiLU MLP.
 - Concatenates the 6 z-scored continuous properties (zeroed where unobserved) with their 6-bit binary observation mask (`[values, mask]`, dim `12`) and projects through a 2-layer SiLU MLP with training-only hidden dropout (`cont_dropout_rate = 0.10`).
-- Embeds categorical `superkingdom_id` (`5` classes) and `fold_family_id` (`258` classes: `NULL`, `OTHER`, Top-256 Pfam).
+- Embeds categorical `superkingdom_id` (`5` classes by default; set `num_superkingdoms = 0` to omit the embedding table for domain-only datasets) and `fold_family_id` (`258` classes: `NULL`, `OTHER`, Top-256 Pfam).
 - Sums `time_emb + cont_emb + sk_emb + fam_emb` in `float32` to produce the global conditioning vector `c`, returning a [`TrunkInputs`](api/model.md#tinyprot.model.featurizer.TrunkInputs) PyTree.
 - During training, `apply_cfg_dropout` drops all conditions jointly with probability `p_uncond = 0.10`, independently drops each continuous/categorical property with probability `p_prop_drop = 0.40`, and adds Gaussian z-score jitter (`cont_jitter_std = 0.05`) to surviving observed continuous properties.
 

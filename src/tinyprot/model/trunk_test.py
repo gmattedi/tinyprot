@@ -10,7 +10,7 @@ import pytest
 
 from tinyprot import config as config_lib
 from tinyprot import jaxtypes as jt
-from tinyprot.model import _test_utils, trunk
+from tinyprot.model import test_utils, trunk
 
 
 def _tiny_trunk_config(*, use_bf16: bool = False) -> config_lib.TrunkConfig:
@@ -105,7 +105,7 @@ def test_trunk_pad_invariance_with_active_blocks():
 
     variables = module.init(jax.random.PRNGKey(12), x16, c, lengths)
     active_vars = {
-        "params": _test_utils.perturb_zero_leaves(variables["params"], jax.random.PRNGKey(13))
+        "params": test_utils.perturb_zero_leaves(variables["params"], jax.random.PRNGKey(13))
     }
 
     out16 = module.apply(active_vars, x16, c, lengths)
@@ -151,7 +151,7 @@ def test_trunk_remat_matches_non_remat_params_forward_and_grads(*, use_bf16: boo
         assert np.array_equal(np.asarray(leaf_p), np.asarray(leaf_r))
 
     active_vars = {
-        "params": _test_utils.perturb_zero_leaves(vars_plain["params"], jax.random.PRNGKey(33))
+        "params": test_utils.perturb_zero_leaves(vars_plain["params"], jax.random.PRNGKey(33))
     }
 
     def loss_and_out(
@@ -225,7 +225,7 @@ def test_trunk_dropout_and_drop_path_with_remat_and_grads(*, remat: bool):
     assert jax.tree_util.tree_structure(vars_reg) == jax.tree_util.tree_structure(vars_plain)
 
     active_vars = {
-        "params": _test_utils.perturb_zero_leaves(vars_reg["params"], jax.random.PRNGKey(43))
+        "params": test_utils.perturb_zero_leaves(vars_reg["params"], jax.random.PRNGKey(43))
     }
 
     # Deterministic eval needs no dropout RNG and matches plain trunk identically.

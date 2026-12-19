@@ -230,9 +230,10 @@ def _build_sample_conditioning(
     sample_config: config_lib.SampleConfig,
     prompt_specs: Sequence[prompts_lib.PromptSpec],
     metadata: data_source.DatasetMetadata,
-    num_cont: int,
+    featurizer_cfg: config_lib.FeaturizerConfig,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Builds normalized continuous and categorical conditioning arrays for sampling."""
+    num_cont = featurizer_cfg.num_cont_props
     if num_cont != properties.NUM_CONT_PROPERTIES:
         raise ValueError(
             f"Expected model with {properties.NUM_CONT_PROPERTIES} continuous properties, "
@@ -257,6 +258,10 @@ def _build_sample_conditioning(
 
     cond_cont = metadata.property_stats.normalize(raw_cont, mask=cont_mask)
 
+    if sample_config.superkingdom is not None and featurizer_cfg.num_superkingdoms == 0:
+        raise ValueError(
+            "This checkpoint was trained without superkingdom conditioning; omit --superkingdom."
+        )
     sk_id = properties.parse_superkingdom(sample_config.superkingdom)
     if sample_config.superkingdom is not None and sk_id == int(properties.Superkingdom.NULL):
         raise ValueError(
@@ -368,7 +373,7 @@ def run_sample(sample_config: config_lib.SampleConfig) -> tuple[str, ...]:
         sample_config, denoiser.config.trunk.max_seq_len - 2
     )
     cond_cont, cond_cont_mask, cond_cat = _build_sample_conditioning(
-        sample_config, prompt_specs, metadata, num_cont=denoiser.config.featurizer.num_cont_props
+        sample_config, prompt_specs, metadata, denoiser.config.featurizer
     )
 
     max_tok_len = max(int(spec.tokens.shape[0]) for spec in prompt_specs)

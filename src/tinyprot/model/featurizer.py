@@ -180,12 +180,15 @@ class ProteinFeaturizer(nn.Module):
             )
         cont_emb = nn.Dense(hidden_dim, param_dtype=jnp.float32, name="cont_mlp_2")(cont_emb)
 
-        sk_emb = nn.Embed(
-            num_embeddings=self.config.num_superkingdoms,
-            features=hidden_dim,
-            param_dtype=jnp.float32,
-            name="superkingdom_embed",
-        )(cond_cat[:, 0])
+        c = time_emb + cont_emb
+        if self.config.num_superkingdoms > 0:
+            sk_emb = nn.Embed(
+                num_embeddings=self.config.num_superkingdoms,
+                features=hidden_dim,
+                param_dtype=jnp.float32,
+                name="superkingdom_embed",
+            )(cond_cat[:, 0])
+            c = c + sk_emb
         fam_emb = nn.Embed(
             num_embeddings=self.config.num_fold_families,
             features=hidden_dim,
@@ -193,5 +196,5 @@ class ProteinFeaturizer(nn.Module):
             name="fold_family_embed",
         )(cond_cat[:, 1])
 
-        c = (time_emb + cont_emb + sk_emb + fam_emb).astype(jnp.float32)
+        c = (c + fam_emb).astype(jnp.float32)
         return TrunkInputs(x=x, c=c, lengths=lengths, seq_mask=seq_mask)

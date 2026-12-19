@@ -85,7 +85,7 @@ class FeaturizerConfig(_FrozenConfig):
 
     hidden_dim: int = pydantic.Field(default=512, gt=0)
     num_cont_props: int = pydantic.Field(default=6, gt=0)
-    num_superkingdoms: int = pydantic.Field(default=5, ge=2)
+    num_superkingdoms: int = pydantic.Field(default=5, ge=0)
     num_fold_families: int = pydantic.Field(default=258, ge=2)
     time_embed_dim: int = pydantic.Field(default=128, gt=0)
     p_uncond: float = pydantic.Field(default=0.10, ge=0.0, le=1.0)
@@ -94,10 +94,14 @@ class FeaturizerConfig(_FrozenConfig):
     cont_dropout_rate: float = pydantic.Field(default=0.10, ge=0.0, lt=1.0)
 
     @pydantic.model_validator(mode="after")
-    def _validate_time_embed_dim(self) -> Self:
+    def _validate_featurizer(self) -> Self:
         if self.time_embed_dim % 2 != 0:
             raise ValueError(
                 f"time_embed_dim must be even for sinusoidal embeddings, got {self.time_embed_dim}."
+            )
+        if self.num_superkingdoms == 1:
+            raise ValueError(
+                "num_superkingdoms must be 0 (disabled) or >= 2 (NULL + classes), got 1."
             )
         return self
 

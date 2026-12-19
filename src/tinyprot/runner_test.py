@@ -12,10 +12,10 @@ import pytest
 
 from tinyprot import config as config_lib
 from tinyprot import runner
+from tinyprot.data import prompts as prompts_lib
 from tinyprot.data import vocab
 from tinyprot.model import denoiser as denoiser_lib
-from tinyprot.training import _test_utils as test_utils
-from tinyprot.training import checkpoint
+from tinyprot.training import checkpoint, test_utils
 from tinyprot.training import train as train_lib
 
 _ART = config_lib.ArtifactName
@@ -449,3 +449,19 @@ def test_sample_has_no_optional_extra_or_gcloud_requirement(
         text=True,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_build_sample_conditioning_rejects_superkingdom_when_disabled(tmp_path: pathlib.Path):
+    _, metadata = test_utils.create_synthetic_data_dir(tmp_path)
+    specs = (prompts_lib.de_novo_prompt(16),)
+    no_sk_cfg = config_lib.FeaturizerConfig(num_superkingdoms=0)
+
+    _, _, cond_cat = runner._build_sample_conditioning(
+        config_lib.SampleConfig(fold_family="PF00001"), specs, metadata, no_sk_cfg
+    )
+    assert int(cond_cat[0, 0]) == 0
+
+    with pytest.raises(ValueError, match="without superkingdom conditioning"):
+        runner._build_sample_conditioning(
+            config_lib.SampleConfig(superkingdom="Bacteria"), specs, metadata, no_sk_cfg
+        )
