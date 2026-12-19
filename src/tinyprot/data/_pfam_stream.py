@@ -4,7 +4,6 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 import dataclasses
 import gzip
-import hashlib
 import heapq
 import logging
 import pathlib
@@ -13,7 +12,7 @@ import zlib
 
 import immutabledict
 
-from tinyprot.data import vocab
+from tinyprot.data import _prepare_common, vocab
 
 PFAM_HMM_DAT_URL: Final = (
     "https://ftp.ebi.ac.uk/pub/databases/Pfam/current_release/Pfam-A.hmm.dat.gz"
@@ -92,10 +91,7 @@ class _ReverseStr:
         return self.value > other.value if isinstance(other, _ReverseStr) else NotImplemented
 
 
-def hash_key(seed: int, text: str) -> int:
-    """Computes a deterministic unsigned 64-bit blake2b key."""
-    digest = hashlib.blake2b(f"{seed}:{text}".encode(), digest_size=8).digest()
-    return int.from_bytes(digest, byteorder="big", signed=False)
+hash_key = _prepare_common.hash_key
 
 
 def _iter_gzip_bytes(chunks: Iterable[bytes]) -> Iterator[bytes]:
@@ -293,19 +289,14 @@ def _update_family_reservoir(
     seed: int,
 ) -> None:
     state.total_valid_count += 1
-    neg_key = -hash_key(seed, seq)
-    heap, in_heap = state.heap, state.in_heap_acc
-    if len(heap) == max_per_family and neg_key < heap[0][0]:
-        return
-    if seq in in_heap:
-        in_heap[seq] = min(in_heap[seq], acc)
-    elif len(heap) < max_per_family:
-        heapq.heappush(heap, (neg_key, seq))
-        in_heap[seq] = acc
-    elif neg_key > heap[0][0]:
-        _, evicted = heapq.heapreplace(heap, (neg_key, seq))
-        del in_heap[evicted]
-        in_heap[seq] = acc
+    _prepare_common.update_minhash_reservoir(
+        state.heap,
+        state.in_heap_acc,
+        neg_key=-_prepare_common.hash_key(seed, seq),
+        acc=acc,
+        seq=seq,
+        capacity=max_per_family,
+    )
 
 
 def _finalize_family_block(
@@ -373,12 +364,7 @@ def select_top_pfam_families(
         SelectedFamily(
             pfam_acc=state.pfam_acc,
             total_valid_count=state.total_valid_count,
-            records=tuple(
-                (state.in_heap_acc[seq], seq)
-                for _, seq in sorted(
-                    state.heap, key=lambda item: (-item[0], state.in_heap_acc[item[1]])
-                )
-            ),
+            records=_prepare_common.sorted_minhash_records(state.heap, state.in_heap_acc),
         )
         for state in ranked
     )
