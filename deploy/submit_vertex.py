@@ -51,7 +51,7 @@ class ModeDefaults:
     num_steps: int | None
     eval_every: int | None
     checkpoint_every: int | None
-    expected_cost_note: str
+    expected_cost_note: str | None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -63,6 +63,7 @@ class PresetSpec:
     train_eval_every: int
     train_checkpoint_every: int
     train_warmup_steps: int | None
+    train_expected_cost_note: str
     train_flags: tuple[str, ...]
     eval_flags: tuple[str, ...]
 
@@ -91,10 +92,10 @@ MODE_DEFAULTS: Final = immutabledict.immutabledict[JobMode, ModeDefaults](
             run_name="tinyprot-base",
             timeout_s=21_600,
             batch_size=256,
-            num_steps=35_000,
-            eval_every=2_500,
-            checkpoint_every=2_500,
-            expected_cost_note="Typical 35k-step run (~3-3.5h on Spot A100): ~$3.50-$4.00",
+            num_steps=None,
+            eval_every=None,
+            checkpoint_every=None,
+            expected_cost_note=None,
         ),
         "eval": ModeDefaults(
             run_name="tinyprot-base",
@@ -137,6 +138,7 @@ PRESETS: Final = immutabledict.immutabledict[Preset, PresetSpec](
             train_eval_every=2_500,
             train_checkpoint_every=2_500,
             train_warmup_steps=None,
+            train_expected_cost_note="Typical 35k-step run (~3-3.5h on Spot A100): ~$3.50-$4.00",
             train_flags=(),
             eval_flags=(),
         ),
@@ -146,6 +148,7 @@ PRESETS: Final = immutabledict.immutabledict[Preset, PresetSpec](
             train_eval_every=5_000,
             train_checkpoint_every=5_000,
             train_warmup_steps=2_000,
+            train_expected_cost_note="Typical 80k-step run (~3.5h on Spot A100): ~$4.10",
             train_flags=_PFAM256_TRAIN_FLAGS,
             eval_flags=_PFAM256_EVAL_FLAGS,
         ),
@@ -381,12 +384,13 @@ def build_job_plan(
         hourly_rate_usd=hourly_rate,
         timeout_s=timeout_s,
         max_cost_usd=hourly_rate * (timeout_s / 3600.0),
-        expected_cost_note=defaults.expected_cost_note,
+        expected_cost_note=(
+            preset.train_expected_cost_note
+            if defaults.expected_cost_note is None
+            else defaults.expected_cost_note
+        ),
         custom_job_spec=custom_job_spec,
     )
-
-
-dump_yaml = gcp_common.dump_yaml
 
 
 def print_cost_estimate(
@@ -442,7 +446,7 @@ def run_submit(
     plan = build_job_plan(config)
     print_cost_estimate(plan, config.mode, out, preset=config.preset)
 
-    yaml_text = dump_yaml(plan.custom_job_spec) + "\n"
+    yaml_text = gcp_common.dump_yaml(plan.custom_job_spec) + "\n"
     gcloud = gcp_common.resolve_gcloud(dry_run=config.dry_run)
 
     with tempfile.TemporaryDirectory() as tmp_str:

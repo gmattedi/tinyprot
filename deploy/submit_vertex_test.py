@@ -4,6 +4,7 @@ import datetime as dt
 import io
 import pathlib
 
+import gcp_common
 import pytest
 from rich import console as rich_console
 import submit_vertex
@@ -31,7 +32,7 @@ def test_build_job_plan_yaml_and_cli_args_parse_with_tyro(
     cfg = submit_vertex.SubmitConfig(project="demo-proj", mode=mode, dry_run=True)
     plan = submit_vertex.build_job_plan(cfg, now=dt.datetime(2026, 12, 15, 17, 0, 0, tzinfo=dt.UTC))
 
-    parsed_yaml = yaml.safe_load(submit_vertex.dump_yaml(plan.custom_job_spec))
+    parsed_yaml = yaml.safe_load(gcp_common.dump_yaml(plan.custom_job_spec))
     assert parsed_yaml == plan.custom_job_spec
     assert parsed_yaml["scheduling"]["timeout"] == f"{expected_timeout_s}s"
     assert parsed_yaml["scheduling"]["strategy"] == "SPOT"
@@ -291,6 +292,7 @@ def test_pfam256_preset_resolves_v04_defaults_and_parses_with_tyro(
         assert run_cfg.checkpoint_every == 5_000
         assert run_cfg.train.warmup_steps == 2_000
         assert run_cfg.train.decay_steps == 80_000
+        assert "80k-step" in plan.expected_cost_note
 
 
 def test_pfam256_preset_cli_parsing_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
