@@ -55,6 +55,8 @@ def update_minhash_reservoir(
     hash keys (stored negated in a min-heap) and keeps the lexicographically
     smallest accession for duplicate sequences.
     """
+    if capacity <= 0:
+        return
     if len(heap) == capacity and neg_key < heap[0][0]:
         return
     if seq in in_heap_acc:
@@ -188,7 +190,7 @@ def write_prepared_dataset(
     output_dir: pathlib.Path,
     threads: int = 1,
 ) -> data_source.DatasetMetadata:
-    """Computes split properties, fits train-only stats, and writes Parquet and metadata."""
+    """Computes split properties, fits train stats, and writes dataset files."""
     split_frames = (("train", train_frame), ("val", val_frame), ("test", test_frame))
     props = {name: ensure_split_properties(frame, threads=threads) for name, frame in split_frames}
     metadata = data_source.DatasetMetadata(

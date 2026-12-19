@@ -6,18 +6,23 @@ import dataclasses
 import gzip
 import heapq
 import logging
+import math
 import pathlib
 from typing import Final
 import zlib
 
 import immutabledict
+import numpy as np
 
-from tinyprot.data import _prepare_common, vocab
+from tinyprot.data import prepare_common, properties, vocab
 
+PFAM_RELEASE: Final = "39.0"
 PFAM_HMM_DAT_URL: Final = (
-    "https://ftp.ebi.ac.uk/pub/databases/Pfam/current_release/Pfam-A.hmm.dat.gz"
+    f"https://ftp.ebi.ac.uk/pub/databases/Pfam/releases/Pfam{PFAM_RELEASE}/Pfam-A.hmm.dat.gz"
 )
-PFAM_FASTA_URL: Final = "https://ftp.ebi.ac.uk/pub/databases/Pfam/current_release/Pfam-A.fasta.gz"
+PFAM_FASTA_URL: Final = (
+    f"https://ftp.ebi.ac.uk/pub/databases/Pfam/releases/Pfam{PFAM_RELEASE}/Pfam-A.fasta.gz"
+)
 
 EXCLUDED_FAMILY_TERMS: Final = (
     "transmembrane",
@@ -51,8 +56,20 @@ EXCLUDED_FAMILY_TERMS: Final = (
 _GZIP_MAGIC: Final = b"\x1f\x8b"
 _HTTP_CHUNK_BYTES: Final = 131_072
 _CANONICAL_AA_SET: Final = frozenset(vocab.AMINO_ACIDS)
+_ASCII_TABLE_SIZE: Final = 128
 
 logger = logging.getLogger(__name__)
+
+
+def _build_kd_ascii_lut() -> np.ndarray:
+    lut = np.full(_ASCII_TABLE_SIZE, np.nan, dtype=np.float64)
+    for aa, hydropathy in properties.KYTE_DOOLITTLE.items():
+        lut[ord(aa)] = hydropathy
+    lut.flags.writeable = False
+    return lut
+
+
+_KD_ASCII_LUT: Final = _build_kd_ascii_lut()
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -91,7 +108,7 @@ class _ReverseStr:
         return self.value > other.value if isinstance(other, _ReverseStr) else NotImplemented
 
 
-hash_key = _prepare_common.hash_key
+hash_key = prepare_common.hash_key
 
 
 def _iter_gzip_bytes(chunks: Iterable[bytes]) -> Iterator[bytes]:
@@ -289,10 +306,10 @@ def _update_family_reservoir(
     seed: int,
 ) -> None:
     state.total_valid_count += 1
-    _prepare_common.update_minhash_reservoir(
+    prepare_common.update_minhash_reservoir(
         state.heap,
         state.in_heap_acc,
-        neg_key=-_prepare_common.hash_key(seed, seq),
+        neg_key=-prepare_common.hash_key(seed, seq),
         acc=acc,
         seq=seq,
         capacity=max_per_family,
@@ -364,7 +381,7 @@ def select_top_pfam_families(
         SelectedFamily(
             pfam_acc=state.pfam_acc,
             total_valid_count=state.total_valid_count,
-            records=_prepare_common.sorted_minhash_records(state.heap, state.in_heap_acc),
+            records=prepare_common.sorted_minhash_records(state.heap, state.in_heap_acc),
         )
         for state in ranked
     )
@@ -389,3 +406,79 @@ def dedupe_families_globally(families: Sequence[SelectedFamily]) -> tuple[Select
                 )
             )
     return tuple(deduped)
+
+
+def max_kd19_window(seq: str, *, window: int = 19) -> float:
+    """Computes the maximum sliding-window Kyte-Doolittle hydropathy.
+
+    Uses the full-sequence mean when the sequence length is at most window.
+    Raises ValueError if window < 1, seq is empty, or seq is non-canonical.
+    """
+    if window < 1 or not seq:
+        raise ValueError(f"Expected window >= 1 and non-empty sequence, got window={window}.")
+    try:
+        codes = np.frombuffer(seq.upper().encode("ascii"), dtype=np.uint8)
+    except UnicodeEncodeError as exc:
+        raise ValueError("Sequence contains non-canonical amino acids.") from exc
+    kd = _KD_ASCII_LUT[codes]
+    if np.isnan(kd).any():
+        raise ValueError("Sequence contains non-canonical amino acids.")
+    if kd.size <= window:
+        return float(kd.mean())
+    cumsum = np.empty(kd.size + 1, dtype=np.float64)
+    cumsum[0] = 0.0
+    np.cumsum(kd, out=cumsum[1:])
+    return float((cumsum[window:] - cumsum[:-window]).max() / window)
+
+
+def filter_tm_families(
+    families: Sequence[SelectedFamily],
+    *,
+    num_families: int,
+    tm_window: int = 19,
+    tm_kd_threshold: float = 1.6,
+    max_tm_family_frac: float = 0.25,
+) -> tuple[tuple[SelectedFamily, ...], tuple[SelectedFamily, ...]]:
+    """Filters transmembrane-helix families via Kyte-Doolittle windows.
+
+    Rejects candidate families whose fraction of sequences with max hydropathy
+    window meeting tm_kd_threshold exceeds max_tm_family_frac, stopping once
+    num_families passing soluble families are collected. Returns (kept, rejected).
+    """
+    if (
+        num_families < 1
+        or tm_window < 1
+        or not math.isfinite(tm_kd_threshold)
+        or not math.isfinite(max_tm_family_frac)
+        or not (0.0 <= max_tm_family_frac <= 1.0)
+    ):
+        raise ValueError(
+            f"Invalid TM filter parameters: num_families={num_families}, "
+            f"tm_window={tm_window}, tm_kd_threshold={tm_kd_threshold}, "
+            f"max_tm_family_frac={max_tm_family_frac}."
+        )
+
+    kept: list[SelectedFamily] = []
+    rejected: list[SelectedFamily] = []
+    for family in families:
+        if not family.records:
+            continue
+        tm_hits = sum(
+            max_kd19_window(seq, window=tm_window) >= tm_kd_threshold for _, seq in family.records
+        )
+        tm_frac = tm_hits / len(family.records)
+        if tm_frac > max_tm_family_frac:
+            logger.info(
+                "Rejected %s by TM-helix screen: %.1f%% (%d/%d) >= %.2f.",
+                family.pfam_acc,
+                100.0 * tm_frac,
+                tm_hits,
+                len(family.records),
+                tm_kd_threshold,
+            )
+            rejected.append(family)
+        else:
+            kept.append(family)
+            if len(kept) == num_families:
+                break
+    return tuple(kept), tuple(rejected)

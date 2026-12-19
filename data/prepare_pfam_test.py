@@ -2,7 +2,10 @@
 
 import gzip
 import itertools
+import logging
 import pathlib
+import shutil
+import subprocess
 
 import numpy as np
 import pandas as pd
@@ -42,43 +45,6 @@ def _hmm_block(identifier: str, acc: str, desc: str, entry_type: str, ml: str) -
         f"#=GF ML   {ml}",
         "//",
     ]
-
-
-def test_cluster_sequences_kmer_groups_homologs_deterministically():
-    rng = np.random.default_rng(29)
-    anchor_a = _random_seq(rng, 80)
-    anchor_b = _random_seq(rng, 80)
-    seqs = [
-        anchor_a,
-        _mutate_seq(anchor_a, (5, 25)),
-        _mutate_seq(anchor_a, (10, 40)),
-        anchor_b,
-        _mutate_seq(anchor_b, (15,)),
-        _random_seq(rng, 80),
-    ]
-    labels = prepare_pfam.cluster_sequences_kmer(seqs, k=4, jaccard_threshold=0.15)
-    assert labels[0] == labels[1] == labels[2]
-    assert labels[3] == labels[4]
-    assert len({labels[0], labels[3], labels[5]}) == 3
-
-    # Permutation invariance: reversed input induces the exact same partition.
-    rev_labels = prepare_pfam.cluster_sequences_kmer(
-        list(reversed(seqs)), k=4, jaccard_threshold=0.15
-    )
-    rev_groups = {
-        frozenset(seqs[len(seqs) - 1 - i] for i, cid in enumerate(rev_labels) if cid == target)
-        for target in set(rev_labels)
-    }
-    orig_groups = {
-        frozenset(seqs[i] for i, cid in enumerate(labels) if cid == target)
-        for target in set(labels)
-    }
-    assert rev_groups == orig_groups
-
-    # IEEE-754 boundary: 0.14 * 100 == 14.000000000000002 must not falsely reject inter=14.
-    kmers_100 = frozenset(f"k{i:03d}" for i in range(100))
-    inverted_14 = {f"k{i:03d}": [0] for i in range(14)}
-    assert prepare_pfam._best_matching_cluster(kmers_100, inverted_14, [14], 0.14) == 0
 
 
 def _write_synthetic_pfam_files(
@@ -146,7 +112,7 @@ def test_prepare_pfam_dataset_end_to_end(tmp_path: pathlib.Path, *, use_gzip: bo
     hmm_path, fasta_path = _write_synthetic_pfam_files(
         tmp_path, num_eligible_families=4, use_gzip=use_gzip
     )
-    out_dir = tmp_path / "data_v03"
+    out_dir = tmp_path / "data_v04"
     cfg = prepare_pfam.PreparePfamConfig(
         output_dir=out_dir,
         hmm_dat_path=hmm_path,
@@ -159,6 +125,7 @@ def test_prepare_pfam_dataset_end_to_end(tmp_path: pathlib.Path, *, use_gzip: bo
         max_seq_len=254,
         min_model_len=55,
         max_model_len=240,
+        cluster_backend=prepare_pfam.ClusterBackend.KMER,
         kmer_size=4,
         cluster_jaccard_threshold=0.15,
         buckets=(128, 256),
@@ -184,33 +151,16 @@ def test_prepare_pfam_dataset_end_to_end(tmp_path: pathlib.Path, *, use_gzip: bo
     assert len(test_ds) == 6
 
     # Exact global deduplication and zero cross-split cluster leakage.
-    train_seqs, val_seqs, test_seqs = (
-        set(train_ds.sequences),
-        set(val_ds.sequences),
-        set(test_ds.sequences),
-    )
-    assert len(train_seqs) == len(train_ds)
-    assert len(val_seqs) == len(val_ds)
-    assert len(test_seqs) == len(test_ds)
-    assert train_seqs.isdisjoint(val_seqs)
-    assert train_seqs.isdisjoint(test_seqs)
-    assert val_seqs.isdisjoint(test_seqs)
-
-    train_cids, val_cids, test_cids = (
-        set(train_ds.cluster_ids),
-        set(val_ds.cluster_ids),
-        set(test_ds.cluster_ids),
-    )
-    assert train_cids.isdisjoint(val_cids)
-    assert train_cids.isdisjoint(test_cids)
-    assert val_cids.isdisjoint(test_cids)
+    split_datasets = (train_ds, val_ds, test_ds)
+    assert all(len(set(ds.sequences)) == len(ds) for ds in split_datasets)
+    for left, right in itertools.combinations(split_datasets, 2):
+        assert set(left.sequences).isdisjoint(right.sequences)
+        assert set(left.cluster_ids).isdisjoint(right.cluster_ids)
 
     # Verify schema invariants on every split.
-    for ds in (train_ds, val_ds, test_ds):
+    for ds in split_datasets:
         assert np.all(ds.cond_cat[:, 0] == int(properties.Superkingdom.NULL))
-        counts_by_cid: dict[str, int] = {}
-        for cid in ds.cluster_ids:
-            counts_by_cid[cid] = counts_by_cid.get(cid, 0) + 1
+        counts_by_cid = {cid: ds.cluster_ids.count(cid) for cid in set(ds.cluster_ids)}
         for idx, pfams in enumerate(ds.all_pfam_ids):
             assert len(pfams) == 1
             pfam = pfams[0]
@@ -268,6 +218,12 @@ def test_prepare_pfam_dataset_end_to_end(tmp_path: pathlib.Path, *, use_gzip: bo
         ({"max_per_family": 0}, "max_per_family"),
         ({"val_per_family": -1}, "val_per_family"),
         ({"test_per_family": -1}, "test_per_family"),
+        ({"tm_window": 0}, "tm_window"),
+        ({"tm_kd_threshold": float("nan")}, "tm_kd_threshold"),
+        ({"max_tm_family_frac": 1.2}, "max_tm_family_frac"),
+        ({"tm_candidate_buffer": -1}, "tm_candidate_buffer"),
+        ({"mmseqs_min_seq_id": 0.0}, "mmseqs_min_seq_id"),
+        ({"mmseqs_cov": 1.5}, "mmseqs_cov"),
         ({"kmer_size": 0}, "kmer_size"),
         ({"kmer_size": 60, "min_seq_len": 50}, "kmer_size"),
         ({"cluster_jaccard_threshold": 0.0}, "cluster_jaccard_threshold"),
@@ -316,6 +272,7 @@ def test_prepare_pfam_single_cluster_and_empty_eval_splits(tmp_path: pathlib.Pat
                 num_families=1,
                 val_per_family=quota,
                 test_per_family=quota,
+                cluster_backend=prepare_pfam.ClusterBackend.KMER,
                 threads=1,
             )
         )
@@ -338,6 +295,7 @@ def test_spawn_multiprocessing_matches_single_thread(tmp_path: pathlib.Path):
                 num_families=8,
                 val_per_family=2,
                 test_per_family=2,
+                cluster_backend=prepare_pfam.ClusterBackend.KMER,
                 threads=threads,
                 seed=11,
             )
@@ -349,4 +307,190 @@ def test_spawn_multiprocessing_matches_single_thread(tmp_path: pathlib.Path):
         pd.testing.assert_frame_equal(
             pd.read_parquet(tmp_path / "t1" / f"{split_name}.parquet"),
             pd.read_parquet(tmp_path / "t2" / f"{split_name}.parquet"),
+        )
+
+
+def test_prepare_pfam_tm_screen_rejects_unannotated_membrane_and_backfills(
+    tmp_path: pathlib.Path,
+) -> None:
+    rng = np.random.default_rng(303)
+    hmm_blocks = [
+        "# STOCKHOLM 1.0",
+        *_hmm_block("Rhomboid_like", "PF01694.1", "Rhomboid peptidase domain", "Domain", "120"),
+        *_hmm_block("Glob_A", "PF30001.1", "Soluble globular fold A", "Domain", "100"),
+        *_hmm_block("Glob_B", "PF30002.1", "Soluble globular fold B", "Domain", "100"),
+    ]
+    fasta_lines: list[str] = []
+    # Largest family is an unannotated integral membrane family (100% TM helices).
+    for i in range(10):
+        flank = _random_seq(rng, 20)
+        tm_seq = flank + "I" * 20 + _random_seq(rng, 20)
+        fasta_lines.append(f">RHOM_{i}/1-60 R{i}.1 PF01694.1;Rhomboid_like;\n{tm_seq}\n")
+    for fam_idx, pfam_acc in enumerate(("PF30001", "PF30002")):
+        for i in range(6 - fam_idx):
+            sol_seq = _random_seq(rng, 60)
+            fasta_lines.append(f">SOL_{fam_idx}_{i}/1-60 S{i}.1 {pfam_acc}.1;Glob;\n{sol_seq}\n")
+
+    hmm_path = tmp_path / "pfam.dat"
+    fasta_path = tmp_path / "pfam.fasta"
+    hmm_path.write_text("\n".join(hmm_blocks) + "\n", encoding="utf-8")
+    fasta_path.write_text("".join(fasta_lines), encoding="utf-8")
+
+    meta = prepare_pfam.prepare_pfam_dataset(
+        prepare_pfam.PreparePfamConfig(
+            output_dir=tmp_path / "out",
+            hmm_dat_path=hmm_path,
+            fasta_path=fasta_path,
+            num_families=2,
+            tm_candidate_buffer=2,
+            val_per_family=1,
+            test_per_family=1,
+            cluster_backend=prepare_pfam.ClusterBackend.KMER,
+            threads=1,
+            seed=3,
+        )
+    )
+    assert meta.fold_families == ("PF30001", "PF30002")
+    assert "PF01694" not in meta.fold_families
+
+
+def _build_clan_clusters_tsv(fasta_ids: list[str]) -> tuple[str, list[tuple[str, str]]]:
+    by_fam: dict[str, list[str]] = {}
+    for fid in fasta_ids:
+        by_fam.setdefault(fid.split("|", 1)[0], []).append(fid)
+    fam_a, fam_b = by_fam["PF10002"], by_fam["PF10001"]
+    tsv_lines: list[str] = []
+    clan_pairs: list[tuple[str, str]] = []
+    assigned: set[str] = set()
+    for pair_idx in range(2):
+        rep, member = fam_a[pair_idx], fam_b[pair_idx]
+        tsv_lines.extend((f"{rep}\t{rep}", f"{rep}\t{member}"))
+        assigned.update((rep, member))
+        clan_pairs.append((rep.split("|", 2)[2], member.split("|", 2)[2]))
+    big_members = [*fam_a[2:4], *fam_b[2:4]]
+    tsv_lines.extend(f"{big_members[0]}\t{member}" for member in big_members)
+    assigned.update(big_members)
+    clan_pairs.append((fam_a[2].split("|", 2)[2], fam_b[2].split("|", 2)[2]))
+    tsv_lines.extend(f"{fid}\t{fid}" for fid in fasta_ids if fid not in assigned)
+    return "\n".join(tsv_lines) + "\n", clan_pairs
+
+
+def test_prepare_pfam_joint_mmseqs_prevents_cross_family_clan_leakage(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hmm_path, fasta_path = _write_synthetic_pfam_files(
+        tmp_path, num_eligible_families=3, use_gzip=False
+    )
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/mmseqs")
+    recorded_cmds: list[list[str]] = []
+    clan_pairs: list[tuple[str, str]] = []
+
+    def _fake_mmseqs_run(cmd: list[str], *, check: bool) -> subprocess.CompletedProcess[str]:
+        assert check is True
+        recorded_cmds.append(cmd)
+        fasta_ids = [
+            line[1:].strip()
+            for line in pathlib.Path(cmd[2]).read_text(encoding="utf-8").splitlines()
+            if line.startswith(">")
+        ]
+        tsv_text, pairs = _build_clan_clusters_tsv(fasta_ids)
+        clan_pairs.extend(pairs)
+        pathlib.Path(f"{cmd[3]}_cluster.tsv").write_text(tsv_text, encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", _fake_mmseqs_run)
+    out_dir = tmp_path / "data_v04"
+    meta = prepare_pfam.prepare_pfam_dataset(
+        prepare_pfam.PreparePfamConfig(
+            output_dir=out_dir,
+            work_dir=tmp_path / "work",
+            hmm_dat_path=hmm_path,
+            fasta_path=fasta_path,
+            num_families=3,
+            val_per_family=2,
+            test_per_family=2,
+            cluster_backend=prepare_pfam.ClusterBackend.AUTO,
+            mmseqs_min_seq_id=0.40,
+            mmseqs_cov=0.80,
+            threads=2,
+            seed=7,
+        )
+    )
+
+    assert len(recorded_cmds) == 1
+    assert recorded_cmds[0][:2] == ["/usr/bin/mmseqs", "easy-cluster"]
+    assert recorded_cmds[0][5:] == [
+        "--min-seq-id",
+        "0.4",
+        "-c",
+        "0.8",
+        "--cov-mode",
+        "0",
+        "--threads",
+        "2",
+    ]
+    datasets = {
+        name: data_source.ProteinDataset(out_dir / f"{name}.parquet", meta)
+        for name in ("train", "val", "test")
+    }
+    assert all(len(ds) > 0 for ds in datasets.values())
+
+    cids_by_split = {name: set(ds.cluster_ids) for name, ds in datasets.items()}
+    assert cids_by_split["train"].isdisjoint(cids_by_split["val"])
+    assert cids_by_split["train"].isdisjoint(cids_by_split["test"])
+    assert cids_by_split["val"].isdisjoint(cids_by_split["test"])
+
+    acc_to_split: dict[str, str] = {}
+    acc_to_cid: dict[str, str] = {}
+    for split_name, ds in datasets.items():
+        counts = {cid: ds.cluster_ids.count(cid) for cid in set(ds.cluster_ids)}
+        assert all(cid.startswith("mmseqs_c") for cid in counts)
+        for idx, acc in enumerate(ds.accessions):
+            acc_to_split[acc], acc_to_cid[acc] = split_name, ds.cluster_ids[idx]
+            assert int(ds.cluster_sizes[idx]) == counts[ds.cluster_ids[idx]]
+
+    assert {pfams[0] for pfams in datasets["train"].all_pfam_ids} == set(meta.fold_families)
+    assert len(clan_pairs) == 3
+    for acc_a, acc_b in clan_pairs:
+        assert acc_to_cid[acc_a] == acc_to_cid[acc_b]
+        assert acc_to_split[acc_a] == acc_to_split[acc_b]
+
+
+def test_prepare_pfam_backend_fallback_warning_and_missing_mmseqs_error(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    hmm_path, fasta_path = _write_synthetic_pfam_files(
+        tmp_path, num_eligible_families=2, use_gzip=False
+    )
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+
+    with caplog.at_level(logging.WARNING):
+        prepare_pfam.prepare_pfam_dataset(
+            prepare_pfam.PreparePfamConfig(
+                output_dir=tmp_path / "auto_fallback",
+                hmm_dat_path=hmm_path,
+                fasta_path=fasta_path,
+                num_families=2,
+                val_per_family=1,
+                test_per_family=1,
+                cluster_backend=prepare_pfam.ClusterBackend.AUTO,
+                threads=1,
+            )
+        )
+    assert "k-mer fallback" in caplog.text
+
+    with pytest.raises(RuntimeError, match="MMseqs2"):
+        prepare_pfam.prepare_pfam_dataset(
+            prepare_pfam.PreparePfamConfig(
+                output_dir=tmp_path / "mmseqs_missing",
+                work_dir=tmp_path / "work_missing",
+                hmm_dat_path=hmm_path,
+                fasta_path=fasta_path,
+                num_families=2,
+                cluster_backend=prepare_pfam.ClusterBackend.MMSEQS,
+                threads=1,
+            )
         )

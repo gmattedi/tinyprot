@@ -13,7 +13,7 @@ from typing import Final, Protocol
 import pandas as pd
 import pyhmmer
 
-from tinyprot.data import _swissprot_clean, _swissprot_split
+from tinyprot.data import swissprot_clean, swissprot_split
 
 DEFAULT_LEAKAGE_MIN_IDENTITY: Final = 0.30
 DEFAULT_LEAKAGE_MIN_COVERAGE: Final = 0.80
@@ -41,7 +41,7 @@ class LeakageAuditBackend(enum.StrEnum):
 class LeakageAuditResult:
     """Filtered split tables and dropped held-out accessions from auditing."""
 
-    splits: _swissprot_split.SplitTables
+    splits: swissprot_split.SplitTables
     dropped_val: tuple[str, ...]
     dropped_test: tuple[str, ...]
 
@@ -214,10 +214,10 @@ def _run_mmseqs_leakage_search(
     threads: int,
 ) -> frozenset[str]:
     """Runs MMseqs2 easy-search against training sequences and parses leaks."""
-    train_fasta = _swissprot_clean.write_fasta(
+    train_fasta = swissprot_clean.write_fasta(
         train_accessions, train_sequences, audit_dir / "train.fasta"
     )
-    held_out_fasta = _swissprot_clean.write_fasta(
+    held_out_fasta = swissprot_clean.write_fasta(
         query_accs, query_seqs, audit_dir / "held_out.fasta"
     )
     hits_tsv = audit_dir / "hits.tsv"
@@ -245,7 +245,7 @@ def _run_mmseqs_leakage_search(
         "--format-output",
         _MMSEQS_AUDIT_FORMAT_OUTPUT,
     ]
-    _swissprot_split.run_mmseqs(
+    swissprot_split.run_mmseqs(
         cmd, subcommand="easy-search", expected_output=hits_tsv, output_label="search"
     )
     return _parse_mmseqs_leakage_hits(
@@ -254,7 +254,7 @@ def _run_mmseqs_leakage_search(
 
 
 def _find_leaking_accessions_mmseqs(
-    splits: _swissprot_split.SplitTables,
+    splits: swissprot_split.SplitTables,
     train_accessions: Sequence[str],
     train_sequences: Sequence[str],
     train_seq_set: frozenset[str],
@@ -265,7 +265,7 @@ def _find_leaking_accessions_mmseqs(
     work_dir: pathlib.Path | None,
 ) -> tuple[frozenset[str], frozenset[str]]:
     """Finds leaking validation and test accessions via MMseqs2 easy-search."""
-    mmseqs_bin = _swissprot_split.require_mmseqs_bin(_MMSEQS_AUDIT_MISSING_MSG)
+    mmseqs_bin = swissprot_split.require_mmseqs_bin(_MMSEQS_AUDIT_MISSING_MSG)
     val_accs = [str(acc) for acc in splits.val["accession"].tolist()]
     val_seqs = [str(seq) for seq in splits.val["sequence"].tolist()]
     test_accs = [str(acc) for acc in splits.test["accession"].tolist()]
@@ -303,7 +303,7 @@ def _find_leaking_accessions_mmseqs(
 
 
 def _find_leaking_accessions_pyhmmer(
-    splits: _swissprot_split.SplitTables,
+    splits: swissprot_split.SplitTables,
     train_accessions: Sequence[str],
     train_sequences: Sequence[str],
     train_seq_set: frozenset[str],
@@ -355,11 +355,11 @@ def _drop_accessions(frame: pd.DataFrame, dropped: frozenset[str]) -> pd.DataFra
 
 
 def audit_split_leakage(
-    splits: _swissprot_split.SplitTables,
+    splits: swissprot_split.SplitTables,
     *,
     min_identity: float = DEFAULT_LEAKAGE_MIN_IDENTITY,
     min_coverage: float = DEFAULT_LEAKAGE_MIN_COVERAGE,
-    threads: int = _swissprot_split.DEFAULT_THREADS,
+    threads: int = swissprot_split.DEFAULT_THREADS,
     backend: LeakageAuditBackend = LeakageAuditBackend.AUTO,
     work_dir: pathlib.Path | None = None,
 ) -> LeakageAuditResult:
@@ -418,7 +418,7 @@ def audit_split_leakage(
         raise ValueError(f"Unsupported leakage audit backend: {resolved_backend!r}.")
 
     return LeakageAuditResult(
-        splits=_swissprot_split.SplitTables(
+        splits=swissprot_split.SplitTables(
             train=splits.train.reset_index(drop=True),
             val=_drop_accessions(splits.val, dropped_val),
             test=_drop_accessions(splits.test, dropped_test),

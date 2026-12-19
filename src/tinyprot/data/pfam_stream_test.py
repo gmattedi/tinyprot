@@ -1,4 +1,4 @@
-"""Unit tests for tinyprot.data._pfam_stream."""
+"""Unit tests for tinyprot.data.pfam_stream."""
 
 import gzip
 import logging
@@ -6,7 +6,7 @@ import logging
 import numpy as np
 import pytest
 
-from tinyprot.data import _pfam_stream, vocab
+from tinyprot.data import pfam_stream, properties, vocab
 
 _AA_ALPHABET = tuple(vocab.AMINO_ACIDS)
 
@@ -54,7 +54,7 @@ def _hmm_block(identifier: str, acc: str, desc: str, entry_type: str, ml: str) -
     ),
 )
 def test_iter_decompressed_lines(chunks: tuple[bytes, ...], expected: tuple[str, ...]) -> None:
-    assert tuple(_pfam_stream.iter_decompressed_lines(chunks)) == expected
+    assert tuple(pfam_stream.iter_decompressed_lines(chunks)) == expected
 
 
 @pytest.mark.parametrize(
@@ -67,7 +67,7 @@ def test_iter_decompressed_lines(chunks: tuple[bytes, ...], expected: tuple[str,
 )
 def test_iter_decompressed_lines_truncated_gzip_raises(chunks: tuple[bytes, ...]) -> None:
     with pytest.raises(EOFError, match="Truncated gzip stream"):
-        list(_pfam_stream.iter_decompressed_lines(chunks))
+        list(pfam_stream.iter_decompressed_lines(chunks))
 
 
 def test_parse_pfam_hmm_dat_filters_globular_domains() -> None:
@@ -84,9 +84,9 @@ def test_parse_pfam_hmm_dat_filters_globular_domains() -> None:
         *_hmm_block("Bad_ML", "PF00006.1", "Malformed model length", "Domain", "not_an_int"),
         *_hmm_block("SH3_like", "PF00018.30", "SH3 fold domain", "Domain", "55")[:-1],
     ]
-    eligible = _pfam_stream.parse_pfam_hmm_dat(lines, min_model_len=55, max_model_len=240)
+    eligible = pfam_stream.parse_pfam_hmm_dat(lines, min_model_len=55, max_model_len=240)
     assert set(eligible.keys()) == {"PF51254", "PF00018"}
-    assert eligible["PF51254"] == _pfam_stream.PfamFamilyInfo(
+    assert eligible["PF51254"] == pfam_stream.PfamFamilyInfo(
         accession="PF51254",
         identifier="023R_N",
         description="Putative 023R globular N-terminal domain",
@@ -107,7 +107,7 @@ def test_parse_pfam_hmm_dat_filters_globular_domains() -> None:
     ),
 )
 def test_parse_pfam_fasta_header(header: str, expected: tuple[str, str] | None) -> None:
-    assert _pfam_stream.parse_pfam_fasta_header(header) == expected
+    assert pfam_stream.parse_pfam_fasta_header(header) == expected
 
 
 def test_iter_pfam_fasta_records_skips_ineligible_families() -> None:
@@ -122,7 +122,7 @@ def test_iter_pfam_fasta_records_skips_ineligible_families() -> None:
         "MNPQR",
     ]
     records = tuple(
-        _pfam_stream.iter_pfam_fasta_records(lines, eligible_families=frozenset({"PF00010"}))
+        pfam_stream.iter_pfam_fasta_records(lines, eligible_families=frozenset({"PF00010"}))
     )
     assert records == (
         ("PF00010", "KEEP1/1-60", "ACDEFGHIKL"),
@@ -150,7 +150,7 @@ def test_select_top_pfam_families_streaming_tiebreak_and_non_contiguous(
     ]
 
     with caplog.at_level(logging.WARNING):
-        selected = _pfam_stream.select_top_pfam_families(
+        selected = pfam_stream.select_top_pfam_families(
             records,
             num_families=2,
             max_per_family=4,
@@ -165,7 +165,7 @@ def test_select_top_pfam_families_streaming_tiebreak_and_non_contiguous(
     assert selected[1].total_valid_count == 6
     assert all(len(fam.records) == 4 for fam in selected)
 
-    full = _pfam_stream.select_top_pfam_families(
+    full = pfam_stream.select_top_pfam_families(
         records,
         num_families=4,
         max_per_family=20,
@@ -177,3 +177,93 @@ def test_select_top_pfam_families_streaming_tiebreak_and_non_contiguous(
     acc_by_seq = {seq: acc for acc, seq in pf10.records}
     assert acc_by_seq[f1_seqs[0]] == "A0"
     assert len(pf10.records) == 6
+
+
+def test_pfam_release_39_0_urls_are_pinned() -> None:
+    assert pfam_stream.PFAM_RELEASE == "39.0"
+    assert pfam_stream.PFAM_HMM_DAT_URL == (
+        "https://ftp.ebi.ac.uk/pub/databases/Pfam/releases/Pfam39.0/Pfam-A.hmm.dat.gz"
+    )
+    assert pfam_stream.PFAM_FASTA_URL == (
+        "https://ftp.ebi.ac.uk/pub/databases/Pfam/releases/Pfam39.0/Pfam-A.fasta.gz"
+    )
+
+
+def test_max_kd19_window_exact_and_validation() -> None:
+    # Hydrophilic flank + 19-residue isoleucine TM helix (KD=4.5) + flank.
+    tm_seq = "D" * 15 + "I" * 19 + "K" * 15
+    assert pfam_stream.max_kd19_window(tm_seq) == pytest.approx(4.5)
+    assert pfam_stream.max_kd19_window(tm_seq.lower()) == pytest.approx(4.5)
+
+    # Compare against explicit reference sliding mean on a mixed sequence.
+    mixed = "MKTLLVAGKDEFWYHRSTQNACDEFGHIKLMNPQRSTVWY"
+    expected = max(
+        sum(properties.KYTE_DOOLITTLE[aa] for aa in mixed[i : i + 19]) / 19
+        for i in range(len(mixed) - 19 + 1)
+    )
+    assert pfam_stream.max_kd19_window(mixed) == pytest.approx(expected)
+
+    # Sequences shorter than window fall back to full-sequence mean.
+    short = "AIKD"
+    short_mean = sum(properties.KYTE_DOOLITTLE[aa] for aa in short) / len(short)
+    assert pfam_stream.max_kd19_window(short, window=19) == pytest.approx(short_mean)
+
+    with pytest.raises(ValueError, match="window"):
+        pfam_stream.max_kd19_window("ACDEF", window=0)
+    with pytest.raises(ValueError, match="non-empty"):
+        pfam_stream.max_kd19_window("")
+    with pytest.raises(ValueError, match="non-canonical"):
+        pfam_stream.max_kd19_window("ACDEFX")
+    with pytest.raises(ValueError, match="non-canonical"):
+        pfam_stream.max_kd19_window("ACDEFé")
+
+
+def test_filter_tm_families_rejects_membrane_and_backfills() -> None:
+    soluble_seq = "DKERQNDKERQNDKERQNDKERQNDKERQNDKERQNDKERQN"
+    tm_seq = "D" * 15 + "ILVFILVFILVFILVFILV" + "K" * 15
+    candidates = (
+        pfam_stream.SelectedFamily(
+            pfam_acc="PF00001",
+            total_valid_count=500,
+            records=tuple((f"S1_{i}", soluble_seq) for i in range(4)),
+        ),
+        pfam_stream.SelectedFamily(
+            pfam_acc="PF01694",
+            total_valid_count=450,
+            records=(
+                ("TM_0", tm_seq),
+                ("TM_1", tm_seq),
+                ("TM_2", soluble_seq),
+                ("TM_3", soluble_seq),
+            ),
+        ),
+        pfam_stream.SelectedFamily(
+            pfam_acc="PF00002",
+            total_valid_count=400,
+            # Exactly 1/4 = 0.25 meets max_tm_family_frac=0.25 (strict > rejects).
+            records=(
+                ("B_0", tm_seq),
+                ("B_1", soluble_seq),
+                ("B_2", soluble_seq),
+                ("B_3", soluble_seq),
+            ),
+        ),
+        pfam_stream.SelectedFamily(
+            pfam_acc="PF00003",
+            total_valid_count=350,
+            records=tuple((f"S3_{i}", soluble_seq) for i in range(4)),
+        ),
+    )
+
+    kept, rejected = pfam_stream.filter_tm_families(
+        candidates,
+        num_families=2,
+        tm_window=19,
+        tm_kd_threshold=1.6,
+        max_tm_family_frac=0.25,
+    )
+    assert [fam.pfam_acc for fam in kept] == ["PF00001", "PF00002"]
+    assert [fam.pfam_acc for fam in rejected] == ["PF01694"]
+
+    with pytest.raises(ValueError, match="Invalid TM filter"):
+        pfam_stream.filter_tm_families(candidates, num_families=2, max_tm_family_frac=1.5)
