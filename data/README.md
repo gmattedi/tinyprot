@@ -107,3 +107,17 @@ uv run python data/prepare_globular.py \
   --swissprot-dir data \
   --threads 8
 ```
+
+## Pfam-A Globular Domain Preparation (`prepare_pfam.py`)
+
+`data/prepare_pfam.py` builds a homolog-rich globular domain dataset conforming to the same Parquet schema and `metadata.json` contract by streaming EMBL-EBI Pfam-A (`Pfam-A.hmm.dat.gz` and `Pfam-A.fasta.gz`) directly over HTTP with bounded memory (or from local plain/gzip files via `--hmm-dat-path` and `--fasta-path`).
+
+- **Globular Domain Filtering:** Parses Stockholm HMM metadata and keeps only `TP == "Domain"` families whose model length falls in `55..240` (default) and whose identifier and description exclude membrane, coiled-coil, disordered, repeat, and structural viral/flagellar terms.
+- **Single-Pass Top-K Selection:** Streams `Pfam-A.fasta.gz` once, skips ineligible families immediately, filters canonical 20-AA domains in `50..254`, maintains a deterministic per-family min-hash reservoir (default `4,200` sequences) alongside family counts, selects the Top-`256` largest globular families, and removes exact cross-family duplicates.
+- **Cluster-Aware Splits & Train-Only Stats:** Clusters sequences within each selected family via deterministic 4-mer Jaccard greedy leader clustering (default threshold `0.15`) and assigns entire clusters to `train`, `val`, or `test` (`val_per_family=12`, `test_per_family=12`) so held-out clusters never leak into `train`. Physicochemical property normalization statistics are fit strictly on `train`.
+
+```bash
+uv run python data/prepare_pfam.py \
+  --output-dir data_v03 \
+  --threads 8
+```
