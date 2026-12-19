@@ -51,6 +51,7 @@ EXCLUDED_FAMILY_TERMS: Final = (
 
 _GZIP_MAGIC: Final = b"\x1f\x8b"
 _HTTP_CHUNK_BYTES: Final = 131_072
+_CANONICAL_AA_SET: Final = frozenset(vocab.AMINO_ACIDS)
 
 logger = logging.getLogger(__name__)
 
@@ -99,16 +100,21 @@ def hash_key(seed: int, text: str) -> int:
 
 def _iter_gzip_bytes(chunks: Iterable[bytes]) -> Iterator[bytes]:
     decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    fed_bytes = False
     for chunk in chunks:
         data = chunk
         while data:
+            fed_bytes = True
             if out := decomp.decompress(data):
                 yield out
             if decomp.eof:
                 data = decomp.unused_data
                 decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                fed_bytes = False
             else:
                 break
+    if fed_bytes and not decomp.eof:
+        raise EOFError("Truncated gzip stream: ended before end-of-stream marker.")
     if flushed := decomp.flush():
         yield flushed
 
@@ -137,9 +143,9 @@ def iter_decompressed_lines(chunks: Iterable[bytes]) -> Iterator[str]:
         parts = (tail + block).split(b"\n")
         tail = parts.pop()
         for part in parts:
-            yield part.decode("utf-8", errors="replace")
+            yield part.removesuffix(b"\r").decode("utf-8", errors="replace")
     if tail:
-        yield tail.decode("utf-8", errors="replace")
+        yield tail.removesuffix(b"\r").decode("utf-8", errors="replace")
 
 
 def iter_text_source(
@@ -356,7 +362,7 @@ def select_top_pfam_families(
 
         acc = raw_acc.strip()
         seq = raw_seq.strip().upper()
-        if acc and min_seq_len <= len(seq) <= max_seq_len and vocab.is_canonical_sequence(seq):
+        if acc and min_seq_len <= len(seq) <= max_seq_len and set(seq).issubset(_CANONICAL_AA_SET):
             _update_family_reservoir(active, acc, seq, max_per_family=max_per_family, seed=seed)
 
     if active is not None:

@@ -96,7 +96,7 @@ def _best_matching_cluster(
         if (postings := inverted.get(kmer)) is not None:
             overlaps.update(postings)
     len_s = len(kmers)
-    min_inter = math.ceil(threshold * len_s)
+    min_inter = int(threshold * len_s)
     best_cid = -1
     best_jacc = -1.0
     for cid, inter in overlaps.items():

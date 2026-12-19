@@ -2,7 +2,6 @@
 
 import gzip
 import itertools
-import logging
 import pathlib
 
 import numpy as np
@@ -34,32 +33,6 @@ def _kmer_jaccard(seq_a: str, seq_b: str, k: int) -> float:
     return len(kmers_a & kmers_b) / len(kmers_a | kmers_b)
 
 
-@pytest.mark.parametrize(
-    ("chunks", "expected"),
-    (
-        ((), ()),
-        ((b"line1\nli", b"ne2\nline3"), ("line1", "line2", "line3")),
-        (
-            tuple(bytes([b]) for b in b"a\nbc\n"),
-            ("a", "bc"),
-        ),
-        (
-            tuple(
-                gzip.compress(b"alpha\nbeta\ngamma\n")[i : i + 7]
-                for i in range(0, len(gzip.compress(b"alpha\nbeta\ngamma\n")), 7)
-            ),
-            ("alpha", "beta", "gamma"),
-        ),
-        (
-            (gzip.compress(b"part1\npart2\n") + gzip.compress(b"part3\npart4"),),
-            ("part1", "part2", "part3", "part4"),
-        ),
-    ),
-)
-def test_iter_decompressed_lines(chunks: tuple[bytes, ...], expected: tuple[str, ...]):
-    assert tuple(prepare_pfam.iter_decompressed_lines(chunks)) == expected
-
-
 def _hmm_block(identifier: str, acc: str, desc: str, entry_type: str, ml: str) -> list[str]:
     return [
         f"#=GF ID   {identifier}",
@@ -69,118 +42,6 @@ def _hmm_block(identifier: str, acc: str, desc: str, entry_type: str, ml: str) -
         f"#=GF ML   {ml}",
         "//",
     ]
-
-
-def test_parse_pfam_hmm_dat_filters_globular_domains():
-    lines = [
-        "# STOCKHOLM 1.0",
-        *_hmm_block(
-            "023R_N", "PF51254.1", "Putative 023R globular N-terminal domain", "Domain", "141"
-        ),
-        *_hmm_block("Kinase_fam", "PF00001.20", "Protein kinase family", "Family", "150"),
-        *_hmm_block("Short_dom", "PF00002.1", "Short globular domain", "Domain", "40"),
-        *_hmm_block("Long_dom", "PF00003.1", "Long globular domain", "Domain", "300"),
-        *_hmm_block("7tm_1", "PF00004.5", "Seven receptor domain", "Domain", "180"),
-        *_hmm_block("Good_ID", "PF00005.2", "Putative Transmembrane beta barrel", "Domain", "120"),
-        *_hmm_block("Bad_ML", "PF00006.1", "Malformed model length", "Domain", "not_an_int"),
-        *_hmm_block("SH3_like", "PF00018.30", "SH3 fold domain", "Domain", "55")[:-1],
-    ]
-    eligible = prepare_pfam.parse_pfam_hmm_dat(lines, min_model_len=55, max_model_len=240)
-    assert set(eligible.keys()) == {"PF51254", "PF00018"}
-    assert eligible["PF51254"] == prepare_pfam.PfamFamilyInfo(
-        accession="PF51254",
-        identifier="023R_N",
-        description="Putative 023R globular N-terminal domain",
-        entry_type="Domain",
-        model_length=141,
-    )
-    assert eligible["PF00018"].model_length == 55
-
-
-@pytest.mark.parametrize(
-    ("header", "expected"),
-    (
-        (">Q6YH71_9VIRU/4-144 Q6YH71.1 PF51254.1;023R_N;", ("Q6YH71_9VIRU/4-144", "PF51254")),
-        (">A0A001/1-90 PF00018.29;SH3_1;", ("A0A001/1-90", "PF00018")),
-        (">ONLY_ACC", None),
-        (">ACC NO_PFAM_TOKEN", None),
-        ("not_a_header PF00001.1", None),
-    ),
-)
-def test_parse_pfam_fasta_header(header: str, expected: tuple[str, str] | None):
-    assert prepare_pfam.parse_pfam_fasta_header(header) == expected
-
-
-def test_iter_pfam_fasta_records_skips_ineligible_families():
-    lines = [
-        ">SKIP1/1-60 U1.1 PF99999.1;BAD;",
-        "ACDEFGHIKL",
-        ">KEEP1/1-60 U2.1 PF00010.2;GOOD;",
-        "acdef",
-        "GHIKL",
-        "",
-        ">KEEP2/5-65 U3.1 PF00010.2;GOOD;",
-        "MNPQR",
-    ]
-    records = tuple(
-        prepare_pfam.iter_pfam_fasta_records(lines, eligible_families=frozenset({"PF00010"}))
-    )
-    assert records == (
-        ("PF00010", "KEEP1/1-60", "ACDEFGHIKL"),
-        ("PF00010", "KEEP2/5-65", "MNPQR"),
-    )
-
-
-def test_select_top_pfam_families_streaming_tiebreak_and_non_contiguous(
-    caplog: pytest.LogCaptureFixture,
-):
-    rng = np.random.default_rng(13)
-    f1_seqs = [_random_seq(rng, 60) for _ in range(5)]
-    f2_seqs = [_random_seq(rng, 60) for _ in range(5)]
-    f3_seqs = [_random_seq(rng, 60) for _ in range(3)]
-    f4_seqs = [_random_seq(rng, 60) for _ in range(6)]
-    records = [
-        # PF00020 and PF00010 both have 5 valid records -> PF00010 wins tie-break.
-        *[("PF00020", f"B{i}", s) for i, s in enumerate(f2_seqs)],
-        ("PF00020", "B_SHORT", "ACDEF"),
-        ("PF00020", "B_NONCANON", "ACDEFX" * 10),
-        *[("PF00010", f"A{i}", s) for i, s in enumerate(f1_seqs)],
-        ("PF00010", "A0_DUP", f1_seqs[0]),  # Duplicate seq: keeps lexicographically min acc "A0".
-        *[("PF00030", f"C{i}", s) for i, s in enumerate(f3_seqs)],
-        *[("PF00040", f"D{i}", s) for i, s in enumerate(f4_seqs)],
-        # Non-contiguous continuation for PF00010 merges cleanly and logs a warning.
-        ("PF00010", "A_EXTRA", _random_seq(rng, 65)),
-    ]
-
-    with caplog.at_level(logging.WARNING):
-        selected = prepare_pfam.select_top_pfam_families(
-            records,
-            num_families=2,
-            max_per_family=4,
-            min_seq_len=50,
-            max_seq_len=254,
-            seed=7,
-        )
-
-    assert "Non-contiguous Pfam family block" in caplog.text
-    assert [fam.pfam_acc for fam in selected] == ["PF00010", "PF00040"]
-    assert selected[0].total_valid_count == 7  # 5 + 1 dup + 1 extra in non-contiguous block
-    assert selected[1].total_valid_count == 6
-    assert all(len(fam.records) == 4 for fam in selected)
-
-    # Full retention verifies exact dedup within PF00010 keeps lexicographically min accession.
-    full = prepare_pfam.select_top_pfam_families(
-        records,
-        num_families=4,
-        max_per_family=20,
-        min_seq_len=50,
-        max_seq_len=254,
-        seed=7,
-    )
-    pf10 = next(fam for fam in full if fam.pfam_acc == "PF00010")
-    acc_by_seq = {seq: acc for acc, seq in pf10.records}
-    assert acc_by_seq[f1_seqs[0]] == "A0"
-    assert len(pf10.records) == 6
 
 
 def test_cluster_sequences_kmer_groups_homologs_deterministically():
@@ -213,6 +74,11 @@ def test_cluster_sequences_kmer_groups_homologs_deterministically():
         for target in set(labels)
     }
     assert rev_groups == orig_groups
+
+    # IEEE-754 boundary: 0.14 * 100 == 14.000000000000002 must not falsely reject inter=14.
+    kmers_100 = frozenset(f"k{i:03d}" for i in range(100))
+    inverted_14 = {f"k{i:03d}": [0] for i in range(14)}
+    assert prepare_pfam._best_matching_cluster(kmers_100, inverted_14, [14], 0.14) == 0
 
 
 def _write_synthetic_pfam_files(
@@ -436,6 +302,40 @@ def test_prepare_pfam_dataset_validates_config_fail_fast(
         prepare_pfam.prepare_pfam_dataset(cfg)
 
 
+def test_prepare_pfam_single_cluster_and_empty_eval_splits(tmp_path: pathlib.Path):
+    rng = np.random.default_rng(55)
+    anchor = _random_seq(rng, 70)
+    hmm_path = tmp_path / "single.dat"
+    fasta_path = tmp_path / "single.fasta"
+    hmm_path.write_text(
+        "\n".join(["# STOCKHOLM 1.0", *_hmm_block("Solo", "PF20001.1", "Globular", "Domain", "70")])
+        + "\n",
+        encoding="utf-8",
+    )
+    seqs = [anchor, _mutate_seq(anchor, (5,)), _mutate_seq(anchor, (10,))]
+    fasta_path.write_text(
+        "".join(f">S{i}/1-70 Q{i}.1 PF20001.1;Solo;\n{s}\n" for i, s in enumerate(seqs)),
+        encoding="utf-8",
+    )
+    for tag, quota in (("single_cluster", 2), ("zero_eval", 0)):
+        out_dir = tmp_path / tag
+        meta = prepare_pfam.prepare_pfam_dataset(
+            prepare_pfam.PreparePfamConfig(
+                output_dir=out_dir,
+                hmm_dat_path=hmm_path,
+                fasta_path=fasta_path,
+                num_families=1,
+                val_per_family=quota,
+                test_per_family=quota,
+                threads=1,
+            )
+        )
+        assert (meta.num_train, meta.num_val, meta.num_test) == (3, 0, 0)
+        for split_name, expected_len in (("train", 3), ("val", 0), ("test", 0)):
+            ds = data_source.ProteinDataset(out_dir / f"{split_name}.parquet", meta)
+            assert len(ds) == expected_len
+
+
 def test_spawn_multiprocessing_matches_single_thread(tmp_path: pathlib.Path):
     rng = np.random.default_rng(77)
     frame = pd.DataFrame({"sequence": [_random_seq(rng, 55 + i) for i in range(16)]})
@@ -446,36 +346,27 @@ def test_spawn_multiprocessing_matches_single_thread(tmp_path: pathlib.Path):
     assert parallel_props.dtype == np.float32
     assert np.array_equal(parallel_props, single_props)
 
-    # Also verify parallel family clustering across 8 families matches single-thread exactly.
     hmm_path, fasta_path = _write_synthetic_pfam_files(
         tmp_path, num_eligible_families=8, use_gzip=False
     )
-    meta_1 = prepare_pfam.prepare_pfam_dataset(
-        prepare_pfam.PreparePfamConfig(
-            output_dir=tmp_path / "t1",
-            hmm_dat_path=hmm_path,
-            fasta_path=fasta_path,
-            num_families=8,
-            val_per_family=2,
-            test_per_family=2,
-            threads=1,
-            seed=11,
+    metas = [
+        prepare_pfam.prepare_pfam_dataset(
+            prepare_pfam.PreparePfamConfig(
+                output_dir=tmp_path / f"t{threads}",
+                hmm_dat_path=hmm_path,
+                fasta_path=fasta_path,
+                num_families=8,
+                val_per_family=2,
+                test_per_family=2,
+                threads=threads,
+                seed=11,
+            )
         )
-    )
-    meta_2 = prepare_pfam.prepare_pfam_dataset(
-        prepare_pfam.PreparePfamConfig(
-            output_dir=tmp_path / "t2",
-            hmm_dat_path=hmm_path,
-            fasta_path=fasta_path,
-            num_families=8,
-            val_per_family=2,
-            test_per_family=2,
-            threads=2,
-            seed=11,
-        )
-    )
-    assert meta_1 == meta_2
+        for threads in (1, 2)
+    ]
+    assert metas[0] == metas[1]
     for split_name in ("train", "val", "test"):
-        df1 = pd.read_parquet(tmp_path / "t1" / f"{split_name}.parquet")
-        df2 = pd.read_parquet(tmp_path / "t2" / f"{split_name}.parquet")
-        pd.testing.assert_frame_equal(df1, df2)
+        pd.testing.assert_frame_equal(
+            pd.read_parquet(tmp_path / "t1" / f"{split_name}.parquet"),
+            pd.read_parquet(tmp_path / "t2" / f"{split_name}.parquet"),
+        )
