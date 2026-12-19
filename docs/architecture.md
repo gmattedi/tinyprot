@@ -61,9 +61,9 @@ $$
 
 Fast paths execute a single forward pass when `cfg_scale == 0.0` (unconditional) or `cfg_scale == 1.0` (conditional).
 
-### Ancestral MDLM, Confidence-Guided ReMDM & ReMDM-cap
+### Ancestral MDLM, ReMDM & Max-Probability Confidence Unmasking
 
-Default sampling uses `sampler="ancestral"`, `num_steps=64`, `temperature=1.0`, and `cfg_scale=1.5` (with `remask_rate=0.05` pre-configured for `remdm` / `remdm_cap`):
+Default sampling uses `sampler="ancestral"`, `num_steps=64`, `temperature=1.0`, and `cfg_scale=1.5` (with `remask_rate=0.05` pre-configured for `remdm` / `remdm_cap` and `gumbel_noise_scale=0.5` for `maxprob_conf`):
 
 - **Ancestral MDLM (`sampler="ancestral"`, default):** Each masked free position independently unmasks with probability $p_{\text{unmask}} = \frac{\alpha(s) - \alpha(t)}{1 - \alpha(t)}$ (and $1.0$ on the final step $s = 0$).
 - **Confidence-Guided ReMDM (`sampler="remdm"`):** Reconsiders low-confidence unmasked tokens while preserving the marginal unmasked schedule $\alpha(s)$:
@@ -71,6 +71,7 @@ Default sampling uses `sampler="ancestral"`, `num_steps=64`, `temperature=1.0`, 
   2. Compensates the unmasking probability to $p_{\text{unmask}} = \operatorname{clip}\!\bigl(\frac{\alpha(s) - \alpha(t) + \sigma_t \alpha(t)}{1 - \alpha(t)}, 0, 1\bigr)$.
   3. Whenever a masked token unmasks, stores its un-tempered ($T = 1.0$) **guided** masked-time confidence (`guided_log_probs(..., temperature=1.0)`, the only logits supervised under SUBS MDLM—logits at already-unmasked positions are never read). Ranks **already-unmasked** free tokens from prior steps (not tokens unmasked in the current step) by their stored confidence (with $10^{-6}$ uniform tie-breaking jitter) and remasks the lowest $k = \lfloor \sigma_t N_{\text{unmasked}} \rfloor$ positions.
 - **ReMDM-cap (`sampler="remdm_cap"`):** Uses the same capped $\sigma_t$ and compensated $p_{\text{unmask}}$ schedule, but remasks each currently unmasked free token independently and uniformly with probability $\sigma_t$ for unbiased confidence-free exploration.
+- **Max-Probability Confidence (`sampler="maxprob_conf"`):** Forward-only schedule-aligned top-$k$ unmasking that never remasks already-unmasked or clamped tokens. At each step $t \to s$, it scores masked free positions by un-tempered peak log-probability $\max_a \log p_\theta(a \mid z_t) + \gamma t \cdot \operatorname{Gumbel}(0, 1)$ (independent of the sampled candidate to avoid common-AA runaway), computes $k = \operatorname{clip}\!\bigl(m_{\text{cur}} - \operatorname{round}(N_{\text{free}}(1 - \alpha(s))), 0, m_{\text{cur}}\bigr)$, and unmasks the top-$k$ highest-scoring positions using candidates drawn from the temperature-scaled CFG distribution.
 
 ## Modular Model (`Featurizer` / `Trunk` / `Head`)
 

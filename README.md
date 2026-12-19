@@ -82,7 +82,7 @@ Sample outputs from the pretrained checkpoint:
 
 - **Conditioning & embeddings:** 24-token vocabulary (20 canonical amino acids + 4 special tokens), sinusoidal diffusion-time embeddings, 6 continuous physicochemical properties, and categorical superkingdom / top-256 Pfam embeddings trained for classifier-free guidance.
 - **Backbone:** 12-layer Diffusion Transformer (DiT) with Pre-RMSNorm, QK-RMSNorm, RoPE, AdaLN-Single, and SwiGLU.
-- **Discrete diffusion:** Continuous-time absorbing-state MDLM (SUBS parameterization) with ancestral (default), confidence-guided ReMDM, and ReMDM-cap reverse samplers, log-probability CFG, and a unified prompt DSL for inpainting, scaffolding, and outpainting.
+- **Discrete diffusion:** Continuous-time absorbing-state MDLM (SUBS parameterization) with ancestral (default), confidence-guided ReMDM, ReMDM-cap, and max-probability confidence unmasking reverse samplers, log-probability CFG, and a unified prompt DSL for inpainting, scaffolding, and outpainting.
 
 See [`docs/architecture.md`](docs/architecture.md) for equations, hyperparameters, and module details.
 

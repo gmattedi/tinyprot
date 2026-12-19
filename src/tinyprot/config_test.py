@@ -115,6 +115,7 @@ def test_v1_run_config_json_loads_with_v2_defaults():
     assert loaded.train.weight_decay == 0.01
     assert loaded.train.logit_z_loss_weight == 1e-4
     assert loaded.sampling.sampler is config.SamplerType.REMDM
+    assert loaded.sampling.gumbel_noise_scale == 0.5
     assert loaded.num_steps == 50_000
 
 
@@ -160,6 +161,7 @@ def test_v1_run_config_json_loads_with_v2_defaults():
         ),
         (lambda: config.SamplingConfig(temperature=float("inf")), "finite"),
         (lambda: config.SamplingConfig(cfg_scale=float("nan")), "finite"),
+        (lambda: config.SamplingConfig(gumbel_noise_scale=float("nan")), "finite"),
         (lambda: config.SampleConfig(gravy=float("nan")), "finite"),
         (lambda: config.SampleConfig(isoelectric_point=15.0), "less than or equal to 14"),
         (lambda: config.SampleConfig(aromaticity=1.5), "less than or equal to 1"),
