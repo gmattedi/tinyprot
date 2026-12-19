@@ -278,7 +278,7 @@ def build_job_plan(
     vertex_strategy = "SPOT" if is_spot else "STANDARD"
     hourly_rate = gpu_spec.spot_usd_per_hr if is_spot else gpu_spec.ondemand_usd_per_hr
 
-    data_prefix = config.data_prefix.strip("/")
+    data_prefix = config.data_prefix.strip().strip("/")
     if not data_prefix:
         raise ValueError(f"data_prefix must be non-empty, got {config.data_prefix!r}.")
 

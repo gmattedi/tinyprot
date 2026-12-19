@@ -214,8 +214,9 @@ def test_rejects_non_positive_overrides(
     (
         ("tinyprot/data", "/gcs/demo-proj-tinyprot/tinyprot/data"),
         ("tinyprot/data_v02/", "/gcs/demo-proj-tinyprot/tinyprot/data_v02"),
-        ("/tinyprot/data_v02/", "/gcs/demo-proj-tinyprot/tinyprot/data_v02"),
+        (" /tinyprot/data_v02/ ", "/gcs/demo-proj-tinyprot/tinyprot/data_v02"),
         ("", None),
+        ("   ", None),
         ("///", None),
     ),
 )

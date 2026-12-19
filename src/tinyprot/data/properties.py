@@ -1,6 +1,7 @@
 """Deterministic physicochemical property calculators and taxonomy enums."""
 
 import collections
+from collections.abc import Sequence
 import enum
 import math
 from typing import Final, Self
@@ -193,6 +194,13 @@ def compute_properties(seq: str) -> np.ndarray:
     """Computes the six continuous properties in canonical order as float32."""
     values = compute_properties_dict(seq)
     return np.array([values[name] for name in CONT_PROPERTY_NAMES], dtype=np.float32)
+
+
+def compute_properties_chunk(seqs: Sequence[str]) -> np.ndarray:
+    """Computes the six continuous properties for a sequence batch as float32."""
+    if not seqs:
+        return np.empty((0, NUM_CONT_PROPERTIES), dtype=np.float32)
+    return np.stack([compute_properties(seq) for seq in seqs], axis=0)
 
 
 def _as_property_array(values: np.ndarray) -> np.ndarray:

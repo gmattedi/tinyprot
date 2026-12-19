@@ -80,16 +80,19 @@ def test_sample_globular_fasta_filtering_reproducibility_and_dedup():
 
     assert sample_a == sample_b
     assert sample_a != sample_other_seed
-    assert 0 < len(sample_a) <= 6
+    assert len(sample_a) == 6
+    assert len({seq for _, seq in sample_a}) == 6
     assert all(50 <= len(seq) <= 254 for _, seq in sample_a)
     assert all(vocab.is_canonical_sequence(seq) for _, seq in sample_a)
 
-    # Full retention deduplicates exact duplicate sequence MGYP_DUP_0.
+    # Full retention deduplicates exact duplicate sequence MGYP_DUP_0 and keeps min accession.
     all_retained = prepare_globular.sample_globular_fasta(
         records, total_target=50, min_seq_len=50, max_seq_len=254, seed=11
     )
     retained_seqs = [seq for _, seq in all_retained]
     assert len(retained_seqs) == len(set(retained_seqs)) == len(unique_seqs)
+    acc_by_seq = {seq: acc for acc, seq in all_retained}
+    assert acc_by_seq[unique_seqs[0]] == "MGYP000"
 
 
 def _write_synthetic_swissprot_dir(
@@ -346,6 +349,8 @@ def test_prepare_globular_dataset_pure_globular_without_swissprot(tmp_path: path
         ({"train_globular_size": -1}, "quotas must be >= 0"),
         ({"threads": 0}, "threads"),
         ({"http_timeout_s": 0.0}, "http_timeout_s"),
+        ({"http_timeout_s": float("nan")}, "http_timeout_s"),
+        ({"http_timeout_s": float("inf")}, "http_timeout_s"),
     ),
 )
 def test_prepare_globular_dataset_validates_config_fail_fast(
@@ -361,3 +366,15 @@ def test_prepare_globular_dataset_validates_config_fail_fast(
     )
     with pytest.raises(ValueError, match=match):
         prepare_globular.prepare_globular_dataset(cfg)
+
+
+def test_ensure_properties_spawn_pool_matches_single_thread():
+    rng = np.random.default_rng(77)
+    frame = pd.DataFrame({"sequence": [_random_seq(rng, 55 + i) for i in range(16)]})
+    single = prepare_globular._ensure_properties(frame, threads=1)
+    parallel = prepare_globular._ensure_properties(
+        frame, threads=2, parallel_min_rows=4, chunk_size=5
+    )
+    assert parallel.dtype == np.float32
+    assert parallel.shape == (16, properties.NUM_CONT_PROPERTIES)
+    assert np.array_equal(parallel, single)

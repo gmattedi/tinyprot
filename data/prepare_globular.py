@@ -10,6 +10,8 @@ import concurrent.futures
 import dataclasses
 import hashlib
 import heapq
+import math
+import multiprocessing
 import pathlib
 from typing import Final
 
@@ -94,8 +96,7 @@ def iter_fasta_records(lines: Iterable[str]) -> Iterator[tuple[str, str]]:
         if line.startswith(">"):
             if current_acc is not None and seq_parts:
                 yield current_acc, "".join(seq_parts).upper()
-            tokens = line[1:].strip().split()
-            current_acc = tokens[0] if tokens else None
+            current_acc = next(iter(line[1:].strip().split()), None)
             seq_parts = []
         elif current_acc is not None:
             seq_parts.append(line)
@@ -111,21 +112,28 @@ def _iter_fasta_source(cfg: PrepareGlobularConfig) -> Iterator[tuple[str, str]]:
     # Lazy import keeps the module importable without the optional data extra.
     import httpx  # noqa: PLC0415
 
-    with httpx.stream(
-        "GET", cfg.fasta_url, follow_redirects=True, timeout=cfg.http_timeout_s
-    ) as resp:
+    timeout = httpx.Timeout(connect=30.0, read=cfg.http_timeout_s, write=30.0, pool=30.0)
+    with httpx.stream("GET", cfg.fasta_url, follow_redirects=True, timeout=timeout) as resp:
         resp.raise_for_status()
         yield from iter_fasta_records(resp.iter_lines())
 
 
-def _dedupe_ordered_heap(heap: Sequence[tuple[int, str, str]]) -> tuple[tuple[str, str], ...]:
-    seen: set[str] = set()
-    retained: list[tuple[str, str]] = []
-    for _, acc, seq in sorted(heap, key=lambda entry: (-entry[0], entry[1])):
-        if seq not in seen:
-            seen.add(seq)
-            retained.append((acc, seq))
-    return tuple(retained)
+def _update_reservoir(
+    heap: list[tuple[int, str]],
+    in_heap_acc: dict[str, str],
+    candidate: tuple[int, str, str],
+    total_target: int,
+) -> None:
+    neg_key, acc, seq = candidate
+    if seq in in_heap_acc:
+        in_heap_acc[seq] = min(in_heap_acc[seq], acc)
+    elif len(heap) < total_target:
+        heapq.heappush(heap, (neg_key, seq))
+        in_heap_acc[seq] = acc
+    elif neg_key > heap[0][0]:
+        _, evicted = heapq.heapreplace(heap, (neg_key, seq))
+        del in_heap_acc[evicted]
+        in_heap_acc[seq] = acc
 
 
 def sample_globular_fasta(
@@ -136,27 +144,26 @@ def sample_globular_fasta(
     max_seq_len: int,
     seed: int,
 ) -> tuple[tuple[str, str], ...]:
-    """Uniformly samples canonical sequences without replacement via min-hash."""
-    if total_target < 0:
-        raise ValueError(f"total_target must be >= 0, got {total_target}.")
-    if min_seq_len < 1 or min_seq_len > max_seq_len:
-        raise ValueError(f"Invalid length bounds: {min_seq_len}..{max_seq_len}.")
+    """Uniformly samples unique canonical sequences without replacement via min-hash."""
+    if total_target < 0 or min_seq_len < 1 or min_seq_len > max_seq_len:
+        raise ValueError(f"Invalid target={total_target} or bounds {min_seq_len}..{max_seq_len}.")
     if total_target == 0:
         return ()
-    heap: list[tuple[int, str, str]] = []
+    heap: list[tuple[int, str]] = []
+    in_heap_acc: dict[str, str] = {}
     for raw_acc, raw_seq in records:
         acc, seq = raw_acc.strip(), raw_seq.strip().upper()
         if not acc or not (min_seq_len <= len(seq) <= max_seq_len):
             continue
-        if not vocab.is_canonical_sequence(seq):
+        neg_key = -_hash_key(seed, seq)
+        if len(heap) == total_target and neg_key < heap[0][0]:
             continue
-        key = _hash_key(seed, acc)
-        item = (-key, acc, seq)
-        if len(heap) < total_target:
-            heapq.heappush(heap, item)
-        elif -key > heap[0][0]:
-            heapq.heapreplace(heap, item)
-    return _dedupe_ordered_heap(heap)
+        if vocab.is_canonical_sequence(seq):
+            _update_reservoir(heap, in_heap_acc, (neg_key, acc, seq), total_target)
+    return tuple(
+        (in_heap_acc[seq], seq)
+        for _, seq in sorted(heap, key=lambda entry: (-entry[0], in_heap_acc[entry[1]]))
+    )
 
 
 def _normalize_pfam_list(raw: object) -> tuple[str, ...]:
@@ -170,6 +177,12 @@ def _normalize_pfam_list(raw: object) -> tuple[str, ...]:
 
 def _empty_split_frame() -> pd.DataFrame:
     return pd.DataFrame(columns=list(data_source.REQUIRED_PARQUET_COLUMNS))
+
+
+def _require_dataframe(obj: object) -> pd.DataFrame:
+    if not isinstance(obj, pd.DataFrame):
+        raise TypeError(f"Expected DataFrame, got {type(obj).__name__}.")
+    return obj
 
 
 def load_swissprot_pfam_split(
@@ -214,9 +227,7 @@ def load_swissprot_pfam_split(
             accs[i],
         ),
     )
-    out = filtered.iloc[order[:max_rows]].reset_index(drop=True)
-    assert isinstance(out, pd.DataFrame)
-    return out
+    return _require_dataframe(filtered.iloc[order[:max_rows]].reset_index(drop=True))
 
 
 def _globular_rows_to_frame(records: Sequence[tuple[str, str]]) -> pd.DataFrame:
@@ -245,16 +256,18 @@ def _combine_and_dedupe(
     combined = frames[0] if len(frames) == 1 else pd.concat(frames, ignore_index=True)
     if excluded:
         combined = combined.loc[~combined["sequence"].isin(excluded)]
-    out = combined.drop_duplicates(subset=["sequence"], keep="first").reset_index(drop=True)
-    assert isinstance(out, pd.DataFrame)
-    return out
+    return _require_dataframe(
+        combined.drop_duplicates(subset=["sequence"], keep="first").reset_index(drop=True)
+    )
 
 
-def _compute_props_chunk(sequences: Sequence[str]) -> np.ndarray:
-    return np.stack([properties.compute_properties(seq) for seq in sequences], axis=0)
-
-
-def _ensure_properties(frame: pd.DataFrame, *, threads: int) -> np.ndarray:
+def _ensure_properties(
+    frame: pd.DataFrame,
+    *,
+    threads: int,
+    parallel_min_rows: int = _PARALLEL_PROP_MIN_ROWS,
+    chunk_size: int = _PROP_CHUNK_SIZE,
+) -> np.ndarray:
     if frame.empty:
         return np.empty((0, properties.NUM_CONT_PROPERTIES), dtype=np.float32)
     seqs = frame["sequence"].astype(str).tolist()
@@ -267,14 +280,15 @@ def _ensure_properties(frame: pd.DataFrame, *, threads: int) -> np.ndarray:
     if missing.size == 0:
         return props
     target = [seqs[int(i)] for i in missing.tolist()]
-    if threads <= 1 or len(target) < _PARALLEL_PROP_MIN_ROWS:
-        props[missing] = _compute_props_chunk(target)
-        return props
-    chunks = [
-        tuple(target[i : i + _PROP_CHUNK_SIZE]) for i in range(0, len(target), _PROP_CHUNK_SIZE)
-    ]
-    with concurrent.futures.ProcessPoolExecutor(max_workers=threads) as executor:
-        props[missing] = np.concatenate(list(executor.map(_compute_props_chunk, chunks)), axis=0)
+    if threads <= 1 or len(target) < parallel_min_rows:
+        props[missing] = properties.compute_properties_chunk(target)
+    else:
+        chunks = [tuple(target[i : i + chunk_size]) for i in range(0, len(target), chunk_size)]
+        mp_ctx = multiprocessing.get_context("spawn")
+        with concurrent.futures.ProcessPoolExecutor(max_workers=threads, mp_context=mp_ctx) as pool:
+            props[missing] = np.concatenate(
+                list(pool.map(properties.compute_properties_chunk, chunks)), axis=0
+            )
     return props
 
 
@@ -312,7 +326,7 @@ def _validate_config(cfg: PrepareGlobularConfig) -> None:
     sp_q = (cfg.max_swissprot_train, cfg.max_swissprot_val, cfg.max_swissprot_test)
     if min(*glob_q, *sp_q) < 0:
         raise ValueError("All split size quotas must be >= 0.")
-    if cfg.threads < 1 or cfg.http_timeout_s <= 0.0:
+    if cfg.threads < 1 or not math.isfinite(cfg.http_timeout_s) or cfg.http_timeout_s <= 0.0:
         raise ValueError(f"Invalid threads={cfg.threads} or http_timeout_s={cfg.http_timeout_s}.")
 
 
@@ -321,13 +335,13 @@ def _load_swissprot_mix(
 ) -> tuple[tuple[str, ...], tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]]:
     if cfg.swissprot_dir is None:
         return (), (_empty_split_frame(), _empty_split_frame(), _empty_split_frame())
-    meta = data_source.DatasetMetadata.load_json(cfg.swissprot_dir / "metadata.json")
-    sp_dir = cfg.swissprot_dir
+    sp = cfg.swissprot_dir
+    fams = data_source.DatasetMetadata.load_json(sp / "metadata.json").fold_families
     kw = {"min_seq_len": cfg.min_seq_len, "max_seq_len": cfg.max_seq_len, "seed": cfg.seed}
-    return meta.fold_families, (
-        load_swissprot_pfam_split(sp_dir / "train.parquet", max_rows=cfg.max_swissprot_train, **kw),
-        load_swissprot_pfam_split(sp_dir / "val.parquet", max_rows=cfg.max_swissprot_val, **kw),
-        load_swissprot_pfam_split(sp_dir / "test.parquet", max_rows=cfg.max_swissprot_test, **kw),
+    return fams, (
+        load_swissprot_pfam_split(sp / "train.parquet", max_rows=cfg.max_swissprot_train, **kw),
+        load_swissprot_pfam_split(sp / "val.parquet", max_rows=cfg.max_swissprot_val, **kw),
+        load_swissprot_pfam_split(sp / "test.parquet", max_rows=cfg.max_swissprot_test, **kw),
     )
 
 
@@ -343,20 +357,17 @@ def prepare_globular_dataset(cfg: PrepareGlobularConfig) -> data_source.DatasetM
         max_seq_len=cfg.max_seq_len,
         seed=cfg.seed,
     )
-    val_end, test_end = cfg.val_globular_size, cfg.val_globular_size + cfg.test_globular_size
+    v_end, t_end = cfg.val_globular_size, cfg.val_globular_size + cfg.test_globular_size
     fold_families, (sp_train, sp_val, sp_test) = _load_swissprot_mix(cfg)
 
-    train_df = _combine_and_dedupe(
-        sp_train, _globular_rows_to_frame(records[test_end:]), frozenset()
-    )
+    train_df = _combine_and_dedupe(sp_train, _globular_rows_to_frame(records[t_end:]), frozenset())
     train_seqs = frozenset(train_df["sequence"].astype(str).tolist())
-    val_df = _combine_and_dedupe(sp_val, _globular_rows_to_frame(records[:val_end]), train_seqs)
+    val_df = _combine_and_dedupe(sp_val, _globular_rows_to_frame(records[:v_end]), train_seqs)
     eval_seen = train_seqs | frozenset(val_df["sequence"].astype(str).tolist())
-    test_df = _combine_and_dedupe(
-        sp_test, _globular_rows_to_frame(records[val_end:test_end]), eval_seen
-    )
+    test_df = _combine_and_dedupe(sp_test, _globular_rows_to_frame(records[v_end:t_end]), eval_seen)
 
     splits = _swissprot_split.SplitTables(train=train_df, val=val_df, test=test_df)
+    del records, sp_train, sp_val, sp_test, train_df, val_df, test_df, train_seqs, eval_seen
     if cfg.run_leakage_audit:
         audit = _swissprot_audit.audit_split_leakage(
             splits, threads=cfg.threads, backend=cfg.leakage_audit_backend, work_dir=cfg.work_dir
@@ -375,7 +386,6 @@ def prepare_globular_dataset(cfg: PrepareGlobularConfig) -> data_source.DatasetM
         num_val=len(splits.val),
         num_test=len(splits.test),
     )
-    cfg.output_dir.mkdir(parents=True, exist_ok=True)
     for name, frame in split_frames:
         _write_split_parquet(frame, props[name], cfg.output_dir / f"{name}.parquet")
     metadata.save_json(cfg.output_dir / "metadata.json")

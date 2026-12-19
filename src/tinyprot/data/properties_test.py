@@ -65,6 +65,12 @@ def test_aromaticity_and_vector_order():
     )
     assert np.allclose(props_vec, expected_vec)
 
+    chunk = properties.compute_properties_chunk((seq, "AAAAAAAAAA"))
+    assert chunk.dtype == np.float32
+    assert chunk.shape == (2, 6)
+    assert np.allclose(chunk[0], props_vec)
+    assert properties.compute_properties_chunk(()).shape == (0, 6)
+
 
 @pytest.mark.parametrize("bad_seq", ("MKTX", ""))
 def test_compute_properties_rejects_invalid_sequence(bad_seq: str):
