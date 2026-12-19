@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from tinyprot.data import _swissprot_split, vocab
+from tinyprot.data import swissprot_split, vocab
 
 _AA_ALPHABET = tuple(vocab.AMINO_ACIDS)
 
@@ -25,7 +25,7 @@ def test_load_clusters_tsv_and_missing_mmseqs(
 ) -> None:
     clusters_path = tmp_path / "clusters.tsv"
     clusters_path.write_text("C1\tC1\nC1\tM1\n\nC2\tC2\n", encoding="utf-8")
-    assert _swissprot_split.load_clusters_tsv(clusters_path) == {
+    assert swissprot_split.load_clusters_tsv(clusters_path) == {
         "C1": "C1",
         "M1": "C1",
         "C2": "C2",
@@ -34,11 +34,11 @@ def test_load_clusters_tsv_and_missing_mmseqs(
     bad_path = tmp_path / "bad.tsv"
     bad_path.write_text("C1\tM1\nC2\tM1\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Conflicting clusters"):
-        _swissprot_split.load_clusters_tsv(bad_path)
+        swissprot_split.load_clusters_tsv(bad_path)
 
     monkeypatch.setattr(shutil, "which", lambda _name: None)
     with pytest.raises(RuntimeError, match="MMseqs2"):
-        _swissprot_split.cluster_with_mmseqs(tmp_path / "dummy.fasta", tmp_path / "work")
+        swissprot_split.cluster_with_mmseqs(tmp_path / "dummy.fasta", tmp_path / "work")
 
 
 def test_cluster_with_mmseqs_wraps_called_process_error_as_runtime_error(
@@ -52,7 +52,7 @@ def test_cluster_with_mmseqs_wraps_called_process_error_as_runtime_error(
 
     monkeypatch.setattr(subprocess, "run", _fail_run)
     with pytest.raises(RuntimeError, match="exit code 2") as exc_info:
-        _swissprot_split.cluster_with_mmseqs(tmp_path / "cleaned.fasta", tmp_path / "work")
+        swissprot_split.cluster_with_mmseqs(tmp_path / "cleaned.fasta", tmp_path / "work")
     assert isinstance(exc_info.value.__cause__, subprocess.CalledProcessError)
 
 
@@ -81,7 +81,7 @@ def test_build_splits_stratification_cluster_sizes_and_zero_overlap() -> None:
                 member_to_rep[acc] = rep_acc
 
     cleaned = pd.DataFrame(rows)
-    splits = _swissprot_split.build_splits(
+    splits = swissprot_split.build_splits(
         cleaned, member_to_rep, buckets=buckets, val_size=8, test_size=8, seed=7
     )
 
@@ -121,7 +121,7 @@ def test_build_splits_stratification_cluster_sizes_and_zero_overlap() -> None:
             assert strata_counts.count(expected_stratum) == 2
 
     # Determinism check with the same seed.
-    splits_repeat = _swissprot_split.build_splits(
+    splits_repeat = swissprot_split.build_splits(
         cleaned, member_to_rep, buckets=buckets, val_size=8, test_size=8, seed=7
     )
     assert splits_repeat.val["accession"].tolist() == splits.val["accession"].tolist()

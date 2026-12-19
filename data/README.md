@@ -5,8 +5,7 @@ Reproducible dataset preparation pipelines for `tinyprot`. Each script builds ho
 | Script | Source | Default Length / Buckets | Homology Separation |
 | :--- | :--- | :--- | :--- |
 | `prepare_swissprot.py` | UniProtKB/Swiss-Prot (`reviewed:true`) | `32..510` / `(128, 256, 384, 512)` | MMseqs2 30% id + post-split leakage audit |
-| `prepare_globular.py` | ESM Atlas `highquality_clust30` (+ optional Swiss-Prot mix) | `50..254` / `(128, 256)` | Pre-clustered at 30% id + exact dedup (+ optional audit) |
-| `prepare_pfam.py` | EMBL-EBI Pfam-A globular Domains | `50..254` / `(128, 256)` | Per-family 4-mer Jaccard clustering (threshold `0.15`) |
+| `prepare_pfam.py` | EMBL-EBI Pfam `39.0` globular Domains | `50..254` / `(128, 256)` | Joint cross-family MMseqs2 40% id (`k`-mer fallback) |
 
 Install the `data` extra before running (add `--extra eval` for the optional `pyhmmer` fallback leakage audit when `mmseqs` is not installed):
 
@@ -92,31 +91,20 @@ uv run python data/prepare_swissprot.py --leakage-audit-backend mmseqs
 uv run python data/prepare_swissprot.py --no-run-leakage-audit
 ```
 
-## Globular Dataset (`prepare_globular.py`)
+## Pfam 39.0 Globular Domains (`prepare_pfam.py`)
 
-`data/prepare_globular.py` builds a globular protein dataset via uniform min-hash reservoir sampling over the ESM Atlas `highquality_clust30` FASTA stream (default length `50..254`, static buckets `(128, 256)`).
+`data/prepare_pfam.py` builds a leak-free, membrane-clean globular domain dataset by streaming the pinned EMBL-EBI **Pfam 39.0** release (`Pfam-A.hmm.dat.gz` and `Pfam-A.fasta.gz`) directly over HTTP with bounded memory (or from local plain/gzip files via `--hmm-dat-path` and `--fasta-path`).
 
-- **Streaming Sampling:** Streams the FASTA directly over HTTP (or from a local file via `--input-fasta`) and retains the smallest deterministic 64-bit `blake2b` keys in a bounded heap without writing the full archive to disk.
-- **Optional Pfam-Annotated Swiss-Prot Mixing:** When `--swissprot-dir` points to an existing prepared Swiss-Prot directory, preserves its Top-256 `fold_families` vocabulary and mixes Pfam-annotated rows (prioritizing Top-256 families first) into `train`, `val`, and `test`. Pass `--swissprot-dir None` to build pure globular splits.
-- **Deduplication & Train-Only Stats:** Exact sequence duplicates across `train`, `val`, and `test` are always removed; optional homology leakage auditing can be enabled with `--run-leakage-audit`.
-
-```bash
-uv run python data/prepare_globular.py \
-  --output-dir data_v02 \
-  --swissprot-dir data \
-  --threads 8
-```
-
-## Pfam-A Globular Domains (`prepare_pfam.py`)
-
-`data/prepare_pfam.py` builds a homolog-rich globular domain dataset by streaming EMBL-EBI Pfam-A (`Pfam-A.hmm.dat.gz` and `Pfam-A.fasta.gz`) directly over HTTP with bounded memory (or from local plain/gzip files via `--hmm-dat-path` and `--fasta-path`).
-
-- **Globular Domain Filtering:** Parses Stockholm HMM metadata and keeps only `TP == "Domain"` families whose model length falls in `55..240` (default) and whose identifier and description exclude membrane, coiled-coil, disordered, repeat, and structural viral/flagellar terms.
-- **Single-Pass Top-K Selection:** Streams `Pfam-A.fasta.gz` once, skips ineligible families immediately, filters canonical 20-AA domains in `50..254`, maintains a deterministic per-family min-hash reservoir (default `4,200` sequences) alongside family counts, selects the Top-`256` largest globular families, and removes exact cross-family duplicates.
-- **Cluster-Aware Splits:** Clusters sequences within each selected family via deterministic 4-mer Jaccard greedy leader clustering (default threshold `0.15`) and assigns entire clusters to `train`, `val`, or `test` (`val_per_family=12`, `test_per_family=12`) so held-out clusters never leak into `train`.
+- **Globular Domain & Biophysical TM-Helix Filtering:**
+  - Parses Stockholm HMM metadata and keeps only `TP == "Domain"` families whose model length falls in `55..240` (default) and whose identifier and description exclude membrane, coiled-coil, disordered, repeat, and structural viral/flagellar terms.
+  - Streams the Top `num_families + tm_candidate_buffer` (`256 + 64 = 320`) candidate families in one pass with bounded per-family min-hash reservoirs (default `4,200` sequences), then screens each candidate family with a 19-residue Kyte-Doolittle sliding-window hydropathy detector (`tm_kd_threshold=1.6`, `max_tm_family_frac=0.25`) to purge integral membrane families whose descriptions omit `"membrane"`. Keeps the top `256` passing soluble globular families and removes exact cross-family duplicates.
+- **Joint Cross-Family MMseqs2 40%-ID Clustering:**
+  - By default (`--cluster-backend auto`), writes all globally-deduplicated sequences across all `256` families into one joint FASTA file and runs `mmseqs easy-cluster --min-seq-id 0.40 -c 0.80 --cov-mode 0` so homologous sequences—even across distinct Pfam families in the same Pfam Clan—land in the exact same global cluster (`mmseqs_c<id>`) and can never split across `train`, `val`, and `test`.
+  - Assigns each joint cluster atomically to `train`, `val`, or `test` (`val_per_family=12`, `test_per_family=12`), preserving non-empty `train` for every family and guaranteeing zero cluster overlap globally.
+  - When `mmseqs` is unavailable (or `--cluster-backend kmer` is passed), falls back to deterministic per-family 4-mer Jaccard clustering with a warning.
 
 ```bash
 uv run python data/prepare_pfam.py \
-  --output-dir data_v03 \
+  --output-dir data_v04 \
   --threads 8
 ```

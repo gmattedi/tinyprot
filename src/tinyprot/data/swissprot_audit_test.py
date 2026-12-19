@@ -11,7 +11,7 @@ import pandas as pd
 import pyhmmer
 import pytest
 
-from tinyprot.data import _swissprot_audit, _swissprot_split, vocab
+from tinyprot.data import swissprot_audit, swissprot_split, vocab
 
 _AA_ALPHABET = tuple(vocab.AMINO_ACIDS)
 
@@ -50,7 +50,7 @@ def test_audit_split_leakage_catches_single_domain_in_multidomain_train() -> Non
     multidomain_train = _random_seq(rng, 64) + shared_domain + _random_seq(rng, 64)
     leaking_val_seq = _mutate_seq(shared_domain, (5, 20, 38, 55))
 
-    splits = _swissprot_split.SplitTables(
+    splits = swissprot_split.SplitTables(
         train=_split_df(
             [
                 ("TR_MULTI", multidomain_train),
@@ -60,12 +60,12 @@ def test_audit_split_leakage_catches_single_domain_in_multidomain_train() -> Non
         val=_split_df([("VAL_LEAK", leaking_val_seq), ("VAL_CLEAN", _random_seq(rng, 70))]),
         test=_split_df([("TEST_CLEAN", _random_seq(rng, 80))], superkingdom_id=2),
     )
-    result = _swissprot_audit.audit_split_leakage(
+    result = swissprot_audit.audit_split_leakage(
         splits,
         min_identity=0.30,
         min_coverage=0.80,
         threads=1,
-        backend=_swissprot_audit.LeakageAuditBackend.PYHMMER,
+        backend=swissprot_audit.LeakageAuditBackend.PYHMMER,
     )
 
     assert result.dropped_val == ("VAL_LEAK",)
@@ -115,12 +115,12 @@ def test_alignment_identity_and_coverage_synthetic(
     *,
     exceeds: bool,
 ) -> None:
-    identity, coverage = _swissprot_audit._alignment_identity_and_coverage(aln)
+    identity, coverage = swissprot_audit._alignment_identity_and_coverage(aln)
     assert 0.0 <= identity <= 1.0
     assert identity == pytest.approx(expected_id)
     assert coverage == pytest.approx(expected_cov)
     assert (
-        _swissprot_audit._alignment_exceeds_leakage(aln, min_identity=0.30, min_coverage=0.80)
+        swissprot_audit._alignment_exceeds_leakage(aln, min_identity=0.30, min_coverage=0.80)
         is exceeds
     )
 
@@ -146,13 +146,13 @@ def test_alignment_identity_and_coverage_real_pyhmmer() -> None:
         for hit in top_hits
     }
 
-    exact_id, exact_cov = _swissprot_audit._alignment_identity_and_coverage(
+    exact_id, exact_cov = swissprot_audit._alignment_identity_and_coverage(
         hits_by_name["EXACT"].best_domain.alignment
     )
     assert exact_id == pytest.approx(1.0)
     assert exact_cov == pytest.approx(1.0)
 
-    gapped_id, gapped_cov = _swissprot_audit._alignment_identity_and_coverage(
+    gapped_id, gapped_cov = swissprot_audit._alignment_identity_and_coverage(
         hits_by_name["GAPPED"].best_domain.alignment
     )
     assert 0.0 < gapped_id < 1.0
@@ -165,7 +165,7 @@ def test_audit_split_leakage_mmseqs_backend_thresholds_and_exact_match(
 ) -> None:
     rng = np.random.default_rng(101)
     train_seq_exact = _random_seq(rng, 60)
-    splits = _swissprot_split.SplitTables(
+    splits = swissprot_split.SplitTables(
         train=_split_df([("TR_EXACT", train_seq_exact), ("TR_OTHER", _random_seq(rng, 180))]),
         val=_split_df(
             [
@@ -205,12 +205,12 @@ def test_audit_split_leakage_mmseqs_backend_thresholds_and_exact_match(
     monkeypatch.setattr(subprocess, "run", _fake_mmseqs_run)
 
     work_dir = tmp_path / "work"
-    result = _swissprot_audit.audit_split_leakage(
+    result = swissprot_audit.audit_split_leakage(
         splits,
         min_identity=0.30,
         min_coverage=0.80,
         threads=2,
-        backend=_swissprot_audit.LeakageAuditBackend.MMSEQS,
+        backend=swissprot_audit.LeakageAuditBackend.MMSEQS,
         work_dir=work_dir,
     )
 
@@ -239,12 +239,12 @@ def test_audit_split_leakage_mmseqs_backend_thresholds_and_exact_match(
     assert result.splits.val["accession"].tolist() == ["VAL_LOW_ID", "VAL_CLEAN"]
     assert result.splits.test["accession"].tolist() == ["TEST_LOW_COV"]
 
-    result_tmp = _swissprot_audit.audit_split_leakage(
+    result_tmp = swissprot_audit.audit_split_leakage(
         splits,
         min_identity=0.30,
         min_coverage=0.80,
         threads=2,
-        backend=_swissprot_audit.LeakageAuditBackend.MMSEQS,
+        backend=swissprot_audit.LeakageAuditBackend.MMSEQS,
         work_dir=None,
     )
     assert result_tmp.dropped_val == ("VAL_EXACT", "VAL_QCOV_LEAK")
@@ -258,7 +258,7 @@ def test_audit_split_leakage_mmseqs_errors_and_auto_resolution(
 ) -> None:
     rng = np.random.default_rng(505)
     shared = _random_seq(rng, 64)
-    splits = _swissprot_split.SplitTables(
+    splits = swissprot_split.SplitTables(
         train=_split_df([("TR_0", shared)]),
         val=_split_df([("VAL_NEAR", _mutate_seq(shared, (4, 20, 40)))]),
         test=_split_df([("TEST_CLEAN", _random_seq(rng, 70))], superkingdom_id=2),
@@ -266,28 +266,28 @@ def test_audit_split_leakage_mmseqs_errors_and_auto_resolution(
 
     monkeypatch.setattr(shutil, "which", lambda _name: None)
     assert (
-        _swissprot_audit._resolve_leakage_backend(_swissprot_audit.LeakageAuditBackend.AUTO)
-        is _swissprot_audit.LeakageAuditBackend.PYHMMER
+        swissprot_audit._resolve_leakage_backend(swissprot_audit.LeakageAuditBackend.AUTO)
+        is swissprot_audit.LeakageAuditBackend.PYHMMER
     )
     with pytest.raises(RuntimeError, match="MMseqs2"):
-        _swissprot_audit.audit_split_leakage(
+        swissprot_audit.audit_split_leakage(
             splits,
-            backend=_swissprot_audit.LeakageAuditBackend.MMSEQS,
+            backend=swissprot_audit.LeakageAuditBackend.MMSEQS,
             work_dir=tmp_path / "work",
         )
 
-    pyhmmer_res = _swissprot_audit.audit_split_leakage(
+    pyhmmer_res = swissprot_audit.audit_split_leakage(
         splits,
         threads=1,
-        backend=_swissprot_audit.LeakageAuditBackend.AUTO,
+        backend=swissprot_audit.LeakageAuditBackend.AUTO,
     )
     assert pyhmmer_res.dropped_val == ("VAL_NEAR",)
     assert pyhmmer_res.dropped_test == ()
 
     monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/mmseqs")
     assert (
-        _swissprot_audit._resolve_leakage_backend(_swissprot_audit.LeakageAuditBackend.AUTO)
-        is _swissprot_audit.LeakageAuditBackend.MMSEQS
+        swissprot_audit._resolve_leakage_backend(swissprot_audit.LeakageAuditBackend.AUTO)
+        is swissprot_audit.LeakageAuditBackend.MMSEQS
     )
 
     def _fail_run(*_args: object, **_kwargs: object) -> None:
@@ -295,9 +295,9 @@ def test_audit_split_leakage_mmseqs_errors_and_auto_resolution(
 
     monkeypatch.setattr(subprocess, "run", _fail_run)
     with pytest.raises(RuntimeError, match="exit code 3") as exc_info:
-        _swissprot_audit.audit_split_leakage(
+        swissprot_audit.audit_split_leakage(
             splits,
-            backend=_swissprot_audit.LeakageAuditBackend.AUTO,
+            backend=swissprot_audit.LeakageAuditBackend.AUTO,
             work_dir=tmp_path / "work",
         )
     assert isinstance(exc_info.value.__cause__, subprocess.CalledProcessError)
@@ -308,7 +308,7 @@ def test_audit_split_leakage_mmseqs_edge_cases_and_stale_tmp_cleanup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rng = np.random.default_rng(606)
-    splits = _swissprot_split.SplitTables(
+    splits = swissprot_split.SplitTables(
         train=_split_df([("TR_0", _random_seq(rng, 60))]),
         val=_split_df([("VAL_0", _random_seq(rng, 60))]),
         test=_split_df([("TEST_0", _random_seq(rng, 60))], superkingdom_id=2),
@@ -333,9 +333,9 @@ def test_audit_split_leakage_mmseqs_edge_cases_and_stale_tmp_cleanup(
 
     monkeypatch.setattr(subprocess, "run", _empty_hits_run)
     for _ in range(2):
-        res = _swissprot_audit.audit_split_leakage(
+        res = swissprot_audit.audit_split_leakage(
             splits,
-            backend=_swissprot_audit.LeakageAuditBackend.MMSEQS,
+            backend=swissprot_audit.LeakageAuditBackend.MMSEQS,
             work_dir=work_dir,
         )
         assert not stale_marker.exists()
@@ -352,9 +352,9 @@ def test_audit_split_leakage_mmseqs_edge_cases_and_stale_tmp_cleanup(
 
     monkeypatch.setattr(subprocess, "run", _missing_hits_run)
     with pytest.raises(RuntimeError, match="Expected MMseqs2 search output"):
-        _swissprot_audit.audit_split_leakage(
+        swissprot_audit.audit_split_leakage(
             splits,
-            backend=_swissprot_audit.LeakageAuditBackend.MMSEQS,
+            backend=swissprot_audit.LeakageAuditBackend.MMSEQS,
             work_dir=work_dir,
         )
 
@@ -366,8 +366,8 @@ def test_audit_split_leakage_mmseqs_edge_cases_and_stale_tmp_cleanup(
 
     monkeypatch.setattr(subprocess, "run", _malformed_hits_run)
     with pytest.raises(ValueError, match="Malformed MMseqs2 search line"):
-        _swissprot_audit.audit_split_leakage(
+        swissprot_audit.audit_split_leakage(
             splits,
-            backend=_swissprot_audit.LeakageAuditBackend.MMSEQS,
+            backend=swissprot_audit.LeakageAuditBackend.MMSEQS,
             work_dir=work_dir,
         )

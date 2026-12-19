@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from tinyprot.data import _prepare_common, data_source, properties, vocab
+from tinyprot.data import data_source, prepare_common, properties, vocab
 
 _AA_ALPHABET = tuple(vocab.AMINO_ACIDS)
 
@@ -27,35 +27,43 @@ def test_minhash_reservoir_deduplicates_and_sorts_deterministically() -> None:
         ("ACC_D", "KKKKKKKKKK"),
     ]
     for acc, seq in records:
-        _prepare_common.update_minhash_reservoir(
+        prepare_common.update_minhash_reservoir(
             heap,
             in_heap_acc,
-            neg_key=-_prepare_common.hash_key(7, seq),
+            neg_key=-prepare_common.hash_key(7, seq),
             acc=acc,
             seq=seq,
             capacity=3,
         )
 
-    retained = _prepare_common.sorted_minhash_records(heap, in_heap_acc)
+    retained = prepare_common.sorted_minhash_records(heap, in_heap_acc)
     assert len(retained) == 3
-    keys = [_prepare_common.hash_key(7, seq) for _, seq in retained]
+    keys = [prepare_common.hash_key(7, seq) for _, seq in retained]
     assert keys == sorted(keys)
 
     # Full-capacity pass guarantees duplicate sequence retains lexicographically smallest acc.
     full_heap: list[tuple[int, str]] = []
     full_acc: dict[str, str] = {}
     for acc, seq in records:
-        _prepare_common.update_minhash_reservoir(
+        prepare_common.update_minhash_reservoir(
             full_heap,
             full_acc,
-            neg_key=-_prepare_common.hash_key(7, seq),
+            neg_key=-prepare_common.hash_key(7, seq),
             acc=acc,
             seq=seq,
             capacity=10,
         )
-    by_seq = {seq: acc for acc, seq in _prepare_common.sorted_minhash_records(full_heap, full_acc)}
+    by_seq = {seq: acc for acc, seq in prepare_common.sorted_minhash_records(full_heap, full_acc)}
     assert len(by_seq) == 4
     assert by_seq["ACDEFGHIKL"] == "ACC_A"
+
+    zero_heap: list[tuple[int, str]] = []
+    zero_acc: dict[str, str] = {}
+    prepare_common.update_minhash_reservoir(
+        zero_heap, zero_acc, neg_key=-1, acc="ACC_0", seq="ACDEFGHIKL", capacity=0
+    )
+    assert zero_heap == []
+    assert zero_acc == {}
 
 
 def test_ensure_split_properties_reuses_precomputed_and_matches_spawn_pool() -> None:
@@ -63,8 +71,8 @@ def test_ensure_split_properties_reuses_precomputed_and_matches_spawn_pool() -> 
     seqs = [_random_seq(rng, 55 + i) for i in range(16)]
     frame = pd.DataFrame({"sequence": seqs})
 
-    single = _prepare_common.ensure_split_properties(frame, threads=1)
-    parallel = _prepare_common.ensure_split_properties(
+    single = prepare_common.ensure_split_properties(frame, threads=1)
+    parallel = prepare_common.ensure_split_properties(
         frame, threads=2, parallel_min_rows=4, chunk_size=5
     )
     assert parallel.dtype == np.float32
@@ -77,10 +85,10 @@ def test_ensure_split_properties_reuses_precomputed_and_matches_spawn_pool() -> 
         precomp[name] = single[:, col_idx]
     precomp.loc[0, "gravy"] = np.float32(99.0)
     precomp.loc[1, "gravy"] = np.float32("nan")
-    reused = _prepare_common.ensure_split_properties(precomp, threads=1)
+    reused = prepare_common.ensure_split_properties(precomp, threads=1)
     assert float(reused[0, properties.CONT_PROPERTY_NAMES.index("gravy")]) == 99.0
     assert np.array_equal(reused[1], single[1])
-    assert _prepare_common.ensure_split_properties(pd.DataFrame(columns=["sequence"])).shape == (
+    assert prepare_common.ensure_split_properties(pd.DataFrame(columns=["sequence"])).shape == (
         0,
         properties.NUM_CONT_PROPERTIES,
     )
@@ -88,16 +96,16 @@ def test_ensure_split_properties_reuses_precomputed_and_matches_spawn_pool() -> 
 
 def test_fit_property_stats_constant_fallback_and_validation() -> None:
     const_props = np.ones((4, properties.NUM_CONT_PROPERTIES), dtype=np.float32)
-    stats = _prepare_common.fit_property_stats(const_props)
+    stats = prepare_common.fit_property_stats(const_props)
     assert stats.mean == (1.0,) * properties.NUM_CONT_PROPERTIES
     assert stats.std == (1.0,) * properties.NUM_CONT_PROPERTIES
 
     with pytest.raises(ValueError, match="empty training split"):
-        _prepare_common.fit_property_stats(
+        prepare_common.fit_property_stats(
             np.empty((0, properties.NUM_CONT_PROPERTIES), dtype=np.float32)
         )
     with pytest.raises(ValueError, match="Expected shape"):
-        _prepare_common.fit_property_stats(np.ones((2, 3), dtype=np.float32))
+        prepare_common.fit_property_stats(np.ones((2, 3), dtype=np.float32))
 
 
 def test_write_prepared_dataset_round_trip_with_empty_eval(tmp_path: pathlib.Path) -> None:
@@ -114,10 +122,10 @@ def test_write_prepared_dataset_round_trip_with_empty_eval(tmp_path: pathlib.Pat
             }
         ]
     )
-    meta = _prepare_common.write_prepared_dataset(
+    meta = prepare_common.write_prepared_dataset(
         train_frame,
-        _prepare_common.empty_split_frame(),
-        _prepare_common.empty_split_frame(),
+        prepare_common.empty_split_frame(),
+        prepare_common.empty_split_frame(),
         fold_families=("PF00001",),
         output_dir=tmp_path,
         threads=1,

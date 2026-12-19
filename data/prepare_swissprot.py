@@ -17,42 +17,42 @@ import tyro
 
 from tinyprot import config
 from tinyprot.data import (
-    _prepare_common,
-    _swissprot_audit,
-    _swissprot_clean,
-    _swissprot_split,
     batch,
     data_source,
+    prepare_common,
+    swissprot_audit,
+    swissprot_clean,
+    swissprot_split,
 )
 
-SWISSPROT_STREAM_URL: Final = _swissprot_clean.SWISSPROT_STREAM_URL
-DEFAULT_MIN_SEQ_ID: Final = _swissprot_split.DEFAULT_MIN_SEQ_ID
-DEFAULT_COVERAGE: Final = _swissprot_split.DEFAULT_COVERAGE
-DEFAULT_COV_MODE: Final = _swissprot_split.DEFAULT_COV_MODE
-DEFAULT_VAL_SIZE: Final = _swissprot_split.DEFAULT_VAL_SIZE
-DEFAULT_TEST_SIZE: Final = _swissprot_split.DEFAULT_TEST_SIZE
+SWISSPROT_STREAM_URL: Final = swissprot_clean.SWISSPROT_STREAM_URL
+DEFAULT_MIN_SEQ_ID: Final = swissprot_split.DEFAULT_MIN_SEQ_ID
+DEFAULT_COVERAGE: Final = swissprot_split.DEFAULT_COVERAGE
+DEFAULT_COV_MODE: Final = swissprot_split.DEFAULT_COV_MODE
+DEFAULT_VAL_SIZE: Final = swissprot_split.DEFAULT_VAL_SIZE
+DEFAULT_TEST_SIZE: Final = swissprot_split.DEFAULT_TEST_SIZE
 DEFAULT_NUM_FOLD_FAMILIES: Final = 256
-DEFAULT_LEAKAGE_MIN_IDENTITY: Final = _swissprot_audit.DEFAULT_LEAKAGE_MIN_IDENTITY
-DEFAULT_LEAKAGE_MIN_COVERAGE: Final = _swissprot_audit.DEFAULT_LEAKAGE_MIN_COVERAGE
-DEFAULT_THREADS: Final = _swissprot_split.DEFAULT_THREADS
-DEFAULT_HTTP_TIMEOUT: Final = _swissprot_clean.DEFAULT_HTTP_TIMEOUT
+DEFAULT_LEAKAGE_MIN_IDENTITY: Final = swissprot_audit.DEFAULT_LEAKAGE_MIN_IDENTITY
+DEFAULT_LEAKAGE_MIN_COVERAGE: Final = swissprot_audit.DEFAULT_LEAKAGE_MIN_COVERAGE
+DEFAULT_THREADS: Final = swissprot_split.DEFAULT_THREADS
+DEFAULT_HTTP_TIMEOUT: Final = swissprot_clean.DEFAULT_HTTP_TIMEOUT
 
-LeakageAuditBackend = _swissprot_audit.LeakageAuditBackend
-SplitTables = _swissprot_split.SplitTables
-LeakageAuditResult = _swissprot_audit.LeakageAuditResult
+LeakageAuditBackend = swissprot_audit.LeakageAuditBackend
+SplitTables = swissprot_split.SplitTables
+LeakageAuditResult = swissprot_audit.LeakageAuditResult
 
-download_swissprot_tsv = _swissprot_clean.download_swissprot_tsv
-parse_lineage_superkingdom = _swissprot_clean.parse_lineage_superkingdom
-parse_pfam_ids = _swissprot_clean.parse_pfam_ids
-clean_swissprot_table = _swissprot_clean.clean_swissprot_table
-write_fasta = _swissprot_clean.write_fasta
+download_swissprot_tsv = swissprot_clean.download_swissprot_tsv
+parse_lineage_superkingdom = swissprot_clean.parse_lineage_superkingdom
+parse_pfam_ids = swissprot_clean.parse_pfam_ids
+clean_swissprot_table = swissprot_clean.clean_swissprot_table
+write_fasta = swissprot_clean.write_fasta
 
-load_clusters_tsv = _swissprot_split.load_clusters_tsv
-cluster_with_mmseqs = _swissprot_split.cluster_with_mmseqs
-build_splits = _swissprot_split.build_splits
+load_clusters_tsv = swissprot_split.load_clusters_tsv
+cluster_with_mmseqs = swissprot_split.cluster_with_mmseqs
+build_splits = swissprot_split.build_splits
 
-audit_split_leakage = _swissprot_audit.audit_split_leakage
-fit_property_stats = _prepare_common.fit_property_stats
+audit_split_leakage = swissprot_audit.audit_split_leakage
+fit_property_stats = prepare_common.fit_property_stats
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -74,8 +74,8 @@ class PrepareConfig:
     test_size: int = DEFAULT_TEST_SIZE
     num_fold_families: int = DEFAULT_NUM_FOLD_FAMILIES
     run_leakage_audit: bool = True
-    leakage_audit_backend: _swissprot_audit.LeakageAuditBackend = (
-        _swissprot_audit.LeakageAuditBackend.AUTO
+    leakage_audit_backend: swissprot_audit.LeakageAuditBackend = (
+        swissprot_audit.LeakageAuditBackend.AUTO
     )
     leakage_min_identity: float = DEFAULT_LEAKAGE_MIN_IDENTITY
     leakage_min_coverage: float = DEFAULT_LEAKAGE_MIN_COVERAGE
@@ -133,7 +133,7 @@ def _with_fold_family_ids(
 ) -> pd.DataFrame:
     """Returns a copy of a split frame with computed fold_family_id values."""
     if frame.empty:
-        return _prepare_common.empty_split_frame()
+        return prepare_common.empty_split_frame()
     out = frame.copy()
     out["fold_family_id"] = np.array(
         [
@@ -146,7 +146,7 @@ def _with_fold_family_ids(
 
 
 def finalize_and_write_splits(
-    splits: _swissprot_split.SplitTables,
+    splits: swissprot_split.SplitTables,
     output_dir: pathlib.Path,
     *,
     num_fold_families: int = DEFAULT_NUM_FOLD_FAMILIES,
@@ -172,7 +172,7 @@ def finalize_and_write_splits(
     pfam_to_id = {
         pfam_id: data_source.FOLD_FAMILY_OFFSET + idx for idx, pfam_id in enumerate(fold_families)
     }
-    return _prepare_common.write_prepared_dataset(
+    return prepare_common.write_prepared_dataset(
         _with_fold_family_ids(splits.train, pfam_to_id),
         _with_fold_family_ids(splits.val, pfam_to_id),
         _with_fold_family_ids(splits.test, pfam_to_id),

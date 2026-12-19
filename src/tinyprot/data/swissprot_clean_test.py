@@ -8,7 +8,7 @@ import httpx
 import pandas as pd
 import pytest
 
-from tinyprot.data import _swissprot_clean, properties
+from tinyprot.data import properties, swissprot_clean
 
 
 def _raw_row(
@@ -57,7 +57,7 @@ def test_download_swissprot_tsv_atomic_write_and_cleanup(
 
     monkeypatch.setattr(httpx, "stream", lambda *_a, **_k: _stream(fail=False))
     out_path = tmp_path / "raw" / "swissprot.tsv"
-    written = _swissprot_clean.download_swissprot_tsv(out_path)
+    written = swissprot_clean.download_swissprot_tsv(out_path)
     assert written == out_path
     assert out_path.read_bytes() == payload
     assert [p.name for p in out_path.parent.iterdir()] == ["swissprot.tsv"]
@@ -65,7 +65,7 @@ def test_download_swissprot_tsv_atomic_write_and_cleanup(
     monkeypatch.setattr(httpx, "stream", lambda *_a, **_k: _stream(fail=True))
     fail_path = tmp_path / "fail_dir" / "swissprot.tsv"
     with pytest.raises(httpx.HTTPStatusError, match="boom"):
-        _swissprot_clean.download_swissprot_tsv(fail_path)
+        swissprot_clean.download_swissprot_tsv(fail_path)
     assert not fail_path.exists()
     assert list(fail_path.parent.iterdir()) == []
 
@@ -110,7 +110,7 @@ def test_clean_swissprot_table_filtering_parsing_and_dedup() -> None:
         ]
     )
 
-    cleaned = _swissprot_clean.clean_swissprot_table(raw, min_seq_len=32, max_seq_len=50)
+    cleaned = swissprot_clean.clean_swissprot_table(raw, min_seq_len=32, max_seq_len=50)
     assert cleaned["accession"].tolist() == ["P_DUP_B", "P_MAX", "P_MIN"]
 
     by_acc = {row["accession"]: row for row in cleaned.to_dict(orient="records")}
@@ -148,7 +148,7 @@ def test_clean_swissprot_table_validation(
     match: str,
 ) -> None:
     with pytest.raises(ValueError, match=match):
-        _swissprot_clean.clean_swissprot_table(frame, **kwargs)
+        swissprot_clean.clean_swissprot_table(frame, **kwargs)
 
 
 @pytest.mark.parametrize(
@@ -161,9 +161,9 @@ def test_clean_swissprot_table_validation(
     ),
 )
 def test_parse_pfam_ids(raw_pfam: object, expected: tuple[str, ...]) -> None:
-    assert _swissprot_clean.parse_pfam_ids(raw_pfam) == expected
+    assert swissprot_clean.parse_pfam_ids(raw_pfam) == expected
 
 
 def test_write_fasta(tmp_path: pathlib.Path) -> None:
-    out = _swissprot_clean.write_fasta(["P1", "P2"], ["MKT", "ACDE"], tmp_path / "sub" / "seq.fa")
+    out = swissprot_clean.write_fasta(["P1", "P2"], ["MKT", "ACDE"], tmp_path / "sub" / "seq.fa")
     assert out.read_text(encoding="utf-8") == ">P1\nMKT\n>P2\nACDE\n"
