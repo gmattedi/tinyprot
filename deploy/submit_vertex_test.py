@@ -207,3 +207,35 @@ def test_rejects_non_positive_overrides(
 ) -> None:
     with pytest.raises(ValueError, match=f"{expected_field} must be positive"):
         submit_vertex.build_job_plan(cfg)
+
+
+@pytest.mark.parametrize(
+    ("data_prefix", "expected_gcs_dir"),
+    (
+        ("tinyprot/data", "/gcs/demo-proj-tinyprot/tinyprot/data"),
+        ("tinyprot/data_v02/", "/gcs/demo-proj-tinyprot/tinyprot/data_v02"),
+        (" /tinyprot/data_v02/ ", "/gcs/demo-proj-tinyprot/tinyprot/data_v02"),
+        ("", None),
+        ("   ", None),
+        ("///", None),
+    ),
+)
+def test_data_prefix_normalization_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    data_prefix: str,
+    expected_gcs_dir: str | None,
+) -> None:
+    monkeypatch.delenv("GCS_BUCKET", raising=False)
+    cfg = submit_vertex.SubmitConfig(
+        project="demo-proj",
+        data_prefix=data_prefix,
+        dry_run=True,
+    )
+    if expected_gcs_dir is None:
+        with pytest.raises(ValueError, match="data_prefix must be non-empty"):
+            submit_vertex.build_job_plan(cfg)
+        return
+    plan = submit_vertex.build_job_plan(cfg)
+    env_list = plan.custom_job_spec["workerPoolSpecs"][0]["containerSpec"]["env"]
+    env_map = {entry["name"]: entry["value"] for entry in env_list}
+    assert env_map["TINYPROT_GCS_DATA_DIR"] == expected_gcs_dir
