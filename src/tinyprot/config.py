@@ -77,6 +77,7 @@ class SamplerType(enum.StrEnum):
     ANCESTRAL = enum.auto()
     REMDM = enum.auto()
     REMDM_CAP = enum.auto()
+    MAXPROB_CONF = enum.auto()
 
 
 class FeaturizerConfig(_FrozenConfig):
@@ -191,6 +192,7 @@ class SamplingConfig(_FrozenConfig):
     temperature: float = pydantic.Field(default=1.0, gt=0.0, allow_inf_nan=False)
     cfg_scale: float = pydantic.Field(default=1.5, ge=0.0, allow_inf_nan=False)
     remask_rate: float = pydantic.Field(default=0.05, ge=0.0, lt=1.0, allow_inf_nan=False)
+    gumbel_noise_scale: float = pydantic.Field(default=0.5, ge=0.0, allow_inf_nan=False)
 
 
 class DataConfig(_FrozenConfig):

@@ -21,7 +21,7 @@ from tinyprot.model import denoiser as denoiser_lib
 type _ModelAndParams = tuple[denoiser_lib.ProteinDenoiser, Mapping[str, Any]]
 _ST = config_lib.SamplerType
 _SC = config_lib.ScheduleType
-_SAMPLERS = (_ST.ANCESTRAL, _ST.REMDM, _ST.REMDM_CAP)
+_SAMPLERS = (_ST.ANCESTRAL, _ST.REMDM, _ST.REMDM_CAP, _ST.MAXPROB_CONF)
 
 
 def _tiny_denoiser(
@@ -167,6 +167,8 @@ def test_guided_log_probs_invalid_args(
         (_ST.REMDM, _SC.COSINE, 0.50),
         (_ST.REMDM_CAP, _SC.LOG_LINEAR, 0.15),
         (_ST.REMDM_CAP, _SC.COSINE, 0.50),
+        (_ST.MAXPROB_CONF, _SC.LOG_LINEAR, 0.0),
+        (_ST.MAXPROB_CONF, _SC.COSINE, 0.0),
     ),
 )
 def test_sampling_canonical_output_and_clamping_all_modes(
@@ -272,7 +274,108 @@ def test_remdm_step_remasks_lowest_stored_conf_and_updates_from_masked():
     assert np.all(cap_conf_np[2:5][remasked_free] == 0.0)
 
 
-@pytest.mark.parametrize("sampler_type", (_ST.REMDM, _ST.REMDM_CAP))
+def test_maxprob_conf_step_schedule_top_k_and_forward_only():
+    # [BOS, A(clamped), C(unmasked free), MASK x 4 (free), EOS, PAD] -> free_counts=5, m_cur=4
+    tokens = jnp.array(
+        [[vocab.BOS_ID, 0, 1, *(vocab.MASK_ID,) * 4, vocab.EOS_ID, vocab.PAD_ID]], dtype=jnp.int32
+    )
+    free_mask = jnp.array([[False, False, True, True, True, True, True, False, False]], dtype=bool)
+    noise_cfg = config_lib.NoiseConfig(schedule=_SC.LOG_LINEAR, eps=1e-3)
+
+    # Distinct raw peak confidences on masked positions 3..6: pos 6 > pos 4 > pos 5 > pos 3.
+    raw_logits = np.zeros((1, 9, vocab.NUM_AA), dtype=np.float32)
+    for pos, peak in ((3, 1.0), (4, 5.0), (5, 2.0), (6, 8.0), (2, 100.0)):
+        raw_logits[0, pos, 0] = peak
+    raw_lp = jax.nn.log_softmax(jnp.asarray(raw_logits), axis=-1)
+
+    # Sampling log_probs strongly favor AA 10..13 (distinct from raw peak AA 0).
+    samp_logits = np.full((1, 9, vocab.NUM_AA), -20.0, dtype=np.float32)
+    for pos, aa in ((3, 10), (4, 11), (5, 13), (6, 12)):
+        samp_logits[0, pos, aa] = 20.0
+    samp_lp = jax.nn.log_softmax(jnp.asarray(samp_logits), axis=-1)
+
+    def run(
+        seed: int, tok: jax.Array, raw: jax.Array, t_s: tuple[float, float], scale: float = 0.0
+    ) -> np.ndarray:
+        out = sampling._maxprob_conf_step(
+            jax.random.PRNGKey(seed),
+            tok,
+            samp_lp,
+            raw,
+            free_mask,
+            jnp.float32(t_s[0]),
+            jnp.float32(t_s[1]),
+            noise_cfg,
+            gumbel_noise_scale=scale,
+        )
+        return np.asarray(out)[0]
+
+    # t=0.8 -> s=0.4: target_masked = round(5 * 0.999 * 0.4) = 2 -> k_unmask = 4 - 2 = 2 (pos 6, 4).
+    next_np = run(0, tokens, raw_lp, (0.8, 0.4))
+    assert next_np.tolist() == [
+        vocab.BOS_ID,
+        0,
+        1,
+        vocab.MASK_ID,
+        11,
+        vocab.MASK_ID,
+        12,
+        vocab.EOS_ID,
+        vocab.PAD_ID,
+    ]
+
+    # Final step (s == 0.0) unmasks remaining masked free positions without modifying prior tokens.
+    final_np = run(1, jnp.asarray(next_np[None, :]), raw_lp, (0.1, 0.0))
+    assert final_np.tolist() == [vocab.BOS_ID, 0, 1, 10, 11, 13, 12, vocab.EOS_ID, vocab.PAD_ID]
+
+    # Annealed Gumbel jitter (scale > 0) varies unmask selection across seeds on tied raw scores.
+    flat_lp = jax.nn.log_softmax(jnp.zeros((1, 9, vocab.NUM_AA), dtype=jnp.float32), axis=-1)
+    masks = {
+        tuple(run(seed, tokens, flat_lp, (0.8, 0.4), scale=1.0)[3:7] != vocab.MASK_ID)
+        for seed in range(12)
+    }
+    assert all(sum(m) == 2 for m in masks)
+    assert len(masks) > 1
+
+
+@pytest.mark.parametrize(
+    ("schedule_type", "t_val", "s_val", "remask_rate", "no_remask"),
+    (
+        (_SC.LOG_LINEAR, 0.5, 0.4, 0.1, False),
+        (_SC.COSINE, 0.5, 0.4, 0.0, True),
+        (_SC.COSINE, 0.5, 0.4, 0.1, False),
+        (_SC.COSINE, 2e-4, 1e-4, 0.0, True),
+        (_SC.COSINE, 1e-3, 5e-4, 0.05, False),
+        (_SC.LOG_LINEAR, 1e-5, 5e-6, 0.0, True),
+        (_SC.COSINE, 1e-3, 0.0, 0.2, False),
+    ),
+)
+def test_remdm_probs_parity_and_small_t_stability(
+    schedule_type: config_lib.ScheduleType,
+    t_val: float,
+    s_val: float,
+    remask_rate: float,
+    *,
+    no_remask: bool,
+):
+    noise_cfg = config_lib.NoiseConfig(schedule=schedule_type, eps=1e-3)
+    p_unmask, sigma_t = sampling._remdm_probs(
+        jnp.float32(t_val), jnp.float32(s_val), noise_cfg, remask_rate, no_remask=no_remask
+    )
+    one_minus_eps = 1.0 - noise_cfg.eps
+    if schedule_type is _SC.LOG_LINEAR:
+        mp_t, mp_s = one_minus_eps * t_val, one_minus_eps * s_val
+    else:
+        mp_t = one_minus_eps * math.sin(0.5 * math.pi * t_val) ** 2
+        mp_s = one_minus_eps * math.sin(0.5 * math.pi * s_val) ** 2
+    alpha_t = 1.0 - mp_t
+    exp_sigma = 0.0 if (no_remask or s_val <= 0.0) else min(remask_rate, mp_s / alpha_t)
+    exp_p = 1.0 if s_val <= 0.0 else min(1.0, max(0.0, (mp_t - mp_s + exp_sigma * alpha_t) / mp_t))
+    assert math.isclose(float(sigma_t), exp_sigma, rel_tol=1e-5, abs_tol=1e-7)
+    assert math.isclose(float(p_unmask), exp_p, rel_tol=1e-5, abs_tol=1e-6)
+
+
+@pytest.mark.parametrize("sampler_type", (_ST.REMDM, _ST.REMDM_CAP, _ST.MAXPROB_CONF))
 def test_remdm_samplers_bit_identical_under_adversarial_unmasked_logits(
     monkeypatch: pytest.MonkeyPatch,
     tiny_model_and_params: _ModelAndParams,
