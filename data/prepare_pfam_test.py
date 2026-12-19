@@ -354,25 +354,28 @@ def test_prepare_pfam_tm_screen_rejects_unannotated_membrane_and_backfills(
     assert "PF01694" not in meta.fold_families
 
 
-def _build_clan_clusters_tsv(fasta_ids: list[str]) -> tuple[str, list[tuple[str, str]]]:
-    by_fam: dict[str, list[str]] = {}
-    for fid in fasta_ids:
-        by_fam.setdefault(fid.split("|", 1)[0], []).append(fid)
-    fam_a, fam_b = by_fam["PF10002"], by_fam["PF10001"]
+def _build_clan_clusters_tsv(
+    fasta_entries: list[tuple[str, str]],
+) -> tuple[str, list[tuple[str, str]]]:
+    by_fam: dict[str, list[tuple[str, str]]] = {}
+    for fid, seq in fasta_entries:
+        assert fid.replace("_", "").isalnum()
+        by_fam.setdefault(fid.split("_", 1)[0], []).append((fid, seq))
+    fam_a, fam_b = by_fam["f0"], by_fam["f1"]
     tsv_lines: list[str] = []
-    clan_pairs: list[tuple[str, str]] = []
+    clan_seq_pairs: list[tuple[str, str]] = []
     assigned: set[str] = set()
     for pair_idx in range(2):
-        rep, member = fam_a[pair_idx], fam_b[pair_idx]
+        (rep, seq_a), (member, seq_b) = fam_a[pair_idx], fam_b[pair_idx]
         tsv_lines.extend((f"{rep}\t{rep}", f"{rep}\t{member}"))
         assigned.update((rep, member))
-        clan_pairs.append((rep.split("|", 2)[2], member.split("|", 2)[2]))
+        clan_seq_pairs.append((seq_a, seq_b))
     big_members = [*fam_a[2:4], *fam_b[2:4]]
-    tsv_lines.extend(f"{big_members[0]}\t{member}" for member in big_members)
-    assigned.update(big_members)
-    clan_pairs.append((fam_a[2].split("|", 2)[2], fam_b[2].split("|", 2)[2]))
-    tsv_lines.extend(f"{fid}\t{fid}" for fid in fasta_ids if fid not in assigned)
-    return "\n".join(tsv_lines) + "\n", clan_pairs
+    tsv_lines.extend(f"{big_members[0][0]}\t{member}" for member, _ in big_members)
+    assigned.update(member for member, _ in big_members)
+    clan_seq_pairs.append((fam_a[2][1], fam_b[2][1]))
+    tsv_lines.extend(f"{fid}\t{fid}" for fid, _ in fasta_entries if fid not in assigned)
+    return "\n".join(tsv_lines) + "\n", clan_seq_pairs
 
 
 def test_prepare_pfam_joint_mmseqs_prevents_cross_family_clan_leakage(
@@ -384,18 +387,17 @@ def test_prepare_pfam_joint_mmseqs_prevents_cross_family_clan_leakage(
     )
     monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/mmseqs")
     recorded_cmds: list[list[str]] = []
-    clan_pairs: list[tuple[str, str]] = []
+    clan_seq_pairs: list[tuple[str, str]] = []
 
     def _fake_mmseqs_run(cmd: list[str], *, check: bool) -> subprocess.CompletedProcess[str]:
         assert check is True
         recorded_cmds.append(cmd)
-        fasta_ids = [
-            line[1:].strip()
-            for line in pathlib.Path(cmd[2]).read_text(encoding="utf-8").splitlines()
-            if line.startswith(">")
+        lines = pathlib.Path(cmd[2]).read_text(encoding="utf-8").splitlines()
+        fasta_entries = [
+            (lines[i][1:].strip(), lines[i + 1].strip()) for i in range(0, len(lines), 2)
         ]
-        tsv_text, pairs = _build_clan_clusters_tsv(fasta_ids)
-        clan_pairs.extend(pairs)
+        tsv_text, pairs = _build_clan_clusters_tsv(fasta_entries)
+        clan_seq_pairs.extend(pairs)
         pathlib.Path(f"{cmd[3]}_cluster.tsv").write_text(tsv_text, encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0)
 
@@ -441,20 +443,20 @@ def test_prepare_pfam_joint_mmseqs_prevents_cross_family_clan_leakage(
     assert cids_by_split["train"].isdisjoint(cids_by_split["test"])
     assert cids_by_split["val"].isdisjoint(cids_by_split["test"])
 
-    acc_to_split: dict[str, str] = {}
-    acc_to_cid: dict[str, str] = {}
+    seq_to_split: dict[str, str] = {}
+    seq_to_cid: dict[str, str] = {}
     for split_name, ds in datasets.items():
         counts = {cid: ds.cluster_ids.count(cid) for cid in set(ds.cluster_ids)}
         assert all(cid.startswith("mmseqs_c") for cid in counts)
-        for idx, acc in enumerate(ds.accessions):
-            acc_to_split[acc], acc_to_cid[acc] = split_name, ds.cluster_ids[idx]
+        for idx, seq in enumerate(ds.sequences):
+            seq_to_split[seq], seq_to_cid[seq] = split_name, ds.cluster_ids[idx]
             assert int(ds.cluster_sizes[idx]) == counts[ds.cluster_ids[idx]]
 
     assert {pfams[0] for pfams in datasets["train"].all_pfam_ids} == set(meta.fold_families)
-    assert len(clan_pairs) == 3
-    for acc_a, acc_b in clan_pairs:
-        assert acc_to_cid[acc_a] == acc_to_cid[acc_b]
-        assert acc_to_split[acc_a] == acc_to_split[acc_b]
+    assert len(clan_seq_pairs) == 3
+    for seq_a, seq_b in clan_seq_pairs:
+        assert seq_to_cid[seq_a] == seq_to_cid[seq_b]
+        assert seq_to_split[seq_a] == seq_to_split[seq_b]
 
 
 def test_prepare_pfam_backend_fallback_warning_and_missing_mmseqs_error(
@@ -482,13 +484,14 @@ def test_prepare_pfam_backend_fallback_warning_and_missing_mmseqs_error(
         )
     assert "k-mer fallback" in caplog.text
 
-    with pytest.raises(RuntimeError, match="MMseqs2"):
+    # Explicit MMSEQS fails fast before reading HMM/FASTA inputs.
+    with pytest.raises(RuntimeError, match="--cluster-backend kmer"):
         prepare_pfam.prepare_pfam_dataset(
             prepare_pfam.PreparePfamConfig(
                 output_dir=tmp_path / "mmseqs_missing",
                 work_dir=tmp_path / "work_missing",
-                hmm_dat_path=hmm_path,
-                fasta_path=fasta_path,
+                hmm_dat_path=tmp_path / "nonexistent.dat",
+                fasta_path=tmp_path / "nonexistent.fasta",
                 num_families=2,
                 cluster_backend=prepare_pfam.ClusterBackend.MMSEQS,
                 threads=1,

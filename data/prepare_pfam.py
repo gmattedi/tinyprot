@@ -165,12 +165,21 @@ def prepare_pfam_dataset(cfg: PreparePfamConfig) -> data_source.DatasetMetadata:
         tm_kd_threshold=cfg.tm_kd_threshold,
         max_tm_family_frac=cfg.max_tm_family_frac,
     )
-    logger.info(
-        "TM-helix screen rejected %d candidate families (kept %d/%d).",
-        len(rejected_tm),
-        len(passing),
-        cfg.num_families,
-    )
+    if len(passing) < cfg.num_families and rejected_tm:
+        logger.warning(
+            "TM-helix screen exhausted candidate buffer: rejected %d candidates, "
+            "only %d/%d soluble families remained.",
+            len(rejected_tm),
+            len(passing),
+            cfg.num_families,
+        )
+    else:
+        logger.info(
+            "TM-helix screen rejected %d candidate families (kept %d/%d).",
+            len(rejected_tm),
+            len(passing),
+            cfg.num_families,
+        )
     selected = pfam_stream.dedupe_families_globally(passing)
     if not selected:
         raise ValueError("No canonical Pfam-A sequences matched the configured filters.")

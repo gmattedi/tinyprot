@@ -417,7 +417,7 @@ def max_kd19_window(seq: str, *, window: int = 19) -> float:
     if window < 1 or not seq:
         raise ValueError(f"Expected window >= 1 and non-empty sequence, got window={window}.")
     try:
-        codes = np.frombuffer(seq.upper().encode("ascii"), dtype=np.uint8)
+        codes = np.frombuffer(seq.encode("ascii").upper(), dtype=np.uint8)
     except UnicodeEncodeError as exc:
         raise ValueError("Sequence contains non-canonical amino acids.") from exc
     kd = _KD_ASCII_LUT[codes]

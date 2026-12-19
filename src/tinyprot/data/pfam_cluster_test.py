@@ -113,6 +113,6 @@ def test_split_clusters_keeps_cross_family_clan_clusters_atomic() -> None:
 
 
 def test_build_joint_clusters_rejects_missing_sequences() -> None:
-    records = {"PF10000|0|A0": _record(0, "A0", "A" * 60)}
+    records = {"f0_r0": _record(0, "A0", "A" * 60)}
     with pytest.raises(ValueError, match="missing from MMseqs2 cluster output"):
         pfam_cluster.build_joint_clusters(records, {})

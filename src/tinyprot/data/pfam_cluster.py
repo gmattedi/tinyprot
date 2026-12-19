@@ -25,6 +25,10 @@ from tinyprot.data import (
 
 _PARALLEL_FAMILY_MIN_COUNT: Final = 8
 _MMSEQS_COV_MODE: Final = 0
+_PFAM_MMSEQS_MISSING_MSG: Final = (
+    "MMseqs2 ('mmseqs') was not found on PATH for Pfam clustering. "
+    "Install MMseqs2 or pass --cluster-backend kmer."
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,8 +64,9 @@ def resolve_cluster_backend(
     backend: ClusterBackend,
     console: rich.console.Console,
 ) -> ClusterBackend:
-    """Resolves AUTO clustering backend and warns when using k-mer fallback."""
+    """Resolves AUTO clustering backend and fails fast if MMSEQS is missing."""
     if backend is ClusterBackend.MMSEQS:
+        swissprot_split.require_mmseqs_bin(_PFAM_MMSEQS_MISSING_MSG)
         return ClusterBackend.MMSEQS
     if backend is ClusterBackend.AUTO and shutil.which("mmseqs") is not None:
         return ClusterBackend.MMSEQS
@@ -219,7 +224,9 @@ def build_joint_clusters(
     return tuple(
         ClusterGroup(
             cluster_id=f"mmseqs_c{cid}",
-            members=tuple(sorted(members, key=lambda r: (r.fold_family_id, r.accession))),
+            members=tuple(
+                sorted(members, key=lambda r: (r.fold_family_id, r.accession, r.sequence))
+            ),
         )
         for cid, (_, members) in enumerate(ordered)
     )
@@ -240,7 +247,7 @@ def cluster_families_mmseqs(
     for fam_idx, family in enumerate(selected):
         fold_family_id = data_source.FOLD_FAMILY_OFFSET + fam_idx
         for rec_idx, (acc, seq) in enumerate(family.records):
-            fasta_id = f"{family.pfam_acc}|{rec_idx}|{acc}"
+            fasta_id = f"f{fam_idx}_r{rec_idx}"
             records_by_id[fasta_id] = FamilyRecord(
                 fam_idx=fam_idx,
                 pfam_acc=family.pfam_acc,
@@ -293,7 +300,7 @@ def _can_assign_cluster(
 def _clusters_to_rows(groups: Sequence[ClusterGroup]) -> list[dict[str, object]]:
     entries = sorted(
         ((rec, group.cluster_id, len(group.members)) for group in groups for rec in group.members),
-        key=lambda item: (item[0].fold_family_id, item[1], item[0].accession),
+        key=lambda item: (item[0].fold_family_id, item[1], item[0].accession, item[0].sequence),
     )
     return [
         {

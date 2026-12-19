@@ -215,7 +215,7 @@ def test_max_kd19_window_exact_and_validation() -> None:
     with pytest.raises(ValueError, match="non-canonical"):
         pfam_stream.max_kd19_window("ACDEFX")
     with pytest.raises(ValueError, match="non-canonical"):
-        pfam_stream.max_kd19_window("ACDEFé")
+        pfam_stream.max_kd19_window("ACDEFß")
 
 
 def test_filter_tm_families_rejects_membrane_and_backfills() -> None:
