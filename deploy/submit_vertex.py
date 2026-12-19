@@ -106,6 +106,8 @@ class SubmitConfig:
         region: Single GCP region co-located with GCS and Artifact Registry.
         bucket: Bare GCS bucket name without scheme, falling back to GCS_BUCKET or
             the project-scoped default.
+        data_prefix: Bucket-relative prefix containing train, val, test Parquet
+            files and metadata.json.
         ar_repo: Artifact Registry repository name.
         image_name: Container image name inside the Artifact Registry repository.
         image_tag: Container image tag.
@@ -125,6 +127,7 @@ class SubmitConfig:
     project: str | None = None
     region: str = _gcp_common.DEFAULT_REGION
     bucket: str | None = None
+    data_prefix: str = "tinyprot/data"
     ar_repo: str = _gcp_common.DEFAULT_AR_REPO
     image_name: str = "train"
     image_tag: str = "latest"
@@ -275,13 +278,17 @@ def build_job_plan(
     vertex_strategy = "SPOT" if is_spot else "STANDARD"
     hourly_rate = gpu_spec.spot_usd_per_hr if is_spot else gpu_spec.ondemand_usd_per_hr
 
+    data_prefix = config.data_prefix.strip("/")
+    if not data_prefix:
+        raise ValueError(f"data_prefix must be non-empty, got {config.data_prefix!r}.")
+
     gcs_run_root = f"/gcs/{ctx.bucket}/tinyprot/runs/{run_name}"
     image_uri = (
         f"{ctx.region}-docker.pkg.dev/{ctx.project}/{config.ar_repo}/"
         f"{config.image_name}:{config.image_tag}"
     )
     env_list = [
-        {"name": "TINYPROT_GCS_DATA_DIR", "value": f"/gcs/{ctx.bucket}/tinyprot/data"},
+        {"name": "TINYPROT_GCS_DATA_DIR", "value": f"/gcs/{ctx.bucket}/{data_prefix}"},
         {"name": "TINYPROT_REQUIRE_GPU", "value": "1"},
         {"name": "JAX_COMPILATION_CACHE_DIR", "value": f"/gcs/{ctx.bucket}/tmp/jax_cache"},
     ]

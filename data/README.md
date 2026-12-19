@@ -92,3 +92,18 @@ Select a specific leakage audit backend (`auto`, `mmseqs`, or `pyhmmer`), or dis
 uv run python data/prepare_swissprot.py --leakage-audit-backend mmseqs
 uv run python data/prepare_swissprot.py --no-run-leakage-audit
 ```
+
+## Globular Dataset Preparation (`prepare_globular.py`)
+
+`data/prepare_globular.py` builds a globular protein dataset conforming to the same Parquet schema and `metadata.json` contract, using uniform min-hash reservoir sampling over the ESM Atlas `highquality_clust30` FASTA stream (default length `50..254`, static buckets `(128, 256)`).
+
+- **Streaming Sampling:** Streams the FASTA directly over HTTP (or from a local file via `--input-fasta`) and retains the smallest deterministic 64-bit `blake2b` keys in a bounded heap without writing the full archive to disk.
+- **Optional Pfam-Annotated Swiss-Prot Mixing:** When `--swissprot-dir` points to an existing prepared Swiss-Prot directory, preserves its Top-256 `fold_families` vocabulary and mixes Pfam-annotated rows (prioritizing Top-256 families first) into `train`, `val`, and `test`. Pass `--swissprot-dir None` to build pure globular splits.
+- **Deduplication & Train-Only Stats:** Exact sequence duplicates across `train`, `val`, and `test` are always removed; optional homology leakage auditing can be enabled with `--run-leakage-audit`. Physicochemical property normalization statistics are fit strictly on final `train` sequences.
+
+```bash
+uv run python data/prepare_globular.py \
+  --output-dir data_v02 \
+  --swissprot-dir data \
+  --threads 8
+```
