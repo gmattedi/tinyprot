@@ -1,8 +1,5 @@
 # `tinyprot.training`
 
-Atomic MessagePack checkpointing, checkpoint selection, JIT-compiled EMA training loop, and validation/test evaluation runners.
+Training, checkpointing, and evaluation infrastructure for `tinyprot`. Handles atomic MessagePack checkpoint serialization and lean inference-weight export, unified validation checkpoint selection, the JIT-compiled EMA training loop with warmup-cosine AdamW, and periodic validation plus full post-training test evaluation.
 
-- **`checkpoint.py`**: Atomic MessagePack serialization (`save_checkpoint`, `load_checkpoint`) preserving JAX PyTree structure, dtypes, shapes, and typed PRNG keys, dual-format inference weight loading and export (`load_variables_checkpoint`, `export_inference_checkpoint`), and `resolve_run_dir()`.
-- **`selection.py`**: Unified lower-is-better online checkpoint selection score (`compute_selection_score`, `extract_selection_score`, `load_best_selection_score`) combining likelihoods, span NLLs, conditioning fidelity, and collapse penalties.
-- **`train.py`**: `TrainState` / `TrainStepOutput` PyTrees, linear-warmup cosine-decay AdamW with gradient clipping (`learning_rate_schedule`, `build_optimizer`), JIT-compiled `make_train_step()` with EMA warmup and logit z-loss, and resumable `train_loop()` logging to TensorBoardX and `metrics.jsonl`.
-- **`eval.py`**: Periodic EMA validation (`evaluate_validation`, `make_val_eval_fn`) and full post-training test evaluation (`evaluate_test`) covering conditioning attribution, multi-fraction spans, `pyhmmer` novelty/Pfam retrieval, and `pyopal` diversity.
+See [CLI & Evaluation](../../../docs/cli.md) for training and evaluation workflows.

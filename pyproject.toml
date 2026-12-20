@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "tinyprot"
-version = "0.1.0"
+version = "0.2.0"
 description = "Compact JAX/Flax discrete diffusion model for protein sequence generation."
 readme = "README.md"
 license = "MIT"
