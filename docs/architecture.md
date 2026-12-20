@@ -16,7 +16,7 @@ Two schedules are implemented in [`tinyprot.diffusion.schedule`](api/diffusion.m
 
 | Schedule | $\alpha(t)$ | $1 - \alpha(t)$ | $\alpha'(t)$ |
 | :--- | :--- | :--- | :--- |
-| `cosine` (default) | $\varepsilon + (1 - \varepsilon)\cos^2\!\bigl(\tfrac{\pi}{2}t\bigr)$ | $(1 - \varepsilon)\sin^2\!\bigl(\tfrac{\pi}{2}t\bigr)$ | $-\tfrac{\pi}{2}(1 - \varepsilon)\sin(\pi t)$ |
+| `cosine` (default) | $\varepsilon + (1 - \varepsilon)\cos^2\bigl(\frac{\pi}{2}t\bigr)$ | $(1 - \varepsilon)\sin^2\bigl(\frac{\pi}{2}t\bigr)$ | $-\frac{\pi}{2}(1 - \varepsilon)\sin(\pi t)$ |
 | `log_linear` | $1 - (1 - \varepsilon)t$ | $(1 - \varepsilon)t$ | $-(1 - \varepsilon)$ |
 
 `mask_prob(t)` computes $1 - \alpha(t)$ directly to avoid `float32` catastrophic cancellation near $t = 0$. Boundary and padding tokens (`[BOS]`, `[EOS]`, `[PAD]`) are never masked.
@@ -26,14 +26,14 @@ Two schedules are implemented in [`tinyprot.diffusion.schedule`](api/diffusion.m
 Because the denoiser head projects directly onto the 20 canonical amino acids (never assigning probability mass to `[MASK]`, `[BOS]`, `[EOS]`, or `[PAD]`), the SUBS parameterization is exact by construction. In [`mdlm_nelbo_loss`](api/diffusion.md#tinyprot.diffusion.losses.mdlm_nelbo_loss), each example $b$ with active region $A_b$ and masked subset $M_b \subseteq A_b$ incurs:
 
 $$
-\mathcal{L}_b = w(t_b) \cdot \frac{1}{\max(|A_b|, 1)} \sum_{i \in M_b} \mathrm{CE}\!\left(\operatorname{logits}_\theta(z_t, t)_{b, i},\, x_{0, b}^{(i)}\right),
+\mathcal{L}_b = w(t_b) \cdot \frac{1}{\max(|A_b|, 1)} \sum_{i \in M_b} \mathrm{CE}\left(\mathrm{logits}_\theta(z_t, t)_{b, i},\, x_{0, b}^{(i)}\right),
 \qquad
 w(t) = \frac{-\alpha'(t)}{1 - \alpha(t)}
 $$
 
-- **Stratified Timesteps:** Training batches draw stratified $t_b = \operatorname{clip}((b + u_b)/B, t_{\min}, 1)$ permuted across the batch (`sample_stratified_t`) to reduce Monte Carlo variance.
-- **Weight Clipping & Active-Token Floor:** Training caps $w(t)$ at `noise.max_loss_weight` (default `20.0`) and floors the active-region denominator at $\max(|A_b|, \texttt{min\_active\_tokens})$ (default `noise.min_active_tokens = 16.0`) to prevent short-span gradient spikes, whereas validation/test NELBO uses exact unclipped weights and exact $\max(|A_b|, 1)$ (`clip_weight=False`).
-- **Logit Z-Loss Regularization:** When `train.logit_z_loss_weight > 0` (default `1e-4`), `mdlm_nelbo_loss(..., compute_z_loss=True)` computes the mean squared $\operatorname{logsumexp}(\text{logits})$ over evaluated masked positions into `LossOutput.z_loss`, and `train_step` adds `logit_z_loss_weight * z_loss` to the optimization objective without altering pure NELBO metrics.
+- **Stratified Timesteps:** Training batches draw stratified $t_b = \mathrm{clip}((b + u_b)/B, t_{\min}, 1)$ permuted across the batch (`sample_stratified_t`) to reduce Monte Carlo variance.
+- **Weight Clipping & Active-Token Floor:** Training caps $w(t)$ at `noise.max_loss_weight` (default `20.0`) and floors the active-region denominator at $\max(|A_b|, N_{\min})$ (where $N_{\min}$ is `noise.min_active_tokens`, default `16.0`) to prevent short-span gradient spikes, whereas validation/test NELBO uses exact unclipped weights and exact $\max(|A_b|, 1)$ (`clip_weight=False`).
+- **Logit Z-Loss Regularization:** When `train.logit_z_loss_weight > 0` (default `1e-4`), `mdlm_nelbo_loss(..., compute_z_loss=True)` computes the mean squared $\mathrm{logsumexp}(\mathrm{logits})$ over evaluated masked positions into `LossOutput.z_loss`, and `train_step` adds `logit_z_loss_weight * z_loss` to the optimization objective without altering pure NELBO metrics.
 
 ### 80/20 i.i.d. + Active-Region Masking
 
@@ -56,7 +56,7 @@ Reverse diffusion runs on a strictly descending grid `ts` of length `num_steps +
 [`guided_log_probs`](api/diffusion.md#tinyprot.diffusion.sampling.guided_log_probs) combines conditional and unconditional predictions in normalized log-probability space before temperature scaling:
 
 $$
-\log \tilde{p}(x_0 \mid z_t, c) = \operatorname{log\_softmax}\!\left(\frac{\log p_\theta(x_0 \mid z_t, \varnothing) + s_{\text{cfg}}\bigl(\log p_\theta(x_0 \mid z_t, c) - \log p_\theta(x_0 \mid z_t, \varnothing)\bigr)}{T}\right)
+\log \tilde{p}(x_0 \mid z_t, c) = \mathrm{log\,softmax}\left(\frac{\log p_\theta(x_0 \mid z_t, \varnothing) + s_{\text{cfg}}\bigl(\log p_\theta(x_0 \mid z_t, c) - \log p_\theta(x_0 \mid z_t, \varnothing)\bigr)}{T}\right)
 $$
 
 Fast paths execute a single forward pass when `cfg_scale == 0.0` (unconditional) or `cfg_scale == 1.0` (conditional).
@@ -67,11 +67,11 @@ Default sampling uses `sampler="ancestral"`, `num_steps=64`, `temperature=1.0`, 
 
 - **Ancestral MDLM (`sampler="ancestral"`, default):** Each masked free position independently unmasks with probability $p_{\text{unmask}} = \frac{\alpha(s) - \alpha(t)}{1 - \alpha(t)}$ (and $1.0$ on the final step $s = 0$).
 - **Confidence-Guided ReMDM (`sampler="remdm"`):** Reconsiders low-confidence unmasked tokens while preserving the marginal unmasked schedule $\alpha(s)$:
-  1. Caps the per-step remask rate at $\sigma_t = \min\!\bigl(r_{\text{remask}},\, \frac{1 - \alpha(s)}{\alpha(t)}\bigr)$ (annealing cleanly to $0$ at $s = 0$).
-  2. Compensates the unmasking probability to $p_{\text{unmask}} = \operatorname{clip}\!\bigl(\frac{\alpha(s) - \alpha(t) + \sigma_t \alpha(t)}{1 - \alpha(t)}, 0, 1\bigr)$.
+  1. Caps the per-step remask rate at $\sigma_t = \min\bigl(r_{\text{remask}},\, \frac{1 - \alpha(s)}{\alpha(t)}\bigr)$ (annealing cleanly to `0` at $s = 0$).
+  2. Compensates the unmasking probability to $p_{\text{unmask}} = \mathrm{clip}\bigl(\frac{\alpha(s) - \alpha(t) + \sigma_t \alpha(t)}{1 - \alpha(t)}, 0, 1\bigr)$.
   3. Whenever a masked token unmasks, stores its un-tempered ($T = 1.0$) **guided** masked-time confidence (`guided_log_probs(..., temperature=1.0)`, the only logits supervised under SUBS MDLM—logits at already-unmasked positions are never read). Ranks **already-unmasked** free tokens from prior steps (not tokens unmasked in the current step) by their stored confidence (with $10^{-6}$ uniform tie-breaking jitter) and remasks the lowest $k = \lfloor \sigma_t N_{\text{unmasked}} \rfloor$ positions.
 - **ReMDM-cap (`sampler="remdm_cap"`):** Uses the same capped $\sigma_t$ and compensated $p_{\text{unmask}}$ schedule, but remasks each currently unmasked free token independently and uniformly with probability $\sigma_t$ for unbiased confidence-free exploration.
-- **Max-Probability Confidence (`sampler="maxprob_conf"`):** Forward-only schedule-aligned top-$k$ unmasking that never remasks already-unmasked or clamped tokens. At each step $t \to s$, it scores masked free positions by un-tempered ($T = 1.0$) **guided** peak log-probability $\max_a \log \tilde{p}_{T=1}(a \mid z_t, c) + \gamma t \cdot \operatorname{Gumbel}(0, 1)$ (`guided_log_probs(..., temperature=1.0)`, independent of the sampled candidate to avoid common-AA runaway), computes $k = \operatorname{clip}\!\bigl(m_{\text{cur}} - \operatorname{round}(N_{\text{free}}(1 - \alpha(s))), 0, m_{\text{cur}}\bigr)$, and unmasks the top-$k$ highest-scoring positions using candidates drawn from the temperature-scaled CFG distribution.
+- **Max-Probability Confidence (`sampler="maxprob_conf"`):** Forward-only schedule-aligned top-k unmasking that never remasks already-unmasked or clamped tokens. At each step $t \to s$, it scores masked free positions by un-tempered ($T = 1.0$) **guided** peak log-probability $\max_a \log \tilde{p}_{T=1}(a \mid z_t, c) + \gamma t \cdot \mathrm{Gumbel}(0, 1)$ (`guided_log_probs(..., temperature=1.0)`, independent of the sampled candidate to avoid common-AA runaway), computes $k = \mathrm{clip}\bigl(m_{\text{cur}} - \mathrm{round}(N_{\text{free}}(1 - \alpha(s))), 0, m_{\text{cur}}\bigr)$, and unmasks the top-k highest-scoring positions using candidates drawn from the temperature-scaled CFG distribution.
 
 ## Modular Model (`Featurizer` / `Trunk` / `Head`)
 

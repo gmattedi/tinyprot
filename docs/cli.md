@@ -116,11 +116,11 @@ Window-averaged on device across each `log_every` interval and logged to TensorB
 Computed on `ema_params` by [`evaluate_validation`](api/training.md#tinyprot.training.eval.evaluate_validation) and summarized by [`compute_selection_score`](api/training.md#tinyprot.training.selection.compute_selection_score) into `selection_score` for online `best.msgpack` selection:
 
 - **Exact Unclipped NELBO & Perplexity:** `nll_cond`, `ppl_cond`, `nll_uncond`, `ppl_uncond`, and `delta_nll_cond = nll_uncond - nll_cond`.
-- **Fixed-$t$ Masked Recovery:** `acc_t15`, `acc_t50`, `acc_t85` at $t \in \{0.15, 0.50, 0.85\}$.
+- **Fixed-t Masked Recovery:** `acc_t15`, `acc_t50`, `acc_t85` at `t ∈ {0.15, 0.50, 0.85}`.
 - **Deterministic 25% Span Evaluation:** `inpaint_{nll,acc}`, `outpaint_n_{nll,acc,init_M_acc}`, and `outpaint_c_{nll,acc}`.
 - **Generation Health & Property Fidelity (`gen/*`, `gen_cond/*`):**
   - Composition: `aa_jsd_1mer`, `aa_jsd_2mer` (base-2 Jensen-Shannon divergence vs. reference).
-  - Biophysical sanity: `init_M_rate`, `homopolymer_rate` (runs $\ge 4$), `low_complexity_rate` (12-AA window entropy $< 2.0$ bits).
+  - Biophysical sanity: `init_M_rate`, `homopolymer_rate` (runs ≥ 4), `low_complexity_rate` (12-AA window entropy < 2.0 bits).
   - Marginal property match: 1D Wasserstein distances `w1_<prop>` across the 5 sequence-computable properties.
   - Conditioning fidelity: `r2_<prop>`, `pearson_<prop>`, `mae_<prop>`, and `r2_mean`.
   - Fast diversity & repeat collapse: `unique_frac`, `pw_3mer_jaccard_mean`, `pw_3mer_jaccard_p05`, `distinct_3mer_ratio`.
@@ -133,9 +133,9 @@ Computed by [`evaluate_test`](api/training.md#tinyprot.training.eval.evaluate_te
 - **Multi-Fraction Spans:** Deterministic `inpaint`, `outpaint_n`, and `outpaint_c` likelihoods and accuracies across `{15%, 30%, 50%}` span fractions.
 - **Inpainting/Outpainting Sampling (`inpaint_sample/*`):** Generates 30% span completions and measures `clamp_integrity` (must be `1.0`), `span_recovery_id`, `junction_2mer_jsd` across splice seams, and `family_retention_acc` (via `pyhmmer`). Note that `junction_2mer_jsd` has a high finite-sample floor at `N=128` (`128–256` seams across 400 dipeptides: `256` for internal inpaint, `128` for N-/C-outpaint): unedited real Swiss-Prot at the same sample size scores `~0.419`, so values around `~0.409` match real splice-seam statistics.
 - **`pyhmmer` Novelty & Pfam Retrieval (`novelty_uncond/*`, `novelty_cond/*`, `novelty/*`, `retrieval/*`):**
-  - Pre-digitizes the training reference database once (`digitize_reference_database`) and reuses the `DigitalSequenceBlock` across all Tier 3 `phmmer` searches (`E < 1e-3`, identity normalized by $\min(L_q, L_t)$), reporting unconditional (`novelty_uncond/*`), conditioned (`novelty_cond/*`), and combined (`novelty/*`) novelty via `phmmer_novelty_by_group`, plus stage-level wall-clock progress logs.
+  - Pre-digitizes the training reference database once (`digitize_reference_database`) and reuses the `DigitalSequenceBlock` across all Tier 3 `phmmer` searches (`E < 1e-3`, identity normalized by `min(L_q, L_t)`), reporting unconditional (`novelty_uncond/*`), conditioned (`novelty_cond/*`), and combined (`novelty/*`) novelty via `phmmer_novelty_by_group`, plus stage-level wall-clock progress logs.
   - Novelty/memorization: `exact_match_rate`, `median_nn_id`, `p95_nn_id`, `max_nn_id`, `frac_nn_id_gt_50`, `frac_nn_id_gt_80`, `hit_rate_e1e3`.
-  - Conditioned retrieval (matching against multi-domain `all_pfam_ids`): `family_top1_acc`, `family_top5_acc`, `novel_family_top1_acc` ($<50\%$ train identity), `novel_family_top1_acc_40` ($<40\%$ train identity), and `superkingdom_top1_acc`.
+  - Conditioned retrieval (matching against multi-domain `all_pfam_ids`): `family_top1_acc`, `family_top5_acc`, `novel_family_top1_acc` (< 50% train identity), `novel_family_top1_acc_40` (< 40% train identity), and `superkingdom_top1_acc`.
 - **`pyopal` SIMD Diversity (`diversity/*`):**
-  - BLOSUM62 Smith-Waterman pairwise identity (gap open `11`, gap extend `1`, normalized by $\min(L_a, L_b)$): `global_pw_id_mean`, `global_pw_id_p95`, `effective_50id_cluster_ratio` (CD-HIT-style greedy 50%-id clustering).
-  - Within-condition diversity: `within_cond_pw_id_mean` across $K$ repeated de novo draws per conditioning target, and `within_inpaint_pos_entropy` (mean base-2 Shannon entropy across active residues of repeated inpaint completions).
+  - BLOSUM62 Smith-Waterman pairwise identity (gap open `11`, gap extend `1`, normalized by `min(L_a, L_b)`): `global_pw_id_mean`, `global_pw_id_p95`, `effective_50id_cluster_ratio` (CD-HIT-style greedy 50%-id clustering).
+  - Within-condition diversity: `within_cond_pw_id_mean` across `K` repeated de novo draws per conditioning target, and `within_inpaint_pos_entropy` (mean base-2 Shannon entropy across active residues of repeated inpaint completions).
