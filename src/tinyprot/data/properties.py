@@ -96,7 +96,14 @@ _SUPERKINGDOM_BY_NAME: Final = immutabledict.immutabledict(
 
 
 def parse_superkingdom(label: str | None) -> int:
-    """Maps a superkingdom name to its ID, defaulting unknown values to NULL."""
+    """Maps a superkingdom name to its ID, defaulting unknown values to NULL.
+
+    Args:
+        label: Optional superkingdom label matched case-insensitively.
+
+    Returns:
+        Integer superkingdom ID, or 0 for missing or unrecognized labels.
+    """
     if label is None:
         return int(Superkingdom.NULL)
     normalized = label.strip().lower()
@@ -140,6 +147,10 @@ def net_charge(seq: str, ph: float = PHYSIOLOGICAL_PH) -> float:
 
     Returns:
         Net electrical charge at the specified pH.
+
+    Raises:
+        ValueError: If the sequence is empty or contains non-canonical amino
+            acids.
     """
     _validate_sequence(seq)
     return _net_charge_from_counts(collections.Counter(seq), ph)
@@ -166,7 +177,11 @@ def compute_properties_dict(seq: str) -> immutabledict.immutabledict[str, float]
 
     Returns:
         Immutable mapping from each canonical continuous property name to its
-        float value.
+        computed value.
+
+    Raises:
+        ValueError: If the sequence is empty or contains non-canonical amino
+            acids.
     """
     _validate_sequence(seq)
     length = len(seq)
@@ -191,13 +206,35 @@ def compute_properties_dict(seq: str) -> immutabledict.immutabledict[str, float]
 
 
 def compute_properties(seq: str) -> np.ndarray:
-    """Computes the six continuous properties in canonical order as float32."""
+    """Computes the six continuous properties in canonical order as float32.
+
+    Args:
+        seq: Canonical uppercase protein sequence.
+
+    Returns:
+        1D float32 array of length 6 ordered by the canonical property names.
+
+    Raises:
+        ValueError: If the sequence is empty or contains non-canonical amino
+            acids.
+    """
     values = compute_properties_dict(seq)
     return np.array([values[name] for name in CONT_PROPERTY_NAMES], dtype=np.float32)
 
 
 def compute_properties_chunk(seqs: Sequence[str]) -> np.ndarray:
-    """Computes the six continuous properties for a sequence batch as float32."""
+    """Computes the six continuous properties for a sequence batch as float32.
+
+    Args:
+        seqs: Canonical uppercase protein sequences.
+
+    Returns:
+        2D float32 array of shape (len(seqs), 6) containing raw properties.
+
+    Raises:
+        ValueError: If any sequence is empty or contains non-canonical amino
+            acids.
+    """
     if not seqs:
         return np.empty((0, NUM_CONT_PROPERTIES), dtype=np.float32)
     return np.stack([compute_properties(seq) for seq in seqs], axis=0)
@@ -247,6 +284,9 @@ class PropertyStats(pydantic.BaseModel):
 
         Returns:
             Normalized float32 array with the same shape as the input.
+
+        Raises:
+            ValueError: If the trailing dimension is not 6.
         """
         arr = _as_property_array(values)
         mean = np.asarray(self.mean, dtype=np.float32)
@@ -258,7 +298,17 @@ class PropertyStats(pydantic.BaseModel):
         return normalized.astype(np.float32, copy=False)
 
     def denormalize(self, values: np.ndarray) -> np.ndarray:
-        """Inverts z-score normalization along the last axis."""
+        """Inverts z-score normalization along the last axis.
+
+        Args:
+            values: Z-scored property array with trailing dimension 6.
+
+        Returns:
+            Denormalized float32 array in raw property units.
+
+        Raises:
+            ValueError: If the trailing dimension is not 6.
+        """
         arr = _as_property_array(values)
         mean = np.asarray(self.mean, dtype=np.float32)
         std = np.asarray(self.std, dtype=np.float32)

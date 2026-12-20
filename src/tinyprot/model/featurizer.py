@@ -145,7 +145,28 @@ class ProteinFeaturizer(nn.Module):
         *,
         training: bool = False,
     ) -> TrunkInputs:
-        """Converts raw token and conditioning tensors into trunk inputs."""
+        """Converts raw token and conditioning tensors into trunk inputs.
+
+        Args:
+            tokens: Input token IDs for each sequence in the batch.
+            seq_mask: Mask that is true on valid tokens and false on padding.
+            lengths: Unpadded token lengths including BOS and EOS tokens.
+            t: Continuous diffusion timesteps in [0, 1] per example.
+            cond_cont: Z-scored continuous property conditioning values.
+            cond_cont_mask: Mask indicating observed continuous properties.
+            cond_cat: Categorical conditioning IDs for superkingdom and fold
+                family.
+            training: Whether to apply continuous-embedding dropout during
+                training.
+
+        Returns:
+            Featurized token representations, summed global conditioning vector,
+            sequence lengths, and valid-token mask for the 1D trunk.
+
+        Raises:
+            ValueError: If the trailing dimension of cond_cont does not match
+                the configured number of continuous properties.
+        """
         if cond_cont.shape[-1] != self.config.num_cont_props:
             raise ValueError(
                 f"Expected {self.config.num_cont_props} continuous properties, "

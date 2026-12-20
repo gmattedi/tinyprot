@@ -356,7 +356,12 @@ DEFAULT_SAMPLE_CONFIG: Final = SampleConfig()
 
 
 def tiny_model_config() -> ModelConfig:
-    """Returns a lightweight CPU-friendly model configuration for tests."""
+    """Returns a lightweight CPU-friendly model configuration for tests.
+
+    Returns:
+        Small two-layer model configuration with disabled stochastic regularization
+        and float32 execution.
+    """
     return ModelConfig(
         featurizer=FeaturizerConfig(
             hidden_dim=128,

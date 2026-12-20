@@ -64,7 +64,19 @@ def resolve_cluster_backend(
     backend: ClusterBackend,
     console: rich.console.Console,
 ) -> ClusterBackend:
-    """Resolves AUTO clustering backend and fails fast if MMSEQS is missing."""
+    """Resolves AUTO clustering backend and fails fast if MMSEQS is missing.
+
+    Args:
+        backend: Requested clustering backend preference.
+        console: Console used to display fallback warnings.
+
+    Returns:
+        Concrete clustering backend (MMSEQS or KMER).
+
+    Raises:
+        RuntimeError: If MMSEQS is explicitly requested and the mmseqs binary is
+            not available on PATH.
+    """
     if backend is ClusterBackend.MMSEQS:
         swissprot_split.require_mmseqs_bin(_PFAM_MMSEQS_MISSING_MSG)
         return ClusterBackend.MMSEQS
@@ -98,6 +110,20 @@ def _best_matching_cluster(
     rep_sizes: Sequence[int],
     threshold: float,
 ) -> int:
+    """Finds the highest-Jaccard existing cluster meeting the threshold.
+
+    Args:
+        kmers: Unique k-mers extracted from the candidate sequence.
+        inverted: Inverted index mapping each k-mer to representative cluster
+            IDs containing it.
+        rep_sizes: Number of unique k-mers in each existing cluster
+            representative.
+        threshold: Minimum Jaccard similarity required to join a cluster.
+
+    Returns:
+        ID of the best matching cluster (tie-broken by smallest ID), or -1 if no
+        cluster meets the threshold.
+    """
     overlaps: collections.Counter[int] = collections.Counter()
     for kmer in kmers:
         if (postings := inverted.get(kmer)) is not None:
@@ -127,6 +153,19 @@ def cluster_sequences_kmer(
     Sequences are visited in descending length order (tie-breaking
     lexicographically) and assigned to the highest-Jaccard existing cluster
     representative meeting the threshold, or open a new cluster otherwise.
+
+    Args:
+        sequences: Protein sequences to cluster.
+        k: Length of overlapping k-mers.
+        jaccard_threshold: Minimum Jaccard similarity in (0, 1] required to join
+            an existing cluster.
+
+    Returns:
+        Tuple of integer cluster IDs aligned with the input sequences.
+
+    Raises:
+        ValueError: If k is less than 1 or the Jaccard threshold is outside
+            (0, 1].
     """
     if k < 1:
         raise ValueError(f"k must be >= 1, got {k}.")
@@ -156,6 +195,15 @@ def cluster_sequences_kmer(
 def _kmer_family_worker(
     task: tuple[int, pfam_stream.SelectedFamily, int, float],
 ) -> tuple[ClusterGroup, ...]:
+    """Clusters one selected Pfam family via k-mer Jaccard in a worker task.
+
+    Args:
+        task: Four-tuple of family index, selected family data, k-mer length,
+            and Jaccard similarity threshold.
+
+    Returns:
+        Sorted tuple of cluster groups for the family.
+    """
     fam_idx, family, kmer_size, threshold = task
     fold_family_id = data_source.FOLD_FAMILY_OFFSET + fam_idx
     labels = cluster_sequences_kmer(
@@ -185,7 +233,18 @@ def cluster_families_kmer(
     jaccard_threshold: float,
     threads: int,
 ) -> tuple[ClusterGroup, ...]:
-    """Clusters each selected Pfam family independently via k-mer Jaccard."""
+    """Clusters each selected Pfam family independently via k-mer Jaccard.
+
+    Args:
+        selected: Selected Pfam families and their sampled sequences.
+        kmer_size: Length of overlapping k-mers for clustering.
+        jaccard_threshold: Minimum Jaccard similarity required to join a
+            cluster.
+        threads: Maximum worker processes used when enough families are present.
+
+    Returns:
+        Flattened tuple of per-family cluster groups across all families.
+    """
     tasks = [
         (fam_idx, family, kmer_size, jaccard_threshold) for fam_idx, family in enumerate(selected)
     ]
@@ -202,7 +261,19 @@ def build_joint_clusters(
     records_by_id: Mapping[str, FamilyRecord],
     member_to_rep: Mapping[str, str],
 ) -> tuple[ClusterGroup, ...]:
-    """Groups family records into deterministic global clusters from MMseqs2 output."""
+    """Groups family records into deterministic global clusters from MMseqs2.
+
+    Args:
+        records_by_id: Mapping from synthetic FASTA IDs to family records.
+        member_to_rep: Mapping from member FASTA IDs to MMseqs2 representative
+            IDs.
+
+    Returns:
+        Deterministically ordered tuple of global cluster groups.
+
+    Raises:
+        ValueError: If any input FASTA ID is missing from the cluster mapping.
+    """
     grouped: dict[str, list[FamilyRecord]] = collections.defaultdict(list)
     missing: list[str] = []
     for fasta_id, rec in records_by_id.items():
@@ -240,7 +311,18 @@ def cluster_families_mmseqs(
     coverage: float,
     threads: int,
 ) -> tuple[ClusterGroup, ...]:
-    """Clusters all selected families jointly via MMseqs2 easy-cluster."""
+    """Clusters all selected families jointly via MMseqs2 easy-cluster.
+
+    Args:
+        selected: Selected Pfam families and their sampled sequences.
+        work_dir: Working directory for intermediate FASTA and MMseqs2 files.
+        min_seq_id: Minimum sequence identity threshold for clustering.
+        coverage: Minimum alignment coverage fraction for clustering.
+        threads: Number of CPU threads passed to MMseqs2.
+
+    Returns:
+        Deterministically ordered tuple of cross-family cluster groups.
+    """
     records_by_id: dict[str, FamilyRecord] = {}
     fasta_ids: list[str] = []
     fasta_seqs: list[str] = []
@@ -283,6 +365,7 @@ def _can_assign_cluster(
     split_counts: Sequence[int],
     target: int,
 ) -> bool:
+    """Checks whether moving a cluster to a held-out split respects quotas."""
     if target <= 0:
         return False
     for fam_idx, cnt in fam_counts.items():
@@ -298,6 +381,7 @@ def _can_assign_cluster(
 
 
 def _clusters_to_rows(groups: Sequence[ClusterGroup]) -> list[dict[str, object]]:
+    """Converts cluster groups into sorted split table row dictionaries."""
     entries = sorted(
         ((rec, group.cluster_id, len(group.members)) for group in groups for rec in group.members),
         key=lambda item: (item[0].fold_family_id, item[1], item[0].accession, item[0].sequence),
@@ -324,7 +408,20 @@ def split_clusters(
     test_per_family: int,
     seed: int,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]]:
-    """Assigns atomic clusters to train, val, and test with zero global overlap."""
+    """Assigns atomic clusters to train, val, and test with zero global overlap.
+
+    Args:
+        clusters: Atomic sequence clusters to partition across splits.
+        num_families: Total number of selected Pfam families.
+        val_per_family: Target validation sequence count per family.
+        test_per_family: Target test sequence count per family.
+        seed: Random seed for deterministic tie-breaking across equal-sized
+            clusters.
+
+    Returns:
+        Three-tuple of sorted row lists for the train, validation, and test
+        splits.
+    """
     fam_counts_list = [
         collections.Counter(rec.fam_idx for rec in group.members) for group in clusters
     ]

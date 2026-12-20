@@ -53,7 +53,26 @@ def _sample_prompts_batched(
     cond_cont_mask: np.ndarray,
     cond_cat: np.ndarray,
 ) -> tuple[str, ...]:
-    """Samples prompts in bucketed batches and returns sequences in input order."""
+    """Samples prompts in bucketed batches and returns sequences in input order.
+
+    Groups prompts by static bucket length and pads trailing multi-batch
+    remainders to avoid redundant JIT recompilations.
+
+    Args:
+        ctx: Evaluation context providing raw parameters, length buckets, and
+            batch size.
+        jit_sampler: JIT-compiled reverse-diffusion token sampler callable.
+        rng: Base JAX PRNG key folded per sampled chunk.
+        prompts: Prompt specifications to sample.
+        cond_cont: Normalized continuous conditioning array aligned with
+            prompts.
+        cond_cont_mask: Boolean presence mask for continuous conditioning
+            features aligned with prompts.
+        cond_cat: Integer categorical conditioning array aligned with prompts.
+
+    Returns:
+        Decoded amino acid sequences in the original prompt order.
+    """
     if not prompts:
         return ()
 
@@ -126,7 +145,23 @@ def sample_cond_and_uncond(
     num_cond_samples: int,
     num_uncond_samples: int,
 ) -> tuple[tuple[str, ...], tuple[str, ...], immutabledict.immutabledict[str, float]]:
-    """Generates conditioned and unconditional de novo samples and computes metrics."""
+    """Generates conditioned and unconditional de novo samples and computes metrics.
+
+    Args:
+        ctx: Evaluation context containing model parameters, samplers, and
+            batching settings.
+        dataset: Reference dataset supplying target lengths, conditioning
+            attributes, and natural sequence distributions.
+        rng: Base JAX PRNG key split across index selection and sampling.
+        num_cond_samples: Number of conditioned de novo sequences to generate.
+        num_uncond_samples: Number of unconditional de novo sequences to
+            generate.
+
+    Returns:
+        Tuple containing conditioned sequences, unconditional sequences, and a
+        flat immutable mapping of generation quality and conditioning fidelity
+        metrics.
+    """
     num_cont = ctx.denoiser.config.featurizer.num_cont_props
     rng_cond_idx, rng_cond_samp, rng_uncond_idx, rng_uncond_samp = jax.random.split(rng, 4)
 
@@ -178,7 +213,16 @@ def sample_cond_and_uncond(
 
 
 def build_reference_database(dataset: data_source.ProteinDataset) -> retrieval.ReferenceDatabase:
-    """Converts a protein dataset into a homology retrieval reference database."""
+    """Converts a protein dataset into a homology retrieval reference database.
+
+    Args:
+        dataset: Protein dataset supplying accessions, sequences, fold family
+            IDs, Pfam annotations, and superkingdom IDs.
+
+    Returns:
+        Reference database structured for homology novelty and retrieval
+        searches.
+    """
     return retrieval.ReferenceDatabase(
         accessions=dataset.accessions,
         sequences=dataset.sequences,
@@ -213,7 +257,27 @@ def evaluate_family_retrieval(
     samples_per_family: int,
     retrieval_cpus: int,
 ) -> immutabledict.immutabledict[str, float]:
-    """Generates fold-family-conditioned sequences and runs phmmer retrieval."""
+    """Generates fold-family-conditioned sequences and runs phmmer retrieval.
+
+    Args:
+        ctx: Evaluation context containing model parameters and conditioned
+            sampler.
+        train_dataset: Training split used first to sample representative
+            lengths and superkingdoms for each fold family.
+        test_dataset: Held-out split used as fallback when a family has no
+            training examples.
+        metadata: Dataset metadata providing fold family vocabulary and length
+            normalization statistics.
+        ref_db: Digitized homology reference database built from training
+            sequences.
+        rng: JAX PRNG key for selecting reference lengths and sampling.
+        samples_per_family: Number of sequences to generate per fold family.
+        retrieval_cpus: Number of worker threads for phmmer homology search.
+
+    Returns:
+        Immutable mapping of prefixed fold-family retrieval and novelty metrics,
+        or an empty mapping when sampling is disabled or no families exist.
+    """
     if samples_per_family <= 0 or not metadata.fold_families:
         return immutabledict.immutabledict()
 
@@ -288,7 +352,21 @@ def _build_span_prompts(
     mode: likelihood.SpanMode,
     frac: float,
 ) -> tuple[tuple[prompts_lib.PromptSpec, ...], tuple[np.ndarray, ...], tuple[tuple[int, ...], ...]]:
-    """Builds clamped span prompts and seam positions for completion evaluation."""
+    """Builds clamped span prompts and seam positions for completion evaluation.
+
+    Args:
+        dataset: Protein dataset supplying ground-truth sequences.
+        indices: Dataset example indices to convert into span completion
+            prompts.
+        mode: Deterministic span masking mode selecting internal inpainting or
+            terminal outpainting.
+        frac: Fraction of each sequence to mask as the active completion region.
+
+    Returns:
+        Tuple of prompt specifications, per-sequence boolean active residue
+        masks, and per-sequence boundary splice indices where masked and clamped
+        regions meet.
+    """
     examples = [dataset[idx] for idx in indices]
     pad_len = max(int(ex.tokens.shape[0]) for ex in examples)
     collated = batch_lib.collate_examples(examples, pad_len=pad_len)
@@ -322,7 +400,18 @@ def _score_span_completions(
     completed: Sequence[str],
     active_masks: Sequence[np.ndarray],
 ) -> tuple[float, float]:
-    """Computes clamp integrity and span recovery identity over completions."""
+    """Computes clamp integrity and span recovery identity over completions.
+
+    Args:
+        orig_seqs: Ground-truth amino acid sequences before span masking.
+        completed: Model-completed amino acid sequences aligned with originals.
+        active_masks: Per-sequence boolean masks marking residues that were
+            unclamped and regenerated.
+
+    Returns:
+        Pair of scalar fractions giving exact preservation rate on clamped
+        residues and amino acid recovery identity on active span residues.
+    """
     clamped_total = clamped_matches = active_total = active_matches = 0
     for orig, comp, active_res in zip(orig_seqs, completed, active_masks, strict=True):
         same_len = len(comp) == len(orig)
@@ -349,7 +438,27 @@ def evaluate_inpaint_outpaint_sampling(
     num_inpaint_samples: int,
     retrieval_cpus: int,
 ) -> immutabledict.immutabledict[str, float]:
-    """Evaluates span completions for integrity, recovery, seams, and retention."""
+    """Evaluates span completions for integrity, recovery, seams, and retention.
+
+    Runs sampling across internal inpainting, N-terminal outpainting, and
+    C-terminal outpainting modes and aggregates per-mode and mean metrics.
+
+    Args:
+        ctx: Evaluation context containing model parameters and conditioned
+            sampler.
+        test_dataset: Held-out dataset supplying ground-truth sequences and
+            conditioning targets.
+        metadata: Dataset metadata used to look up primary Pfam labels.
+        ref_db: Optional digitized reference database for homology-based fold
+            family retention scoring.
+        rng: JAX PRNG key for selecting examples and sampling across span modes.
+        num_inpaint_samples: Maximum number of test sequences to evaluate.
+        retrieval_cpus: Number of worker threads for phmmer retention search.
+
+    Returns:
+        Immutable mapping of per-mode and aggregated span completion metrics,
+        or an empty mapping when no sequences are evaluated.
+    """
     n_eval = min(num_inpaint_samples, len(test_dataset))
     if n_eval <= 0:
         return immutabledict.immutabledict()
@@ -405,7 +514,24 @@ def evaluate_diversity(
     num_within_cond_targets: int,
     within_cond_k: int,
 ) -> immutabledict.immutabledict[str, float]:
-    """Computes global and within-condition pairwise identity and entropy."""
+    """Computes global and within-condition pairwise identity and entropy.
+
+    Args:
+        ctx: Evaluation context containing model parameters and conditioned
+            sampler.
+        test_dataset: Held-out dataset supplying target conditioning profiles
+            and sequences for repeated sampling.
+        uncond_seqs: Unconditional generated sequences scored for global
+            pairwise sequence identity and clustering diversity.
+        rng: JAX PRNG key for selecting target examples and repeated sampling.
+        num_within_cond_targets: Number of distinct conditioning targets to
+            sample repeatedly.
+        within_cond_k: Number of repeated generations per target for
+            within-condition pairwise identity and inpaint positional entropy.
+
+    Returns:
+        Immutable mapping of global and within-condition diversity metrics.
+    """
     results: dict[str, float] = {}
     if uncond_seqs:
         gdiv = retrieval.pairwise_identity_diversity(

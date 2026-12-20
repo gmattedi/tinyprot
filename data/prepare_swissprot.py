@@ -94,6 +94,19 @@ def fit_fold_families(
     Ranks Pfam IDs by the number of distinct training clusters in which they
     appear so large redundant clusters do not dominate, breaking ties
     deterministically by lexicographically smallest Pfam ID.
+
+    Args:
+        train_pfam_lists: Per-sequence Pfam accession lists from the training
+            split.
+        train_cluster_ids: Cluster identifiers aligned one-to-one with
+            train_pfam_lists.
+        num_fold_families: Maximum number of Pfam families to keep.
+
+    Returns:
+        Ordered Pfam accessions from most frequent to rarest across clusters.
+
+    Raises:
+        ValueError: If num_fold_families is negative.
     """
     if num_fold_families < 0:
         raise ValueError(f"num_fold_families must be >= 0, got {num_fold_families}.")
@@ -120,6 +133,13 @@ def assign_fold_family_id(
         2. Otherwise, if the sequence has any Pfam annotations, returns the
            OTHER fold family ID (1).
         3. Otherwise (no Pfam annotations), returns the NULL fold family ID (0).
+
+    Args:
+        pfam_ids: Pfam accessions annotated on the sequence.
+        pfam_to_id: Mapping from retained Top-K Pfam accessions to integer IDs.
+
+    Returns:
+        Assigned fold family ID for the sequence.
     """
     if not pfam_ids:
         return data_source.FOLD_FAMILY_NULL_ID
@@ -196,7 +216,19 @@ def _validate_prepare_config(cfg: PrepareConfig) -> None:
 
 
 def prepare_swissprot(cfg: PrepareConfig) -> data_source.DatasetMetadata:
-    """Runs the complete Swiss-Prot data preparation pipeline end-to-end."""
+    """Runs the complete Swiss-Prot data preparation pipeline end-to-end.
+
+    Downloads or loads the raw Swiss-Prot TSV, cleans sequences, clusters by
+    homology, constructs train/validation/test splits, optionally audits for
+    cross-split leakage, and writes Parquet and metadata outputs.
+
+    Args:
+        cfg: Configuration controlling input files, sequence bounds, clustering
+            parameters, leakage auditing, and output paths.
+
+    Returns:
+        Saved metadata describing the prepared Swiss-Prot splits.
+    """
     _validate_prepare_config(cfg)
     console = rich.console.Console()
 

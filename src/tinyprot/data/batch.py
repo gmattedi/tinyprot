@@ -85,7 +85,22 @@ def _extract_example_arrays(
     pad_len: int,
     num_cont: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Validates and converts one protein example into typed NumPy arrays."""
+    """Validates and converts one protein example into typed NumPy arrays.
+
+    Args:
+        example: Single unpadded protein example to validate.
+        idx: Zero-based batch index used in validation error messages.
+        pad_len: Maximum permitted sequence length in tokens.
+        num_cont: Expected number of continuous conditioning properties.
+
+    Returns:
+        Four-tuple of validated token, continuous property, continuous mask, and
+        categorical conditioning arrays.
+
+    Raises:
+        ValueError: If token dimensionality or length, continuous property or
+            mask shapes, or categorical shape are invalid.
+    """
     tok = np.asarray(example.tokens, dtype=np.int32)
     if tok.ndim != 1:
         raise ValueError(f"Example {idx} tokens must be 1D, got shape {tok.shape}.")

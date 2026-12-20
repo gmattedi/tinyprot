@@ -62,7 +62,15 @@ type EvalFn = Callable[[TrainState, data_source.ProteinDataset, jt.Array], Mappi
 
 
 def learning_rate_schedule(config: config_lib.TrainConfig) -> optax.Schedule:
-    """Builds the linear warmup and cosine decay learning rate schedule."""
+    """Builds the linear warmup and cosine decay learning rate schedule.
+
+    Args:
+        config: Training configuration specifying peak learning rate, minimum
+            learning rate, warmup steps, and total decay steps.
+
+    Returns:
+        Optax schedule callable mapping step index to scalar learning rate.
+    """
     if config.warmup_steps == config.decay_steps:
         return optax.linear_schedule(0.0, config.learning_rate, config.warmup_steps)
     return optax.warmup_cosine_decay_schedule(
@@ -80,7 +88,16 @@ def _weight_decay_mask(params: optax.Params) -> optax.Params:
 
 
 def build_optimizer(config: config_lib.TrainConfig) -> optax.GradientTransformation:
-    """Constructs the global-norm-clipped AdamW optimizer."""
+    """Constructs the global-norm-clipped AdamW optimizer.
+
+    Args:
+        config: Training configuration specifying gradient clipping norm,
+            learning rate schedule parameters, and weight decay strength.
+
+    Returns:
+        Chained Optax gradient transformation applying global norm clipping
+        followed by masked AdamW updates.
+    """
     return optax.chain(
         optax.clip_by_global_norm(config.max_grad_norm),
         optax.adamw(
@@ -98,7 +115,19 @@ def init_train_state(
     train_config: config_lib.TrainConfig,
     sample_batch: batch_lib.ProteinBatch,
 ) -> TrainState:
-    """Initializes model parameters, EMA copy, optimizer state, and step RNG."""
+    """Initializes model parameters, EMA copy, optimizer state, and step RNG.
+
+    Args:
+        rng: Base JAX PRNG key split into initialization and step keys.
+        denoiser: Configured protein denoiser module.
+        train_config: Training and optimizer hyperparameters.
+        sample_batch: Representative collated batch used to trace parameter
+            shapes during initialization.
+
+    Returns:
+        Initialized training state at step zero with identical raw and EMA
+        parameters.
+    """
     init_rng, state_rng = jax.random.split(rng)
     params = denoiser_lib.init_batch(denoiser, init_rng, sample_batch)
     ema_params = cast("flax_typing.VariableDict", jax.tree_util.tree_map(jnp.copy, params))
@@ -115,7 +144,17 @@ def make_train_step(
     denoiser: denoiser_lib.ProteinDenoiser,
     train_config: config_lib.TrainConfig,
 ) -> Callable[[TrainState, batch_lib.ProteinBatch], TrainStepOutput]:
-    """Builds a JIT-compiled single optimization step function with EMA tracking."""
+    """Builds a JIT-compiled single optimization step function with EMA tracking.
+
+    Args:
+        denoiser: Configured protein denoiser module.
+        train_config: Training configuration defining noise, masking, loss,
+            optimizer, and EMA decay hyperparameters.
+
+    Returns:
+        JIT-compiled step function taking the current training state and batch
+        and returning updated state, losses, gradient norm, and learning rate.
+    """
     lr_schedule = learning_rate_schedule(train_config)
     optimizer = build_optimizer(train_config)
     decay = jnp.float32(train_config.ema_decay)
@@ -192,7 +231,14 @@ def append_metrics_jsonl(
     step: int,
     metrics: Mapping[str, float],
 ) -> None:
-    """Appends one metric record as a JSON line to the metrics file."""
+    """Appends one metric record as a JSON line to the metrics file.
+
+    Args:
+        path: Destination JSONL metrics log file path.
+        split: Dataset split identifier associated with the metrics.
+        step: Global training step number.
+        metrics: Mapping of scalar metric names to floating-point values.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     record: dict[str, object] = {"step": int(step), "split": str(split)}
     record.update({name: float(value) for name, value in metrics.items()})
@@ -204,7 +250,22 @@ def _prepare_run_dir(
     run_config: config_lib.RunConfig,
     resume_dir: pathlib.Path | None,
 ) -> tuple[pathlib.Path, pathlib.Path | None]:
-    """Resolves a run directory to resume or creates a fresh timestamped run."""
+    """Resolves a run directory to resume or creates a fresh timestamped run.
+
+    Args:
+        run_config: End-to-end training configuration containing output path
+            and auto-resume flag.
+        resume_dir: Optional explicit run or experiment directory to resume
+            from.
+
+    Returns:
+        Pair containing the active run directory and the latest checkpoint path
+        to restore, or None when starting a fresh run.
+
+    Raises:
+        FileNotFoundError: If an explicit resume directory has no latest
+            checkpoint file.
+    """
     ckpts_name = config_lib.ArtifactName.CHECKPOINTS_DIR
     latest_name = config_lib.CheckpointName.LATEST
 
@@ -250,6 +311,12 @@ class _StepWindow:
     start_time: float = dataclasses.field(default_factory=time.perf_counter)
 
     def record(self, batch: batch_lib.ProteinBatch, step_out: TrainStepOutput) -> None:
+        """Accumulates per-step token counts, losses, and gradient statistics.
+
+        Args:
+            batch: Collated training batch processed during the step.
+            step_out: Output bundle returned by the training step.
+        """
         loss_out = step_out.loss_output
         self.real_aa = self.real_aa + jnp.sum(batch.residue_mask, dtype=jnp.int32)
         self.pad_tokens = self.pad_tokens + jnp.sum(~batch.seq_mask, dtype=jnp.int32)
@@ -275,6 +342,16 @@ class _StepWindow:
             self.start_time += time.perf_counter() - paused_at
 
     def flush_metrics(self, step_out: TrainStepOutput) -> immutabledict.immutabledict[str, float]:
+        """Transfers accumulated counters to host, computes summary metrics, and resets.
+
+        Args:
+            step_out: Latest training step output supplying the current
+                learning rate.
+
+        Returns:
+            Immutable mapping of mean losses, gradient statistics, learning
+            rate, amino acid throughput, and padding fraction for the window.
+        """
         loss_t, loss_m, loss_a, loss_z, g_sum, g_max, g_clip, lr, real_aa, pad = jax.device_get(
             (
                 self.loss_total_sum,
@@ -323,12 +400,27 @@ class _RunRecorder:
     best_val_metric: float
 
     def log(self, split: config_lib.Split, step: int, metrics: Mapping[str, float]) -> None:
+        """Writes scalar metrics to TensorBoard and appends a JSONL log entry.
+
+        Args:
+            split: Dataset split identifier prefixing TensorBoard tags.
+            step: Global training step number.
+            metrics: Mapping of scalar metric names to values.
+        """
         for name, value in metrics.items():
             self.writer.add_scalar(f"{split}/{name}", float(value), global_step=step)
         self.writer.flush()
         append_metrics_jsonl(self.metrics_path, split, step, metrics)
 
     def save_latest(self, state: TrainState) -> pathlib.Path:
+        """Atomically writes the latest training checkpoint to disk.
+
+        Args:
+            state: Current training state PyTree to serialize.
+
+        Returns:
+            Path to the written latest checkpoint file.
+        """
         return checkpoint.save_checkpoint(
             self.checkpoints_dir / config_lib.CheckpointName.LATEST, state
         )
@@ -341,6 +433,16 @@ class _RunRecorder:
         eval_fn: EvalFn | None,
         eval_rng: jt.Array,
     ) -> None:
+        """Saves the latest checkpoint, runs validation, and updates the best checkpoint.
+
+        Args:
+            state: Current training state PyTree.
+            step_idx: Global training step number for logging.
+            val_dataset: Optional validation dataset passed to the evaluation
+                callback.
+            eval_fn: Optional validation callback producing scalar metrics.
+            eval_rng: JAX PRNG key for deterministic validation evaluation.
+        """
         self.save_latest(state)
         if eval_fn is None or val_dataset is None:
             return

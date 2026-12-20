@@ -101,7 +101,20 @@ class DiTBlock(nn.Module):
         dropout_name: str,
         deterministic: bool,
     ) -> jt.Float[jt.Array, "batch seq hidden_dim"]:
-        """Applies dropout, AdaLN gating, stochastic depth, and masked residual add."""
+        """Applies dropout, AdaLN gating, stochastic depth, and masked residual add.
+
+        Args:
+            x: Incoming residual stream representations.
+            sub_out: Output tensor from the attention or FFN sub-block.
+            gate: Per-example AdaLN residual gate values.
+            seq_mask: Mask that is true on valid tokens and false on padding.
+            dropout_name: Submodule name for the residual dropout layer.
+            deterministic: Whether to disable dropout and stochastic depth.
+
+        Returns:
+            Updated residual stream representations with padding positions
+            zeroed.
+        """
         out_f32 = sub_out.astype(jnp.float32)
         if self.dropout_rate > 0.0:
             out_f32 = nn.Dropout(rate=self.dropout_rate, name=dropout_name)(
@@ -131,7 +144,21 @@ class DiTBlock(nn.Module):
         rope_sin: jt.Float[jt.Array, "1 seq 1 half_dim"],
         deterministic: bool = True,
     ) -> jt.Float[jt.Array, "batch seq hidden_dim"]:
-        """Applies attention and SwiGLU FFN sub-blocks with masked residuals."""
+        """Applies attention and SwiGLU FFN sub-blocks with masked residuals.
+
+        Args:
+            x: Input sequence representations for the block.
+            shared_mod: Shared per-example AdaLN modulation parameters across
+                the six shift, scale, and gate slots.
+            lengths: Unpadded sequence lengths used for attention masking.
+            seq_mask: Mask that is true on valid tokens and false on padding.
+            rope_cos: Precomputed rotary position embedding cosine table.
+            rope_sin: Precomputed rotary position embedding sine table.
+            deterministic: Whether to disable dropout and stochastic depth.
+
+        Returns:
+            Updated sequence representations with padding positions zeroed.
+        """
         compute_dtype = jnp.bfloat16 if self.use_bf16 else jnp.float32
         attn_impl = _resolve_attention_impl(self.attention_impl, use_bf16=self.use_bf16)
         head_dim = self.hidden_dim // self.num_heads
@@ -233,7 +260,26 @@ class DiT1DTrunk(nn.Module):
         *,
         deterministic: bool = True,
     ) -> jt.Float[jt.Array, "batch seq hidden_dim"]:
-        """Transforms sequence representations conditioned on a global vector."""
+        """Transforms sequence representations conditioned on a global vector.
+
+        Args:
+            x: Input sequence representations for each batch example.
+            c: Per-example global conditioning vector for shared AdaLN-Single
+                modulation.
+            lengths: Unpadded sequence lengths used for attention masking.
+            seq_mask: Optional mask that is true on valid tokens and false on
+                padding; derived from lengths when omitted.
+            deterministic: Whether to disable dropout and stochastic depth.
+
+        Returns:
+            Final transformed sequence representations with padding positions
+            zeroed.
+
+        Raises:
+            ValueError: If the input hidden dimension does not match the trunk
+                configuration or the sequence length exceeds the configured
+                maximum.
+        """
         batch_size, seq_len, hidden_dim = x.shape
         if hidden_dim != self.config.hidden_dim:
             raise ValueError(

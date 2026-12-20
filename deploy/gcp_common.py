@@ -25,7 +25,14 @@ class GcpContext:
 
 
 def find_gcloud() -> str:
-    """Returns the resolved gcloud executable path or raises if not found."""
+    """Returns the resolved gcloud executable path.
+
+    Returns:
+        Absolute path to the gcloud executable found on PATH.
+
+    Raises:
+        FileNotFoundError: If gcloud is not installed or not on PATH.
+    """
     gcloud = shutil.which("gcloud")
     if gcloud is None:
         raise FileNotFoundError("gcloud CLI not found on PATH. Install Google Cloud SDK first.")
@@ -33,12 +40,33 @@ def find_gcloud() -> str:
 
 
 def resolve_gcloud(*, dry_run: bool) -> str:
-    """Returns the literal gcloud name on dry runs, or its resolved path."""
+    """Returns the gcloud command name or its resolved executable path.
+
+    Args:
+        dry_run: When true, returns the literal command name without requiring
+            gcloud to be installed locally.
+
+    Returns:
+        Literal gcloud name on dry runs, or the resolved binary path otherwise.
+    """
     return "gcloud" if dry_run else find_gcloud()
 
 
 def resolve_project(project: str | None, *, fallback_placeholder: str | None = None) -> str:
-    """Resolves the GCP project ID from flag, GCP_PROJECT, or gcloud config."""
+    """Resolves the GCP project ID from flag, environment, or gcloud config.
+
+    Args:
+        project: Explicit project ID override, if provided.
+        fallback_placeholder: Optional placeholder project ID returned when no
+            project is configured.
+
+    Returns:
+        Resolved GCP project identifier.
+
+    Raises:
+        ValueError: If no project can be resolved and fallback_placeholder is
+            not provided.
+    """
     candidate = (project or os.environ.get("GCP_PROJECT", "")).strip()
     if not candidate:
         gcloud = shutil.which("gcloud")
@@ -59,7 +87,17 @@ def resolve_project(project: str | None, *, fallback_placeholder: str | None = N
 
 
 def validate_single_region(region: str) -> str:
-    """Validates that the given region is a single GCP region like us-central1."""
+    """Validates that the given region is a single GCP region.
+
+    Args:
+        region: Candidate GCP region string such as us-central1.
+
+    Returns:
+        Stripped single-region name.
+
+    Raises:
+        ValueError: If region does not match a single GCP region format.
+    """
     cleaned = region.strip()
     if not _SINGLE_REGION_RE.match(cleaned):
         raise ValueError(
@@ -69,7 +107,16 @@ def validate_single_region(region: str) -> str:
 
 
 def resolve_bucket(bucket: str | None, project: str) -> str:
-    """Resolves the bare GCS bucket name from flag, GCS_BUCKET, or project default."""
+    """Resolves the bare GCS bucket name from flag, environment, or default.
+
+    Args:
+        bucket: Explicit bucket name or URI override, if provided.
+        project: Resolved GCP project ID used to construct the default bucket
+            name when no override or environment variable is set.
+
+    Returns:
+        Normalized bucket name without the gs:// prefix or trailing slashes.
+    """
     raw = (bucket or os.environ.get("GCS_BUCKET", "")).strip() or f"{project}-tinyprot"
     return raw.removeprefix("gs://").rstrip("/")
 
@@ -81,7 +128,18 @@ def resolve_gcp_context(
     *,
     dry_run: bool = False,
 ) -> GcpContext:
-    """Resolves and validates project, single-region, and bucket settings together."""
+    """Resolves and validates project, region, and bucket settings together.
+
+    Args:
+        project: Optional GCP project ID override.
+        region: Single GCP region name to validate.
+        bucket: Optional GCS bucket name or URI override.
+        dry_run: When true, falls back to a placeholder project ID if no
+            project is configured locally.
+
+    Returns:
+        Validated GCP context containing resolved project, region, and bucket.
+    """
     resolved_project = resolve_project(
         project,
         fallback_placeholder=_DRY_RUN_PROJECT_PLACEHOLDER if dry_run else None,
@@ -101,7 +159,15 @@ def _format_yaml_scalar(value: object) -> str:
 
 
 def dump_yaml(data: object, *, indent: int = 0) -> str:
-    """Serializes nested dicts/lists/primitives to clean YAML without external deps."""
+    """Serializes nested mappings, lists, and primitives to YAML text.
+
+    Args:
+        data: Nested Python mappings, lists, and scalar values to serialize.
+        indent: Leading indentation width in spaces for the current level.
+
+    Returns:
+        YAML 1.2 formatted string without a trailing newline.
+    """
     prefix = " " * indent
     if isinstance(data, Mapping):
         lines: list[str] = []

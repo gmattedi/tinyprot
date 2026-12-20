@@ -59,14 +59,26 @@ class DatasetMetadata(pydantic.BaseModel):
 
     @override
     def model_post_init(self, context: object, /) -> None:
-        """Builds the internal Pfam-to-ID lookup table after validation."""
+        """Builds the internal Pfam-to-ID lookup table after validation.
+
+        Args:
+            context: Unused Pydantic validation context.
+        """
         del context  # Unused.
         self._pfam_to_id = immutabledict.immutabledict(
             {pfam_id: FOLD_FAMILY_OFFSET + idx for idx, pfam_id in enumerate(self.fold_families)}
         )
 
     def family_id_for_pfam(self, pfam_id: str | None) -> int:
-        """Maps a Pfam ID to 0 (NULL), 1 (OTHER), or a vocabulary index 2..K+1."""
+        """Maps a Pfam accession to NULL, OTHER, or its vocabulary index.
+
+        Args:
+            pfam_id: Optional Pfam accession to look up.
+
+        Returns:
+            0 for missing or blank input, 1 for an out-of-vocabulary Pfam
+            accession, or the 2-based vocabulary index for a tracked family.
+        """
         if pfam_id is None:
             return FOLD_FAMILY_NULL_ID
         cleaned = pfam_id.strip()
@@ -75,13 +87,27 @@ class DatasetMetadata(pydantic.BaseModel):
         return self._pfam_to_id.get(cleaned, FOLD_FAMILY_OTHER_ID)
 
     def save_json(self, path: pathlib.Path) -> None:
-        """Serializes metadata to a formatted UTF-8 JSON file."""
+        """Serializes metadata to a formatted UTF-8 JSON file.
+
+        Args:
+            path: Destination file path, creating parent directories if needed.
+        """
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(self.model_dump_json(indent=2) + "\n", encoding="utf-8")
 
     @classmethod
     def load_json(cls, path: pathlib.Path) -> Self:
-        """Loads and validates metadata from a JSON file."""
+        """Loads and validates metadata from a JSON file.
+
+        Args:
+            path: Source metadata JSON file path.
+
+        Returns:
+            Validated dataset metadata instance.
+
+        Raises:
+            FileNotFoundError: If the metadata file does not exist.
+        """
         if not path.is_file():
             raise FileNotFoundError(f"Dataset metadata not found: {path}")
         return cls.model_validate_json(path.read_text(encoding="utf-8"))
@@ -95,7 +121,18 @@ def _is_missing_scalar(value: object) -> bool:
 
 
 def parse_pfam_list(raw: object) -> tuple[str, ...]:
-    """Normalizes a Parquet Pfam list cell into stripped strings."""
+    """Normalizes a Parquet Pfam list cell into stripped accessions.
+
+    Args:
+        raw: Missing scalar, semicolon-delimited text, or sequence of Pfam
+            entries from a Parquet cell.
+
+    Returns:
+        Tuple of non-empty stripped Pfam accessions.
+
+    Raises:
+        TypeError: If the cell has an unsupported value type.
+    """
     if _is_missing_scalar(raw):
         return ()
     if isinstance(raw, str):
@@ -123,6 +160,17 @@ class ProteinDataset:
     """In-memory view of a Parquet protein split with normalized properties."""
 
     def __init__(self, path: pathlib.Path, metadata: DatasetMetadata) -> None:
+        """Loads a Parquet protein split and normalizes continuous properties.
+
+        Args:
+            path: Path to the split Parquet file.
+            metadata: Dataset metadata providing property normalization
+                statistics.
+
+        Raises:
+            ValueError: If required Parquet columns are missing or any cluster
+                size is less than 1.
+        """
         frame = pd.read_parquet(path)
         missing = [col for col in REQUIRED_PARQUET_COLUMNS if col not in frame.columns]
         if missing:
@@ -157,9 +205,19 @@ class ProteinDataset:
         )
 
     def __len__(self) -> int:
+        """Returns the number of protein sequences in the split."""
         return len(self.sequences)
 
     def __getitem__(self, index: int) -> batch.ProteinExample:
+        """Encodes and returns a single protein example by row index.
+
+        Args:
+            index: Row index within the loaded split.
+
+        Returns:
+            Unpadded protein example with encoded tokens and conditioning
+            targets.
+        """
         tokens = vocab.encode_sequence(self.sequences[index])
         return batch.ProteinExample(
             tokens=tokens,
@@ -236,6 +294,25 @@ class BucketBatchIterator:
         cluster_balance_pseudocount: float = 0.0,
         seed: int = 0,
     ) -> None:
+        """Initializes bucket assignments and cluster-balanced sampling weights.
+
+        Args:
+            dataset: Loaded protein split to draw batches from.
+            batch_size: Number of sequences per collated batch.
+            buckets: Strictly ascending positive static token-length buckets.
+            shuffle: Whether to run infinite weighted training sampling instead
+                of a single deterministic evaluation pass.
+            cluster_balance_gamma: Non-negative inverse cluster-size weighting
+                exponent.
+            cluster_balance_pseudocount: Non-negative additive smoothing
+                constant for cluster-size weighting.
+            seed: Random seed used when sampling training batches.
+
+        Raises:
+            ValueError: If the dataset is empty, the batch size is non-positive,
+                buckets are invalid, any sequence exceeds the largest bucket, or
+                cluster-weighting parameters are invalid.
+        """
         if len(dataset) == 0:
             raise ValueError("Cannot iterate over an empty ProteinDataset.")
         if batch_size <= 0:
@@ -269,12 +346,24 @@ class BucketBatchIterator:
         )
 
     def __iter__(self) -> Iterator[batch.ProteinBatch]:
+        """Iterates over static-bucket collated batches.
+
+        Yields:
+            Collated protein batches padded to their assigned static bucket
+            length.
+        """
         if self._shuffle:
             yield from self._iter_train()
         else:
             yield from self._iter_eval()
 
     def _iter_train(self) -> Iterator[batch.ProteinBatch]:
+        """Streams infinite cluster-balanced training batches grouped by bucket.
+
+        Yields:
+            Full collated protein batches emitted whenever a bucket buffer fills
+            up.
+        """
         rng = np.random.default_rng(self._seed)
         buffers: list[list[batch.ProteinExample]] = [[] for _ in self._buckets]
         chunk_size = max(self._batch_size * 4, 256)
@@ -296,6 +385,12 @@ class BucketBatchIterator:
                     buf.clear()
 
     def _iter_eval(self) -> Iterator[batch.ProteinBatch]:
+        """Streams one deterministic evaluation pass grouped by bucket.
+
+        Yields:
+            Collated protein batches covering every sequence in the dataset
+            exactly once.
+        """
         grouped: list[list[int]] = [[] for _ in self._buckets]
         for idx, bucket_idx in enumerate(self._example_bucket_idx.tolist()):
             grouped[int(bucket_idx)].append(idx)

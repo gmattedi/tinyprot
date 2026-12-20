@@ -22,7 +22,19 @@ def remdm_probs(
     *,
     no_remask: bool,
 ) -> tuple[jt.Float[jt.Array, ""], jt.Float[jt.Array, ""]]:
-    """Computes cancellation-free unmask and capped remask probabilities."""
+    """Computes cancellation-free unmask and capped remask probabilities.
+
+    Args:
+        t: Current noise level in [0, 1].
+        s: Target next noise level in [0, t].
+        noise_config: Diffusion noise schedule configuration.
+        remask_rate: Base probability of remasking already-unmasked tokens.
+        no_remask: Whether remasking is disabled for this transition.
+
+    Returns:
+        Unmask probability for masked tokens and capped remask probability for
+        unmasked tokens.
+    """
     zero = jnp.float32(0.0)
     one = jnp.float32(1.0)
     eps = jnp.float32(_PROB_DENOM_EPS)
@@ -56,7 +68,29 @@ def remdm_step(  # noqa: PLR0917
     *,
     sampler: config_lib.SamplerType = config_lib.SamplerType.REMDM,
 ) -> tuple[jt.Int[jt.Array, "batch seq"], jt.Float[jt.Array, "batch seq"]]:
-    """Executes one ancestral or ReMDM reverse diffusion step."""
+    """Executes one ancestral or ReMDM reverse diffusion step.
+
+    Args:
+        step_rng: PRNG key for categorical sampling, unmasking, and remasking.
+        tokens: Current sequence token IDs.
+        stored_conf: Stored un-tempered confidence from each token's unmasking
+            step.
+        log_probs: Temperature-scaled amino-acid log-probabilities for sampling
+            candidate residues.
+        raw_log_probs: Un-tempered guided amino-acid log-probabilities used to
+            record candidate confidence.
+        free_mask: Mask indicating unclamped canonical residue positions that
+            may be unmasked or remasked.
+        t: Current noise level in [0, 1].
+        s: Target next noise level in [0, t].
+        noise_config: Diffusion noise schedule configuration.
+        remask_rate: Base probability of remasking unmasked free tokens.
+        sampler: Reverse transition kernel variant controlling whether and how
+            unmasked tokens are remasked.
+
+    Returns:
+        Updated sequence token IDs and updated per-position stored confidences.
+    """
     zero = jnp.float32(0.0)
     cat_rng, unmask_rng, remask_rng = jax.random.split(step_rng, 3)
     candidates = jax.random.categorical(cat_rng, log_probs, axis=-1).astype(jnp.int32)
@@ -108,7 +142,27 @@ def maxprob_conf_step(  # noqa: PLR0917
     noise_config: config_lib.NoiseConfig,
     gumbel_noise_scale: float = 0.5,
 ) -> jt.Int[jt.Array, "batch seq"]:
-    """Executes one forward-only schedule-aligned max-probability unmasking step."""
+    """Executes one forward-only schedule-aligned max-probability unmasking step.
+
+    Args:
+        step_rng: PRNG key for candidate sampling and unmask-order tie-breaking.
+        tokens: Current sequence token IDs.
+        log_probs: Temperature-scaled amino-acid log-probabilities for sampling
+            candidate residues.
+        raw_log_probs: Un-tempered guided amino-acid log-probabilities used to
+            rank masked positions by peak confidence.
+        free_mask: Mask indicating unclamped canonical residue positions
+            eligible for unmasking.
+        t: Current noise level in [0, 1].
+        s: Target next noise level in [0, t].
+        noise_config: Diffusion noise schedule configuration.
+        gumbel_noise_scale: Scale of timestep-proportional Gumbel noise added
+            to position confidence scores for unmask ordering.
+
+    Returns:
+        Updated sequence token IDs after unmasking the highest-scoring free
+        masked positions needed to match the target mask fraction at s.
+    """
     cat_rng, order_rng = jax.random.split(step_rng)
     candidates = jax.random.categorical(cat_rng, log_probs, axis=-1).astype(jnp.int32)
     is_masked = tokens == jnp.int32(vocab.MASK_ID)

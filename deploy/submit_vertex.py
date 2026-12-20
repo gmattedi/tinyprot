@@ -251,7 +251,19 @@ def _build_train_args(
     batch_size: int,
     gcs_run_root: str,
 ) -> tuple[str, ...]:
-    """Builds tinyprot-train container arguments for smoke or train mode."""
+    """Builds training container arguments for smoke or train mode.
+
+    Args:
+        config: Job submission configuration with optional step and interval
+            overrides.
+        defaults: Mode-specific default step counts and intervals.
+        preset: Dataset and hyperparameter preset specification.
+        batch_size: Validated training batch size.
+        gcs_run_root: Mounted GCS FUSE path for run outputs and checkpoints.
+
+    Returns:
+        Container argument tuple invoking the training entrypoint.
+    """
     is_smoke = config.mode == "smoke"
     default_steps = defaults.num_steps if is_smoke else preset.train_num_steps
     default_eval = defaults.eval_every if is_smoke else preset.train_eval_every
@@ -292,7 +304,19 @@ def _build_container_args(
     gpu_spec: GpuSpec,
     gcs_run_root: str,
 ) -> tuple[str, ...]:
-    """Builds container arguments for tinyprot-train or tinyprot-eval."""
+    """Builds container arguments for training or evaluation modes.
+
+    Args:
+        config: Job submission configuration including mode and extra flags.
+        defaults: Mode-specific default settings.
+        preset: Dataset and hyperparameter preset specification.
+        gpu_spec: Machine and accelerator specification supplying CPU count.
+        gcs_run_root: Mounted GCS FUSE path for checkpoints and outputs.
+
+    Returns:
+        Complete container argument tuple with any extra passthrough flags
+        appended.
+    """
     batch_size = _resolve_positive(config.batch_size, defaults.batch_size, "batch_size")
     if config.mode == "eval":
         base_args: tuple[str, ...] = (
@@ -314,7 +338,22 @@ def build_job_plan(
     *,
     now: dt.datetime | None = None,
 ) -> ResolvedJobPlan:
-    """Resolves job settings into a validated Vertex AI spec and cost estimate."""
+    """Resolves job settings into a validated Vertex AI spec and cost estimate.
+
+    Args:
+        config: Submission configuration specifying GCP target, preset, GPU,
+            provisioning strategy, mode, and overrides.
+        now: Optional UTC timestamp override used to format the job display
+            name deterministically.
+
+    Returns:
+        Fully resolved Vertex AI job specification, metadata, and pre-spend
+        cost estimate.
+
+    Raises:
+        ValueError: If the resolved data prefix is empty or numeric overrides
+            are non-positive.
+    """
     ctx = gcp_common.resolve_gcp_context(
         config.project, config.region, config.bucket, dry_run=config.dry_run
     )
@@ -400,7 +439,14 @@ def print_cost_estimate(
     *,
     preset: Preset = "swissprot",
 ) -> None:
-    """Displays the mandatory pre-spend cost estimate table."""
+    """Displays the mandatory pre-spend cost estimate table.
+
+    Args:
+        plan: Resolved job plan containing pricing, timeout, and target details.
+        mode: Selected job profile such as smoke, train, or eval.
+        console: Console used to render the estimate table.
+        preset: Dataset and hyperparameter preset name displayed in the table.
+    """
     table = rich_table.Table(
         title="tinyprot Vertex AI Pre-Spend Estimate", show_header=False, box=None
     )
@@ -441,7 +487,16 @@ def run_submit(
     *,
     console: rich_console.Console | None = None,
 ) -> ResolvedJobPlan:
-    """Prints the cost estimate and submits or previews the Vertex AI job."""
+    """Prints the cost estimate and submits or previews the Vertex AI job.
+
+    Args:
+        config: Job submission configuration including dry-run flag.
+        console: Optional console for cost estimates and status messages;
+            defaults to a new console when omitted.
+
+    Returns:
+        Resolved job plan that was previewed or submitted.
+    """
     out = console or rich_console.Console()
     plan = build_job_plan(config)
     print_cost_estimate(plan, config.mode, out, preset=config.preset)
@@ -477,7 +532,16 @@ def run_submit(
 
 
 def parse_submit_config(args: Sequence[str] | None = None) -> SubmitConfig:
-    """Parses CLI submission options, forwarding extra tokens after a double dash."""
+    """Parses CLI submission options with double-dash passthrough support.
+
+    Args:
+        args: Optional CLI argument sequence; defaults to process arguments
+            when omitted.
+
+    Returns:
+        Parsed submission configuration with any tokens after a double dash
+        appended to extra_args.
+    """
     raw = list(sys.argv[1:] if args is None else args)
     if "--" in raw:
         split_idx = raw.index("--")
@@ -491,7 +555,12 @@ def parse_submit_config(args: Sequence[str] | None = None) -> SubmitConfig:
 
 
 def main(args: Sequence[str] | None = None) -> None:
-    """CLI entrypoint for Vertex AI job submission."""
+    """CLI entrypoint for Vertex AI job submission.
+
+    Args:
+        args: Optional CLI argument sequence; defaults to process arguments
+            when omitted.
+    """
     run_submit(parse_submit_config(args))
 
 

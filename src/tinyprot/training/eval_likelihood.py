@@ -88,7 +88,20 @@ def make_eval_context(
     buckets: Sequence[int],
     batch_size: int,
 ) -> EvalContext:
-    """Normalizes parameters and length buckets into a reusable evaluation context."""
+    """Normalizes parameters and length buckets into a reusable evaluation context.
+
+    Args:
+        params: Model parameters, either wrapped in a variables mapping or as a
+            raw parameter dictionary.
+        denoiser: Configured protein denoiser module.
+        kernels: Pre-compiled batch evaluation and sampling kernels.
+        buckets: Candidate static length buckets for batched evaluation.
+        batch_size: Batch size used for evaluation and sampling.
+
+    Returns:
+        Frozen evaluation context bundling normalized parameter views, compiled
+        kernels, and validated length buckets.
+    """
     if "params" in params and isinstance(params["params"], Mapping):
         variables, raw_params = params, params["params"]
     else:
@@ -104,7 +117,15 @@ def make_eval_context(
 
 
 def safe_exp(value: float) -> float:
-    """Computes the exponential without overflowing into an exception."""
+    """Computes the exponential without overflowing into an exception.
+
+    Args:
+        value: Exponent value, typically a negative log-likelihood in nats.
+
+    Returns:
+        Exponential of the input, infinity when above the overflow threshold, or
+        NaN when the input is NaN.
+    """
     if math.isnan(value):
         return float("nan")
     if value > _MAX_EXP_NLL:
@@ -116,7 +137,20 @@ def apply_cond_mode(
     batch: batch_lib.ProteinBatch,
     mode: CondMode,
 ) -> batch_lib.ProteinBatch:
-    """Returns a batch copy with conditioning zeroed for the given ablation mode."""
+    """Returns a batch copy with conditioning zeroed for the given ablation mode.
+
+    Args:
+        batch: Collated protein batch with continuous and categorical
+            conditioning arrays.
+        mode: Conditioning ablation mode specifying which conditioning signals
+            to retain or zero out.
+
+    Returns:
+        Batch with the requested conditioning fields zeroed or preserved.
+
+    Raises:
+        ValueError: If the conditioning mode is not supported.
+    """
     if mode is CondMode.FULL:
         return batch
     if mode is CondMode.UNCOND:
@@ -143,7 +177,21 @@ def make_span_mask(
     mode: SpanMode,
     frac: float,
 ) -> jt.Bool[jt.Array, "batch seq"]:
-    """Creates a deterministic inpaint or N-/C-terminal outpaint mask for a batch."""
+    """Creates a deterministic inpaint or N-/C-terminal outpaint mask for a batch.
+
+    Args:
+        batch: Collated protein batch providing residue masks and sequence
+            lengths.
+        mode: Deterministic span masking mode selecting internal inpainting or
+            N- or C-terminal outpainting.
+        frac: Fraction of each sequence length to mask.
+
+    Returns:
+        Boolean array marking active span positions to mask and score.
+
+    Raises:
+        ValueError: If the span mode is not supported.
+    """
     if mode is SpanMode.INPAINT:
         return masking.make_inpaint_span_mask(batch.residue_mask, batch.lengths, frac=frac)
     if mode is SpanMode.OUTPAINT_N:
@@ -158,7 +206,18 @@ def _make_jit_token_sampler(
     noise_config: config_lib.NoiseConfig,
     sampling_config: config_lib.SamplingConfig,
 ) -> Callable[..., jt.Int[jt.Array, "batch seq"]]:
-    """Builds a JIT-compiled reverse-diffusion token sampler for static buckets."""
+    """Builds a JIT-compiled reverse-diffusion token sampler for static buckets.
+
+    Args:
+        denoiser: Configured protein denoiser module.
+        noise_config: Forward diffusion noise schedule configuration.
+        sampling_config: Reverse diffusion sampler and guidance settings.
+
+    Returns:
+        JIT-compiled callable accepting raw model parameters, RNG key, initial
+        tokens, masks, lengths, and conditioning arrays and returning sampled
+        token IDs.
+    """
 
     @jax.jit
     def sample_fn(
@@ -198,7 +257,21 @@ def build_eval_kernels(
     noise_config: config_lib.NoiseConfig,
     sampling_config: config_lib.SamplingConfig,
 ) -> EvalKernels:
-    """Constructs all JIT-compiled batch evaluation and sampling kernels."""
+    """Constructs all JIT-compiled batch evaluation and sampling kernels.
+
+    Compiles per-batch unweighted NELBO, fixed-timestep masked accuracy,
+    deterministic span likelihood, conditioned sampler, and zero-guidance
+    unconditional sampler kernels.
+
+    Args:
+        denoiser: Configured protein denoiser module.
+        noise_config: Diffusion noise schedule configuration.
+        sampling_config: Reverse diffusion sampler and classifier-free guidance
+            settings.
+
+    Returns:
+        Bundle of JIT-compiled evaluation and sampling kernels.
+    """
     default_masking = config_lib.DEFAULT_MASKING_CONFIG
     met_id = jnp.int32(vocab.AA_TO_ID["M"])
 
@@ -284,7 +357,15 @@ def iter_eval_batches(
     ctx: EvalContext,
     dataset: data_source.ProteinDataset,
 ) -> tuple[batch_lib.ProteinBatch, ...]:
-    """Materializes deterministic non-shuffled bucketed evaluation batches."""
+    """Materializes deterministic non-shuffled bucketed evaluation batches.
+
+    Args:
+        ctx: Evaluation context providing batch size and static length buckets.
+        dataset: Protein dataset to bucket and collate.
+
+    Returns:
+        Tuple of collated evaluation batches in deterministic order.
+    """
     return tuple(
         data_source.BucketBatchIterator(
             dataset, batch_size=ctx.batch_size, buckets=ctx.buckets, shuffle=False
@@ -300,7 +381,22 @@ def evaluate_nelbo_modes(
     modes: Sequence[CondMode],
     num_t_draws: int,
 ) -> immutabledict.immutabledict[CondMode, float]:
-    """Computes paired exact unweighted NELBO across conditioning modes."""
+    """Computes paired exact unweighted NELBO across conditioning modes.
+
+    Evaluates every requested conditioning mode on the same timestep and mask
+    draws per batch so conditioning attribution deltas have minimal variance.
+
+    Args:
+        ctx: Evaluation context with model variables and compiled NELBO kernel.
+        batches: Pre-collated evaluation batches.
+        rng: Base JAX PRNG key folded across draws and batches.
+        modes: Conditioning ablation modes to evaluate in lockstep.
+        num_t_draws: Number of independent timestep draws per batch.
+
+    Returns:
+        Immutable mapping from each conditioning mode to its mean per-example
+        negative log-likelihood bound, or NaN when no examples are evaluated.
+    """
     nll_sums: dict[CondMode, float] = dict.fromkeys(modes, 0.0)
     counts: dict[CondMode, int] = dict.fromkeys(modes, 0)
     for draw_idx in range(num_t_draws):
@@ -325,7 +421,17 @@ def evaluate_fixed_t_accuracy(
     batches: Sequence[batch_lib.ProteinBatch],
     rng: jt.Array,
 ) -> immutabledict.immutabledict[str, float]:
-    """Computes masked recovery accuracy at fixed noise levels 0.15, 0.50, and 0.85."""
+    """Computes masked recovery accuracy at fixed noise levels 0.15, 0.50, and 0.85.
+
+    Args:
+        ctx: Evaluation context with model variables and fixed-timestep kernel.
+        batches: Pre-collated evaluation batches.
+        rng: Base JAX PRNG key folded across noise levels and batches.
+
+    Returns:
+        Immutable mapping from fixed-timestep metric names to token recovery
+        accuracies.
+    """
     results: dict[str, float] = {}
     for level_idx, (metric_name, t_val) in enumerate(_FIXED_T_LEVELS):
         level_rng = jax.random.fold_in(rng, level_idx)
@@ -350,7 +456,19 @@ def evaluate_span_likelihoods(
     *,
     include_pct_suffix: bool = False,
 ) -> immutabledict.immutabledict[str, float]:
-    """Computes deterministic inpaint and N-/C-outpaint NLL and accuracy."""
+    """Computes deterministic inpaint and N-/C-outpaint NLL and accuracy.
+
+    Args:
+        ctx: Evaluation context with model variables and span evaluation kernel.
+        batches: Pre-collated evaluation batches.
+        frac: Fraction of each sequence masked for span evaluation.
+        include_pct_suffix: Whether to append the rounded percentage suffix to
+            output metric keys.
+
+    Returns:
+        Immutable mapping of span negative log-likelihood, token accuracy, and
+        N-terminal initiator methionine recovery metrics across all span modes.
+    """
     pct_tag = f"_{round(frac * 100)}" if include_pct_suffix else ""
     results: dict[str, float] = {}
     for mode in SpanMode:

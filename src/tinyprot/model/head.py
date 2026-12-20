@@ -27,7 +27,15 @@ class ProteinDiffusionHead(nn.Module):
         h: jt.Float[jt.Array, "batch seq hidden_dim"],
         c: jt.Float[jt.Array, "batch hidden_dim"],
     ) -> jt.Float[jt.Array, "batch seq 20"]:
-        """Projects conditioned trunk hidden states to canonical 20-AA logits."""
+        """Projects conditioned trunk hidden states to canonical 20-AA logits.
+
+        Args:
+            h: Final residual sequence representations from the 1D trunk.
+            c: Per-example global conditioning vector for AdaLN modulation.
+
+        Returns:
+            Per-position canonical 20-amino-acid logits.
+        """
         mod = nn.Dense(
             2 * self.hidden_dim,
             kernel_init=nn.initializers.zeros,

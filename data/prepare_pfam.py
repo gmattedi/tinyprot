@@ -76,6 +76,15 @@ class PreparePfamConfig:
 
 
 def _validate_tm_and_cluster_config(cfg: PreparePfamConfig) -> None:
+    """Validates transmembrane screening and clustering parameters.
+
+    Args:
+        cfg: Pfam dataset preparation configuration to validate.
+
+    Raises:
+        ValueError: If transmembrane hydropathy, candidate buffer, MMseqs2,
+            or k-mer clustering parameters are out of range or non-finite.
+    """
     if cfg.tm_window < 1 or not math.isfinite(cfg.tm_kd_threshold):
         raise ValueError(
             f"Invalid tm_window={cfg.tm_window} or tm_kd_threshold={cfg.tm_kd_threshold}."
@@ -99,6 +108,15 @@ def _validate_tm_and_cluster_config(cfg: PreparePfamConfig) -> None:
 
 
 def _validate_config(cfg: PreparePfamConfig) -> None:
+    """Validates sequence, model, split, runtime, and clustering settings.
+
+    Args:
+        cfg: Pfam dataset preparation configuration to validate.
+
+    Raises:
+        ValueError: If length bounds, family counts, split sizes, thread count,
+            timeout, or clustering parameters are invalid.
+    """
     if cfg.min_seq_len < 1 or cfg.min_seq_len > cfg.max_seq_len:
         raise ValueError(f"Invalid sequence length bounds: {cfg.min_seq_len}..{cfg.max_seq_len}.")
     if cfg.min_model_len < 1 or cfg.min_model_len > cfg.max_model_len:
@@ -122,6 +140,17 @@ def _print_summary(
     backend: ClusterBackend,
     output_dir: pathlib.Path,
 ) -> None:
+    """Prints split statistics and top selected soluble families to console.
+
+    Args:
+        console: Console used for formatted summary output.
+        split_frames: Named split DataFrames in display order.
+        selected: Final selected soluble Pfam families.
+        rejected_tm_count: Number of candidate families rejected by the
+            transmembrane-helix screen.
+        backend: Clustering backend used for cross-family deduplication.
+        output_dir: Directory where the prepared dataset files were written.
+    """
     prepare_common.print_split_summary(
         console, f"Pfam {PFAM_RELEASE} Domain Dataset Summary ({output_dir})", split_frames
     )
@@ -134,7 +163,24 @@ def _print_summary(
 
 
 def prepare_pfam_dataset(cfg: PreparePfamConfig) -> data_source.DatasetMetadata:
-    """Runs the streaming Pfam-A globular domain preparation pipeline end-to-end."""
+    """Runs the streaming Pfam-A globular domain preparation pipeline.
+
+    Streams HMM metadata and domain-trimmed sequences, screens out
+    transmembrane-helix families, clusters remaining sequences, builds
+    leakage-free splits, and writes Parquet and metadata outputs.
+
+    Args:
+        cfg: Configuration controlling input sources, filtering thresholds,
+            clustering backend, split sizes, and output directory.
+
+    Returns:
+        Saved metadata describing the prepared dataset splits and families.
+
+    Raises:
+        ValueError: If configuration validation fails, no eligible globular
+            Pfam-A Domain families match the HMM filters, or no canonical
+            sequences remain after filtering.
+    """
     _validate_config(cfg)
     console = rich.console.Console()
     backend = pfam_cluster.resolve_cluster_backend(cfg.cluster_backend, console)

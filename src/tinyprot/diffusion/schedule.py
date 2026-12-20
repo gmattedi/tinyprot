@@ -34,7 +34,10 @@ def alpha(
         noise_config: Noise schedule configuration.
 
     Returns:
-        Float32 array of survival probabilities matching the input shape.
+        Survival probabilities matching the input shape.
+
+    Raises:
+        ValueError: If the configured noise schedule is unsupported.
     """
     t_arr = _as_float32(t)
     one_minus_eps = jnp.float32(1.0 - noise_config.eps)
@@ -60,7 +63,10 @@ def mask_prob(
         noise_config: Noise schedule configuration.
 
     Returns:
-        Float32 array of mask probabilities matching the input shape.
+        Mask probabilities matching the input shape.
+
+    Raises:
+        ValueError: If the configured noise schedule is unsupported.
     """
     t_arr = _as_float32(t)
     one_minus_eps = jnp.float32(1.0 - noise_config.eps)
@@ -87,7 +93,10 @@ def dalpha_dt(
         noise_config: Noise schedule configuration.
 
     Returns:
-        Float32 array of derivative values matching the input shape.
+        Analytical derivative values matching the input shape.
+
+    Raises:
+        ValueError: If the configured noise schedule is unsupported.
     """
     t_arr = _as_float32(t)
     one_minus_eps = jnp.float32(1.0 - noise_config.eps)
@@ -117,7 +126,7 @@ def loss_weight(
             stability. Leave false for exact validation NELBO.
 
     Returns:
-        Float32 array of non-negative per-example NELBO weights.
+        Non-negative per-example NELBO weights matching the input shape.
     """
     numer = -dalpha_dt(t, noise_config)
     denom = jnp.maximum(mask_prob(t, noise_config), jnp.float32(_WEIGHT_DENOM_EPS))
@@ -146,8 +155,7 @@ def sample_stratified_t(
             level.
 
     Returns:
-        One-dimensional float32 array of per-example noise levels in the
-        configured range.
+        Per-example noise levels in the configured range.
 
     Raises:
         ValueError: If batch_size is not positive.
@@ -178,8 +186,7 @@ def sampling_timesteps(
             level.
 
     Returns:
-        One-dimensional strictly descending float32 array of length
-        num_steps + 1.
+        Strictly descending reverse-diffusion timesteps of length num_steps + 1.
 
     Raises:
         ValueError: If num_steps is not positive.

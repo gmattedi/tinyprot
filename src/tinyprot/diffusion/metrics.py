@@ -46,7 +46,15 @@ def _normalize_counts(counts: np.ndarray) -> np.ndarray:
 
 
 def aa_frequencies_1mer(seqs: Sequence[str]) -> np.ndarray:
-    """Computes normalized 20-amino-acid frequencies across sequences."""
+    """Computes normalized 20-amino-acid frequencies across sequences.
+
+    Args:
+        seqs: Protein sequences to tabulate.
+
+    Returns:
+        Normalized 20-element amino-acid frequency vector, or all zeros when no
+        canonical residues are present.
+    """
     counts = np.zeros(vocab.NUM_AA, dtype=np.int64)
     for seq in seqs:
         ids = _encode_ascii_aa(seq)
@@ -57,7 +65,15 @@ def aa_frequencies_1mer(seqs: Sequence[str]) -> np.ndarray:
 
 
 def aa_frequencies_2mer(seqs: Sequence[str]) -> np.ndarray:
-    """Computes normalized dipeptide frequencies within sequence boundaries."""
+    """Computes normalized dipeptide frequencies within sequence boundaries.
+
+    Args:
+        seqs: Protein sequences to tabulate.
+
+    Returns:
+        Normalized 400-element dipeptide frequency vector flattened in row-major
+        order, or all zeros when no valid residue pairs are present.
+    """
     num_pairs = vocab.NUM_AA * vocab.NUM_AA
     counts = np.zeros(num_pairs, dtype=np.int64)
     for seq in seqs:
@@ -106,13 +122,30 @@ def jensen_shannon_divergence(p: np.ndarray, q: np.ndarray) -> float:
 
 
 def initiator_met_rate(seqs: Sequence[str]) -> float:
-    """Computes the fraction of non-empty sequences starting with methionine."""
+    """Computes the fraction of non-empty sequences starting with methionine.
+
+    Args:
+        seqs: Protein sequences to evaluate.
+
+    Returns:
+        Fraction of non-empty sequences beginning with M, or 0.0 if all
+        sequences are empty.
+    """
     non_empty = [seq for seq in seqs if seq]
     return sum(seq[0] == "M" for seq in non_empty) / float(len(non_empty)) if non_empty else 0.0
 
 
 def homopolymer_rate(seqs: Sequence[str], min_run: int = 4) -> float:
     """Computes the fraction of residues in identical-residue homopolymer runs.
+
+    Args:
+        seqs: Protein sequences to evaluate.
+        min_run: Minimum contiguous identical-residue run length counted as a
+            homopolymer.
+
+    Returns:
+        Fraction of total residues belonging to qualifying homopolymer runs, or
+        0.0 when no residues are present.
 
     Raises:
         ValueError: If the minimum run length is less than 2.
@@ -145,7 +178,21 @@ def _count_low_complexity_windows(
     c_log2_c: Sequence[float],
     log2_w: float,
 ) -> tuple[int, int]:
-    """Counts low-complexity and total sliding windows for a single sequence."""
+    """Counts low-complexity and total sliding windows for a single sequence.
+
+    Args:
+        seq: Protein sequence to scan.
+        window: Sliding window length in residues.
+        entropy_threshold: Base-2 Shannon entropy cutoff in bits below which a
+            window is classified as low complexity.
+        c_log2_c: Precomputed table of c * log2(c) for counts from 0 through
+            the window length.
+        log2_w: Precomputed base-2 logarithm of the window length.
+
+    Returns:
+        Count of low-complexity windows and total evaluated windows for the
+        sequence.
+    """
     n = len(seq)
     if n == 0:
         return 0, 0
@@ -180,6 +227,16 @@ def low_complexity_rate(
 
     Non-empty sequences shorter than the window size are evaluated as a single
     window.
+
+    Args:
+        seqs: Protein sequences to evaluate.
+        window: Sliding window length in residues.
+        entropy_threshold: Base-2 Shannon entropy cutoff in bits below which a
+            window is classified as low complexity.
+
+    Returns:
+        Fraction of evaluated windows falling below the entropy threshold, or
+        0.0 when all sequences are empty.
 
     Raises:
         ValueError: If the window size is less than 1.
@@ -302,7 +359,16 @@ def property_wasserstein_metrics(
     generated_seqs: Sequence[str],
     reference_seqs: Sequence[str],
 ) -> Mapping[str, float]:
-    """Computes 1D Wasserstein distances across the fidelity properties."""
+    """Computes 1D Wasserstein distances across the fidelity properties.
+
+    Args:
+        generated_seqs: Generated canonical protein sequences.
+        reference_seqs: Reference canonical protein sequences.
+
+    Returns:
+        Mapping from w1-prefixed property names to 1D Wasserstein distances, or
+        NaN for each property when either sequence collection is empty.
+    """
     if not generated_seqs or not reference_seqs:
         return immutabledict.immutabledict(
             {f"w1_{name}": float("nan") for name in FIDELITY_PROPERTY_NAMES}
@@ -324,6 +390,14 @@ def distinct_kmer_ratio(seqs: Sequence[str], k: int = 3) -> float:
     Invariant to pool size and bounded in [0, 1]: near 1.0 for natural proteins
     and near 0.0 for homopolymers or short-period repeats such as alternating
     two-residue sequences.
+
+    Args:
+        seqs: Protein sequences to evaluate.
+        k: Substring length in residues.
+
+    Returns:
+        Mean distinct k-mer ratio across sequences, or 0.0 when no sequences are
+        provided.
 
     Raises:
         ValueError: If k is less than 1.
@@ -349,6 +423,14 @@ def kmer_jaccard_diversity(seqs: Sequence[str], k: int = 3) -> Mapping[str, floa
     near-duplicate pairs. Also includes the distinct k-mer ratio as a
     frequency-aware guard against homopolymer and short-period repeat collapse
     that unweighted sets miss.
+
+    Args:
+        seqs: Protein sequences to evaluate.
+        k: Substring length in residues.
+
+    Returns:
+        Mapping containing unique_frac, mean and 5th-percentile pairwise k-mer
+        Jaccard distances, and the mean distinct k-mer ratio.
 
     Raises:
         ValueError: If k is less than 1.
@@ -411,6 +493,15 @@ def kmer_jaccard_diversity(seqs: Sequence[str], k: int = 3) -> Mapping[str, floa
 def positional_entropy(seqs: Sequence[str], active_indices: Sequence[int]) -> float:
     """Computes mean base-2 Shannon entropy across active sequence positions.
 
+    Args:
+        seqs: Equal-or-greater-length protein sequences to evaluate.
+        active_indices: Zero-based residue positions to include in the entropy
+            average.
+
+    Returns:
+        Mean base-2 Shannon entropy in bits across active positions, or 0.0 when
+        sequences or active indices are empty.
+
     Raises:
         ValueError: If any active index is out of bounds for the shortest
             sequence.
@@ -438,6 +529,17 @@ def junction_2mer_jsd(
 
     Accepts shared or per-sequence splice positions; boundary indices outside
     the interior of a sequence are ignored.
+
+    Args:
+        completed_seqs: Completed protein sequences containing edited regions.
+        reference_seqs: Reference protein sequences providing the background
+            dipeptide distribution.
+        splice_positions: Zero-based seam indices shared across all sequences or
+            provided individually per sequence.
+
+    Returns:
+        Base-2 Jensen-Shannon divergence in bits between seam dipeptides and
+        reference dipeptides, or 0.0 when no interior seams exist.
 
     Raises:
         ValueError: If per-sequence splice positions do not match the sequence
@@ -475,7 +577,21 @@ def summarize_generation_metrics(
     target_props: np.ndarray | None = None,
     target_mask: np.ndarray | None = None,
 ) -> Mapping[str, float]:
-    """Computes Tier 2 health, diversity, and optional fidelity metrics."""
+    """Computes Tier 2 health, diversity, and optional fidelity metrics.
+
+    Args:
+        generated_seqs: Generated canonical protein sequences.
+        reference_seqs: Reference canonical protein sequences for distribution
+            comparisons.
+        target_props: Optional target property matrix in raw units for
+            conditioning fidelity evaluation.
+        target_mask: Optional observation mask matching target_props.
+
+    Returns:
+        Mapping combining amino-acid and dipeptide JSDs, sequence-health rates,
+        property Wasserstein distances, 3-mer diversity metrics, and optional
+        property fidelity metrics.
+    """
     summary: dict[str, float] = {
         "aa_jsd_1mer": jensen_shannon_divergence(
             aa_frequencies_1mer(generated_seqs), aa_frequencies_1mer(reference_seqs)

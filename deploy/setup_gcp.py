@@ -47,7 +47,12 @@ class SetupConfig:
 
 
 def gcs_lifecycle_policy() -> Mapping[str, Any]:
-    """Returns the GCS lifecycle policy for multipart aborts and 7-day tmp cleanup."""
+    """Returns the GCS lifecycle policy for multipart aborts and tmp cleanup.
+
+    Returns:
+        Lifecycle policy payload aborting incomplete multipart uploads after
+        one day and deleting objects under the tmp/ prefix after seven days.
+    """
     return {
         "rule": [
             {
@@ -63,7 +68,12 @@ def gcs_lifecycle_policy() -> Mapping[str, Any]:
 
 
 def ar_cleanup_policy() -> tuple[Mapping[str, Any], ...]:
-    """Returns the Artifact Registry policy keeping 3 versions and pruning old ones."""
+    """Returns the Artifact Registry cleanup policy for container images.
+
+    Returns:
+        Cleanup rules retaining the three most recent versions while deleting
+        tagged and untagged images older than 24 hours.
+    """
     return (
         {
             "name": "keep-recent-tagged",
@@ -84,7 +94,11 @@ def ar_cleanup_policy() -> tuple[Mapping[str, Any], ...]:
 
 
 def cloudbuild_lifecycle_policy() -> Mapping[str, Any]:
-    """Returns the 7-day object deletion policy for the Cloud Build staging bucket."""
+    """Returns the object deletion policy for the Cloud Build staging bucket.
+
+    Returns:
+        Lifecycle policy payload deleting staging objects after seven days.
+    """
     return {
         "rule": [
             {
@@ -148,7 +162,17 @@ def _write_policies(
     dry_run: bool,
     console: rich_console.Console,
 ) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
-    """Writes GCS, Artifact Registry, and Cloud Build lifecycle JSON policy files."""
+    """Writes GCS, Artifact Registry, and Cloud Build lifecycle JSON policies.
+
+    Args:
+        tmp_dir: Temporary directory in which to write the policy JSON files.
+        dry_run: When true, prints each serialized policy to the console.
+        console: Console used for dry-run policy previews.
+
+    Returns:
+        Paths to the written GCS lifecycle, Artifact Registry cleanup, and
+        Cloud Build lifecycle JSON files.
+    """
     specs: tuple[tuple[str, pathlib.Path, object], ...] = (
         ("GCS lifecycle policy", tmp_dir / "gcs_lifecycle.json", gcs_lifecycle_policy()),
         (
@@ -172,7 +196,18 @@ def _write_policies(
 
 
 def run_setup(config: SetupConfig, *, console: rich_console.Console | None = None) -> None:
-    """Idempotently creates and configures GCP resources for tinyprot."""
+    """Idempotently creates and configures GCP resources for tinyprot.
+
+    Enables required APIs, creates a single-region Standard GCS bucket and
+    Artifact Registry Docker repository if absent, and attaches cost-guard
+    lifecycle and cleanup policies.
+
+    Args:
+        config: Bootstrap configuration specifying project, region, bucket,
+            repository name, and dry-run mode.
+        console: Optional console for progress and dry-run output; defaults to
+            a new console when omitted.
+    """
     out = console or rich_console.Console()
     ctx = gcp_common.resolve_gcp_context(
         config.project, config.region, config.bucket, dry_run=config.dry_run
@@ -276,7 +311,12 @@ def run_setup(config: SetupConfig, *, console: rich_console.Console | None = Non
 
 
 def main(args: Sequence[str] | None = None) -> None:
-    """CLI entrypoint for GCP resource bootstrap."""
+    """CLI entrypoint for GCP resource bootstrap.
+
+    Args:
+        args: Optional CLI argument sequence; defaults to process arguments
+            when omitted.
+    """
     run_setup(tyro.cli(SetupConfig, args=args))
 
 

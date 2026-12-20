@@ -35,7 +35,15 @@ PARQUET_SCHEMA: Final = pa.schema(
 
 
 def hash_key(seed: int, text: str) -> int:
-    """Computes a deterministic unsigned 64-bit blake2b key."""
+    """Computes a deterministic unsigned 64-bit blake2b key.
+
+    Args:
+        seed: Integer salt prepended to the hashed text.
+        text: Input string to hash.
+
+    Returns:
+        Unsigned 64-bit integer digest.
+    """
     digest = hashlib.blake2b(f"{seed}:{text}".encode(), digest_size=8).digest()
     return int.from_bytes(digest, byteorder="big", signed=False)
 
@@ -54,6 +62,15 @@ def update_minhash_reservoir(
     Retains up to the configured capacity of unique sequences with the smallest
     hash keys (stored negated in a min-heap) and keeps the lexicographically
     smallest accession for duplicate sequences.
+
+    Args:
+        heap: Min-heap of negated hash key and sequence pairs updated in place.
+        in_heap_acc: Mapping from retained sequence to its best accession,
+            updated in place.
+        neg_key: Negated hash key of the candidate sequence.
+        acc: Candidate sequence accession.
+        seq: Candidate amino acid sequence.
+        capacity: Maximum number of unique sequences to keep in the reservoir.
     """
     if capacity <= 0:
         return
@@ -74,7 +91,18 @@ def sorted_minhash_records(
     heap: Sequence[tuple[int, str]],
     in_heap_acc: Mapping[str, str],
 ) -> tuple[tuple[str, str], ...]:
-    """Returns reservoir accession-sequence pairs sorted by ascending hash key."""
+    """Returns reservoir accession-sequence pairs sorted by ascending hash key.
+
+    Args:
+        heap: Collection of negated hash key and sequence pairs from a min-hash
+            reservoir.
+        in_heap_acc: Mapping from each retained sequence to its chosen
+            accession.
+
+    Returns:
+        Tuple of accession and sequence pairs sorted by ascending hash key and
+        accession.
+    """
     return tuple(
         (in_heap_acc[seq], seq)
         for _, seq in sorted(heap, key=lambda entry: (-entry[0], in_heap_acc[entry[1]]))
@@ -96,8 +124,18 @@ def compute_properties_parallel(
     """Computes the six continuous properties for sequences as float32.
 
     Uses a spawn process pool when threads exceeds 1 and the sequence count
-    meets the parallel threshold, avoiding fork issues with JAX/multithreaded
+    meets the parallel threshold, avoiding fork issues with multithreaded
     runtimes.
+
+    Args:
+        sequences: Canonical uppercase amino acid sequences.
+        threads: Maximum worker processes for parallel computation.
+        parallel_min_rows: Minimum sequence count required to spawn workers.
+        chunk_size: Number of sequences per worker task chunk.
+
+    Returns:
+        2D float32 array of shape (len(sequences), 6) containing raw continuous
+        properties.
     """
     if not sequences:
         return np.empty((0, properties.NUM_CONT_PROPERTIES), dtype=np.float32)
@@ -116,7 +154,19 @@ def ensure_split_properties(
     parallel_min_rows: int = PARALLEL_PROP_MIN_ROWS,
     chunk_size: int = PROP_CHUNK_SIZE,
 ) -> np.ndarray:
-    """Returns float32 properties for a split frame, reusing finite precomputed rows."""
+    """Returns float32 properties for a split, reusing finite precomputed rows.
+
+    Args:
+        frame: Split table containing a sequence column and optional precomputed
+            property columns.
+        threads: Maximum worker processes for computing missing property rows.
+        parallel_min_rows: Minimum rows to compute before spawning worker
+            processes.
+        chunk_size: Number of sequences per parallel worker chunk.
+
+    Returns:
+        2D float32 array of raw continuous properties aligned with frame rows.
+    """
     if frame.empty:
         return np.empty((0, properties.NUM_CONT_PROPERTIES), dtype=np.float32)
     seqs = frame["sequence"].astype(str).tolist()
@@ -145,6 +195,16 @@ def fit_property_stats(train_props: np.ndarray) -> properties.PropertyStats:
 
     Any constant property (zero standard deviation) falls back to a standard
     deviation of 1.0 so z-scoring maps it cleanly to 0.0.
+
+    Args:
+        train_props: 2D array of raw training properties with six columns.
+
+    Returns:
+        Per-property mean and positive standard deviation statistics.
+
+    Raises:
+        ValueError: If the array shape does not have six columns or has zero
+            rows.
     """
     if train_props.ndim != 2 or train_props.shape[1] != properties.NUM_CONT_PROPERTIES:  # noqa: PLR2004
         raise ValueError(
@@ -166,7 +226,14 @@ def write_split_parquet(
     raw_props: np.ndarray,
     output_path: pathlib.Path,
 ) -> None:
-    """Writes a finalized split DataFrame and property matrix to Parquet."""
+    """Writes a finalized split table and property matrix to Parquet.
+
+    Args:
+        frame: Split table containing required sequence and metadata columns.
+        raw_props: 2D float32 matrix of continuous properties aligned with the
+            split rows.
+        output_path: Destination Parquet file path.
+    """
     arrays: list[object] = [
         frame["accession"].astype(str).tolist(),
         frame["sequence"].astype(str).tolist(),
@@ -190,7 +257,21 @@ def write_prepared_dataset(
     output_dir: pathlib.Path,
     threads: int = 1,
 ) -> data_source.DatasetMetadata:
-    """Computes split properties, fits train stats, and writes dataset files."""
+    """Computes split properties, fits train stats, and writes dataset files.
+
+    Args:
+        train_frame: Finalized training split table.
+        val_frame: Finalized validation split table.
+        test_frame: Finalized test split table.
+        fold_families: Ordered Pfam accessions forming the fold-family
+            vocabulary.
+        output_dir: Directory where split Parquet files and metadata JSON are
+            written.
+        threads: Maximum worker processes for continuous property computation.
+
+    Returns:
+        Saved dataset metadata fitted on the training split.
+    """
     split_frames = (("train", train_frame), ("val", val_frame), ("test", test_frame))
     props = {name: ensure_split_properties(frame, threads=threads) for name, frame in split_frames}
     metadata = data_source.DatasetMetadata(
@@ -212,7 +293,13 @@ def print_split_summary(
     title: str,
     split_frames: Sequence[tuple[str, pd.DataFrame]],
 ) -> None:
-    """Prints a Rich summary table of split counts, families, clusters, and lengths."""
+    """Prints a summary table of split counts, families, clusters, and lengths.
+
+    Args:
+        console: Console used to render the formatted table.
+        title: Title displayed above the summary table.
+        split_frames: Sequence of split name and table pairs to summarize.
+    """
     table = rich.table.Table(title=title)
     table.add_column("Split", style="bold")
     table.add_column("Sequences", justify="right")

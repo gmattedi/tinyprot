@@ -42,7 +42,29 @@ def _evaluate_validation_with_kernels(
     num_cond_samples: int,
     num_uncond_samples: int,
 ) -> immutabledict.immutabledict[str, float]:
-    """Internal Tier 2 validation reusing pre-built JIT kernels."""
+    """Runs Tier 2 validation reusing pre-built JIT evaluation kernels.
+
+    Args:
+        params: Model parameters, either wrapped in a variables mapping or as a
+            raw parameter dictionary.
+        denoiser: Configured protein denoiser module.
+        val_dataset: Validation protein dataset.
+        rng: JAX PRNG key.
+        kernels: Pre-compiled likelihood, accuracy, span, and sampling kernels.
+        buckets: Static length buckets for batched evaluation.
+        batch_size: Evaluation and sampling batch size.
+        num_t_draws: Number of stratified timestep draws per batch for exact
+            NELBO.
+        num_cond_samples: Number of conditioned de novo samples to evaluate.
+        num_uncond_samples: Number of unconditional de novo samples to evaluate.
+
+    Returns:
+        Flat immutable mapping of validation metrics suitable for logging.
+
+    Raises:
+        ValueError: If the timestep draw count is non-positive or either sample
+            count is negative.
+    """
     if num_t_draws <= 0:
         raise ValueError(f"num_t_draws must be positive, got {num_t_draws}.")
     if num_cond_samples < 0 or num_uncond_samples < 0:

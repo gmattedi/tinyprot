@@ -41,7 +41,12 @@ def _log(message: str) -> None:
 
 
 def log_gpu_info() -> str | None:
-    """Logs GPU name and total VRAM via nvidia-smi if available."""
+    """Logs GPU name and total VRAM via nvidia-smi if available.
+
+    Returns:
+        CSV summary string of GPU names and total VRAM when nvidia-smi succeeds
+        and produces output, or None otherwise.
+    """
     nvidia_smi = shutil.which("nvidia-smi")
     if nvidia_smi is None:
         return None
@@ -59,12 +64,12 @@ def log_gpu_info() -> str | None:
 
 
 def verify_gpu_backend() -> str:
-    """Verifies JAX initializes on a GPU backend to fail fast on broken CUDA setups.
+    """Verifies JAX initializes on a GPU backend to fail fast on broken CUDA.
 
     Imports JAX lazily so non-GPU invocations stay fast and stdlib-only.
 
     Returns:
-        The active JAX default backend name, guaranteed to be gpu.
+        Active JAX default backend name, guaranteed to be gpu.
 
     Raises:
         RuntimeError: If JAX initializes on a non-GPU backend.
@@ -131,6 +136,13 @@ def find_resume_dir(root: pathlib.Path) -> pathlib.Path | None:
     Checks the root directory itself first, then scans immediate timestamped
     subdirectories and picks the lexicographically latest one with a saved
     latest checkpoint.
+
+    Args:
+        root: Run root directory to inspect for checkpoints.
+
+    Returns:
+        Path to the most recent directory containing a latest checkpoint, or
+        None if no resumable checkpoint exists.
     """
     if (root / _CHECKPOINTS_RELPATH).is_file():
         return root
@@ -148,9 +160,17 @@ def find_resume_dir(root: pathlib.Path) -> pathlib.Path | None:
 
 
 def rewrite_train_args(argv: Sequence[str], resume_root: pathlib.Path) -> tuple[str, ...]:
-    """Rewrites tinyprot-train arguments to auto-resume from the latest checkpoint.
+    """Rewrites training arguments to auto-resume from the latest checkpoint.
 
     Other commands and invocations passing --no-resume are returned unchanged.
+
+    Args:
+        argv: Original container command and CLI arguments.
+        resume_root: Root directory searched for an existing checkpoint.
+
+    Returns:
+        Updated command arguments pointing output and resume flags to the
+        discovered checkpoint directory, or the original arguments unchanged.
     """
     args = tuple(argv)
     if not args or args[0] != "tinyprot-train" or "--no-resume" in args[1:]:
@@ -182,7 +202,16 @@ def prepare_command(
     argv: Sequence[str],
     env: Mapping[str, str] | None = None,
 ) -> tuple[str, ...]:
-    """Runs GPU checks, data staging, and Spot auto-resume preparation."""
+    """Runs GPU checks, data staging, and Spot auto-resume preparation.
+
+    Args:
+        argv: Target command and arguments to prepare for execution.
+        env: Optional environment mapping; defaults to the current process
+            environment when omitted.
+
+    Returns:
+        Final command argument tuple ready to execute.
+    """
     environ = os.environ if env is None else env
     log_gpu_info()
 
@@ -207,7 +236,15 @@ def prepare_command(
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    """Prepares container runtime state and execs the requested command."""
+    """Prepares container runtime state and execs the requested command.
+
+    Args:
+        argv: Optional command and arguments; defaults to process CLI arguments
+            when omitted.
+
+    Raises:
+        SystemExit: If no command is provided to execute.
+    """
     raw_argv = tuple(sys.argv[1:] if argv is None else argv)
     if not raw_argv:
         raise SystemExit("Usage: tinyprot-entrypoint <command> [args...]")

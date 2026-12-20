@@ -19,7 +19,15 @@ _SPECIAL_SKIP_IDS: Final = frozenset({PAD_ID, BOS_ID, EOS_ID})
 
 
 def is_canonical_sequence(seq: str) -> bool:
-    """Returns whether a sequence is non-empty and uses only canonical 20 AAs."""
+    """Returns whether a sequence is non-empty and uses only canonical 20 AAs.
+
+    Args:
+        seq: Candidate uppercase protein sequence.
+
+    Returns:
+        True if the sequence is non-empty and every character is one of the 20
+        canonical amino acids.
+    """
     return bool(seq) and all(ch in AA_TO_ID for ch in seq)
 
 

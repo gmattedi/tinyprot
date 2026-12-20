@@ -49,7 +49,15 @@ def _configure_logging() -> None:
 def _build_variables_template(
     denoiser: denoiser_lib.ProteinDenoiser,
 ) -> flax_typing.VariableDict:
-    """Constructs a zero-allocation abstract variable template for the denoiser."""
+    """Constructs a zero-allocation abstract variable template for the denoiser.
+
+    Args:
+        denoiser: Configured protein denoiser module.
+
+    Returns:
+        Abstract Flax variable dictionary with shape and dtype metadata for all
+        model parameters.
+    """
     model_cfg = denoiser.config
     num_cont = model_cfg.featurizer.num_cont_props
     dummy_batch = batch_lib.collate_examples(
@@ -78,7 +86,23 @@ def _load_run_and_variables(
 ) -> tuple[
     pathlib.Path, config_lib.RunConfig, denoiser_lib.ProteinDenoiser, flax_typing.VariableDict
 ]:
-    """Resolves a run directory and restores saved config, denoiser, and variables."""
+    """Resolves a run directory and restores saved config, denoiser, and variables.
+
+    Args:
+        checkpoint_dir: Direct run directory or parent experiment directory.
+        checkpoint_name: Checkpoint filename to load from the checkpoints
+            subdirectory.
+        use_ema: Whether to extract EMA weights instead of raw weights when
+            loading a full training checkpoint.
+
+    Returns:
+        Tuple containing the resolved run directory, saved run configuration,
+        constructed denoiser module, and restored Flax variables.
+
+    Raises:
+        FileNotFoundError: If the saved run configuration or requested
+            checkpoint file does not exist.
+    """
     run_dir = checkpoint.resolve_run_dir(checkpoint_dir)
     config_path = run_dir / config_lib.ArtifactName.CONFIG
     if not config_path.is_file():
@@ -104,7 +128,21 @@ def _resolve_sample_metadata_path(
     run_dir: pathlib.Path,
     saved_cfg: config_lib.RunConfig,
 ) -> pathlib.Path:
-    """Resolves the metadata JSON path, preferring self-contained run bundles."""
+    """Resolves the metadata JSON path, preferring self-contained run bundles.
+
+    Args:
+        sample_config: Sampling configuration with optional explicit metadata
+            path override.
+        run_dir: Resolved run directory being sampled from.
+        saved_cfg: Persisted training run configuration.
+
+    Returns:
+        Path to the dataset metadata JSON file.
+
+    Raises:
+        FileNotFoundError: If no metadata file is found in the run directory,
+            saved configuration path, or default data path.
+    """
     if sample_config.metadata_path is not None:
         return sample_config.metadata_path
 
@@ -167,7 +205,17 @@ def _format_fasta(
     rows: Sequence[tuple[str, str, Mapping[str, float]]],
     sample_config: config_lib.SampleConfig,
 ) -> str:
-    """Formats generated protein sequences and realized properties as FASTA text."""
+    """Formats generated protein sequences and realized properties as FASTA text.
+
+    Args:
+        rows: Sequence of tuples containing each generated amino acid sequence,
+            prompt label, and realized physicochemical property mapping.
+        sample_config: Sampling configuration providing seed and target
+            conditioning metadata for FASTA headers.
+
+    Returns:
+        Newline-terminated FASTA string with header annotations and sequences.
+    """
     tags = (
         ("target_sk", sample_config.superkingdom),
         ("target_pfam", sample_config.fold_family),
@@ -204,7 +252,17 @@ def _print_sample_table(rows: Sequence[tuple[str, str, Mapping[str, float]]]) ->
 def _build_sample_prompts(
     sample_config: config_lib.SampleConfig, max_aa_len: int
 ) -> tuple[tuple[prompts_lib.PromptSpec, ...], tuple[str, ...]]:
-    """Constructs prompt specifications and human-readable labels for sampling."""
+    """Constructs prompt specifications and human-readable labels for sampling.
+
+    Args:
+        sample_config: Sampling configuration specifying explicit prompts or de
+            novo length and sample multiplicity.
+        max_aa_len: Maximum canonical amino acid length supported by the model.
+
+    Returns:
+        Pair of parallel tuples holding repeated prompt specifications and
+        their corresponding display labels.
+    """
     raw = sample_config.prompts or (
         (sample_config.prompt,) if sample_config.prompt is not None else ()
     )
@@ -232,7 +290,27 @@ def _build_sample_conditioning(
     metadata: data_source.DatasetMetadata,
     featurizer_cfg: config_lib.FeaturizerConfig,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Builds normalized continuous and categorical conditioning arrays for sampling."""
+    """Builds normalized continuous and categorical conditioning arrays for sampling.
+
+    Args:
+        sample_config: Sampling configuration specifying optional physicochemical
+            targets, superkingdom, and fold family.
+        prompt_specs: Prompt specifications providing target sequence lengths.
+        metadata: Dataset metadata providing normalization statistics and fold
+            family vocabulary lookup.
+        featurizer_cfg: Model featurizer configuration defining expected
+            conditioning dimensions.
+
+    Returns:
+        Tuple of normalized continuous conditioning values, boolean presence
+        mask for continuous properties, and integer categorical conditioning
+        indices.
+
+    Raises:
+        ValueError: If the model continuous property count mismatches expected
+            properties, superkingdom conditioning is requested on a checkpoint
+            trained without it, or the requested superkingdom name is unknown.
+    """
     num_cont = featurizer_cfg.num_cont_props
     if num_cont != properties.NUM_CONT_PROPERTIES:
         raise ValueError(
@@ -286,7 +364,16 @@ def run_train(
     *,
     resume_dir: pathlib.Path | None = None,
 ) -> pathlib.Path:
-    """Loads datasets, constructs the model and val evaluator, and runs training."""
+    """Loads datasets, constructs the model and val evaluator, and runs training.
+
+    Args:
+        run_config: End-to-end training run configuration.
+        resume_dir: Optional run or experiment directory to resume from its
+            latest checkpoint.
+
+    Returns:
+        Active run directory containing saved artifacts and checkpoints.
+    """
     metadata = data_source.DatasetMetadata.load_json(run_config.data.metadata_path)
     denoiser = denoiser_lib.ProteinDenoiser(config=run_config.train.model)
     return train_lib.train_loop(
@@ -299,7 +386,16 @@ def run_train(
 
 
 def run_eval(eval_config: config_lib.EvalConfig) -> immutabledict.immutabledict[str, float]:
-    """Loads a trained checkpoint, runs Tier 2 or Tier 3 evaluation, and saves JSON."""
+    """Loads a trained checkpoint, runs Tier 2 or Tier 3 evaluation, and saves JSON.
+
+    Args:
+        eval_config: Post-training evaluation configuration specifying
+            checkpoint location, target split, sampling settings, and enabled
+            evaluation suites.
+
+    Returns:
+        Flat immutable mapping of computed evaluation metrics.
+    """
     run_dir, saved_cfg, denoiser, variables = _load_run_and_variables(
         eval_config.checkpoint_dir, eval_config.checkpoint_name, use_ema=eval_config.use_ema
     )
@@ -363,7 +459,16 @@ def run_eval(eval_config: config_lib.EvalConfig) -> immutabledict.immutabledict[
 
 
 def run_sample(sample_config: config_lib.SampleConfig) -> tuple[str, ...]:
-    """Loads a checkpoint, samples sequences, writes FASTA, and prints a table."""
+    """Loads a checkpoint, samples sequences, writes FASTA, and prints a table.
+
+    Args:
+        sample_config: Inference configuration specifying checkpoint location,
+            prompts or length, conditioning targets, sampler settings, and
+            optional FASTA output path.
+
+    Returns:
+        Generated amino acid sequences in prompt order.
+    """
     run_dir, saved_cfg, denoiser, variables = _load_run_and_variables(
         sample_config.checkpoint_dir, sample_config.checkpoint_name, use_ema=sample_config.use_ema
     )
@@ -403,19 +508,34 @@ def run_sample(sample_config: config_lib.SampleConfig) -> tuple[str, ...]:
 
 
 def train_main(args: Sequence[str] | None = None) -> None:
-    """CLI entrypoint for tinyprot-train."""
+    """CLI entrypoint for training runs.
+
+    Args:
+        args: Optional command-line argument sequence; uses process arguments
+            when omitted.
+    """
     _configure_logging()
     run_train(tyro.cli(config_lib.RunConfig, args=args))
 
 
 def eval_main(args: Sequence[str] | None = None) -> None:
-    """CLI entrypoint for tinyprot-eval."""
+    """CLI entrypoint for post-training evaluation.
+
+    Args:
+        args: Optional command-line argument sequence; uses process arguments
+            when omitted.
+    """
     _configure_logging()
     run_eval(tyro.cli(config_lib.EvalConfig, args=args))
 
 
 def sample_main(args: Sequence[str] | None = None) -> None:
-    """CLI entrypoint for tinyprot-sample."""
+    """CLI entrypoint for sequence sampling.
+
+    Args:
+        args: Optional command-line argument sequence; uses process arguments
+            when omitted.
+    """
     _configure_logging()
     run_sample(tyro.cli(config_lib.SampleConfig, args=args))
 

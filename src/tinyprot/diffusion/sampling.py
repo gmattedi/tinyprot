@@ -43,7 +43,25 @@ def _forward_logits(  # noqa: PLR0917
     cond_cont_mask: jt.Bool[jt.Array, "batch num_cont"],
     cond_cat: jt.Int[jt.Array, "batch 2"],
 ) -> jt.Float[jt.Array, "batch seq 20"]:
-    """Runs one deterministic evaluation forward pass in float32."""
+    """Runs one deterministic evaluation forward pass in float32.
+
+    Args:
+        params: Denoiser parameter pytree passed under the params collection.
+        denoiser: Configured protein denoiser module.
+        tokens: Input sequence token IDs.
+        seq_mask: Mask that is true on valid tokens and false on padding.
+        lengths: Unpadded token lengths including BOS and EOS tokens.
+        t: Per-example continuous diffusion timesteps in [0, 1].
+        cond_cont: Z-scored continuous property conditioning values.
+        cond_cont_mask: Mask indicating observed continuous properties.
+        cond_cat: Categorical conditioning IDs for superkingdom and fold family.
+
+    Returns:
+        Per-position canonical 20-amino-acid logits.
+
+    Raises:
+        TypeError: If the denoiser output is not a JAX array.
+    """
     logits = denoiser.apply(
         {"params": params},
         tokens,
@@ -95,6 +113,24 @@ def guided_log_probs(  # noqa: PLR0917
     Uses one forward pass when guidance scale is 0.0 or 1.0 and two passes
     otherwise, interpolating unconditional and conditional log-probabilities
     in log space over the 20 canonical amino acids.
+
+    Args:
+        params: Denoiser parameter pytree.
+        denoiser: Configured protein denoiser module.
+        tokens: Input sequence token IDs.
+        seq_mask: Mask that is true on valid tokens and false on padding.
+        lengths: Unpadded token lengths including BOS and EOS tokens.
+        t: Per-example continuous diffusion timesteps in [0, 1].
+        cond_cont: Z-scored continuous property conditioning values.
+        cond_cont_mask: Mask indicating observed continuous properties.
+        cond_cat: Categorical conditioning IDs for superkingdom and fold family.
+        cfg_scale: Classifier-free guidance scale; 0.0 is unconditional and 1.0
+            is standard conditional.
+        temperature: Positive softmax sampling temperature.
+
+    Returns:
+        Normalized per-position log-probabilities over the 20 canonical amino
+        acids.
 
     Raises:
         ValueError: If temperature is non-positive or cfg_scale is negative or
@@ -153,6 +189,26 @@ def sample_tokens(  # noqa: PLR0917
     modified or remasked, and every masked free residue finishes as a canonical
     amino acid. Uses the same conditioning and mask conventions as guided
     log-probability evaluation.
+
+    Args:
+        params: Denoiser parameter pytree.
+        denoiser: Configured protein denoiser module.
+        rng: Base PRNG key folded with the step index at each transition.
+        initial_tokens: Starting padded token IDs containing masked positions
+            to sample and any clamped motif residues.
+        clamp_mask: Mask indicating fixed positions that must not be modified.
+        seq_mask: Mask that is true on valid tokens and false on padding.
+        residue_mask: Mask that is true on canonical residue positions only.
+        lengths: Unpadded token lengths including BOS and EOS tokens.
+        cond_cont: Z-scored continuous property conditioning values.
+        cond_cont_mask: Mask indicating observed continuous properties.
+        cond_cat: Categorical conditioning IDs for superkingdom and fold family.
+        noise_config: Diffusion noise schedule configuration.
+        sampling_config: Reverse sampling hyperparameters and kernel choice.
+
+    Returns:
+        Final sampled padded token IDs with all free positions resolved to
+        canonical amino acids.
 
     Raises:
         ValueError: If temperature, guidance scale, or step count is invalid.
@@ -248,7 +304,28 @@ def _prepare_conditioning(
     cond_cat: np.ndarray | jt.Array | None,
     property_stats: properties.PropertyStats | None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Builds validated conditioning arrays on the host."""
+    """Builds validated conditioning arrays on the host.
+
+    Args:
+        prompts: Prompt specifications defining the batch size and target
+            sequence lengths.
+        num_cont: Expected number of continuous conditioning properties.
+        cond_cont: Optional z-scored continuous property values, per-batch or
+            broadcast across examples.
+        cond_cont_mask: Optional observation mask for continuous properties.
+        cond_cat: Optional categorical conditioning IDs for superkingdom and
+            fold family, per-batch or broadcast across examples.
+        property_stats: Optional normalization statistics used to populate
+            log-length conditioning automatically when cond_cont is omitted.
+
+    Returns:
+        Continuous property values, continuous observation mask, and categorical
+        conditioning IDs aligned to the prompt batch.
+
+    Raises:
+        ValueError: If cond_cont_mask is provided without cond_cont or any
+            conditioning array has an incompatible shape.
+    """
     batch_size = len(prompts)
     if cond_cont is None and cond_cont_mask is not None:
         raise ValueError("cond_cont must be provided when cond_cont_mask is set.")
@@ -284,6 +361,14 @@ def collate_prompts(
     """Pads prompts into batched token, mask, and length arrays.
 
     Non-residue positions (BOS, EOS, PAD) are always clamped.
+
+    Args:
+        prompts: Prompt specifications to collate.
+        pad_len: Target static padded sequence length.
+
+    Returns:
+        Batched initial tokens, effective clamp mask, valid-token mask,
+        canonical residue mask, and unpadded token lengths.
 
     Raises:
         ValueError: If any prompt has malformed shapes or exceeds the target
@@ -327,7 +412,23 @@ def _resolve_pad_len(
     pad_len: int | None,
     max_model_len: int,
 ) -> int:
-    """Validates prompt lengths and resolves the static padding length."""
+    """Validates prompt lengths and resolves the static padding length.
+
+    Args:
+        prompts: Prompt specifications whose token arrays are inspected.
+        buckets: Optional sorted bucket lengths for choosing the smallest
+            fitting padded length.
+        pad_len: Optional explicit static padded length.
+        max_model_len: Maximum sequence length supported by the denoiser trunk.
+
+    Returns:
+        Resolved static padded length fitting all prompts within the model
+        limit.
+
+    Raises:
+        ValueError: If any prompt tokens are not 1D, pad_len is shorter than the
+            longest prompt, or the resolved length exceeds max_model_len.
+    """
     prompt_tokens = [np.asarray(p.tokens) for p in prompts]
     if any(tok.ndim != 1 for tok in prompt_tokens):
         raise ValueError("All prompt tokens must be 1D arrays.")
@@ -371,6 +472,26 @@ def sample_prompts(
     log-length conditioning when continuous targets are omitted and property
     statistics are provided, and mutually exclusive static padding via buckets
     or an explicit padded length.
+
+    Args:
+        params: Denoiser parameter pytree.
+        denoiser: Configured protein denoiser module.
+        rng: Base PRNG key for reverse diffusion sampling.
+        prompts: Non-empty sequence of prompt specifications to sample.
+        cond_cont: Optional z-scored continuous property values, per-batch or
+            broadcast across prompts.
+        cond_cont_mask: Optional observation mask for continuous properties.
+        cond_cat: Optional categorical conditioning IDs for superkingdom and
+            fold family, per-batch or broadcast across prompts.
+        property_stats: Optional normalization statistics used to populate
+            log-length conditioning automatically when cond_cont is omitted.
+        buckets: Optional candidate static bucket lengths for padding.
+        pad_len: Optional explicit static padded sequence length.
+        noise_config: Diffusion noise schedule configuration.
+        sampling_config: Reverse sampling hyperparameters and kernel choice.
+
+    Returns:
+        Sampled padded tokens and decoded canonical amino-acid sequences.
 
     Raises:
         ValueError: If prompts are empty, both buckets and padded length are

@@ -69,6 +69,17 @@ def _alignment_identity_and_coverage(alignment: _AlignmentLike) -> tuple[float, 
     rather than calling len on the alignment object, because pyhmmer's length
     method returns the HMM span difference (off by one and excluding target
     insertions).
+
+    Args:
+        alignment: Pairwise local alignment providing query and target sequences
+            and original residue lengths.
+
+    Returns:
+        Two-tuple of column identity fraction and shorter-sequence aligned
+        coverage fraction.
+
+    Raises:
+        ValueError: If the aligned query and target strings differ in length.
     """
     q_aln = alignment.hmm_sequence
     t_aln = alignment.target_sequence
@@ -111,7 +122,21 @@ def _find_leaking_accessions(
     min_coverage: float,
     threads: int,
 ) -> frozenset[str]:
-    """Finds held-out accessions with a leaking local hit in the training block."""
+    """Finds held-out accessions with a leaking local hit in the training block.
+
+    Args:
+        held_out: Held-out split table with accession and sequence columns.
+        train_block: Digitized training sequence block searched by phmmer.
+        train_seq_set: Exact training sequences for fast exact-match detection.
+        alphabet: Easel amino acid alphabet for digitizing query sequences.
+        min_identity: Alignment identity threshold flagging a leak.
+        min_coverage: Shorter-sequence alignment coverage threshold.
+        threads: Number of CPU threads passed to phmmer.
+
+    Returns:
+        Frozen set of held-out accessions matching a training sequence above
+        both cutoffs.
+    """
     if held_out.empty or len(train_block) == 0:
         return frozenset()
 
@@ -181,7 +206,20 @@ def _parse_mmseqs_leakage_hits(
     min_identity: float,
     min_coverage: float,
 ) -> frozenset[str]:
-    """Parses MMseqs2 easy-search TSV hits exceeding the leakage cutoffs."""
+    """Parses MMseqs2 easy-search TSV hits exceeding the leakage cutoffs.
+
+    Args:
+        hits_tsv: Path to the tab-separated MMseqs2 search output file.
+        min_identity: Minimum fractional identity required to flag a leak.
+        min_coverage: Minimum query or target coverage required to flag a leak.
+
+    Returns:
+        Frozen set of leaking query accessions.
+
+    Raises:
+        ValueError: If any non-empty TSV line has fewer than the expected
+            number of tab-separated columns.
+    """
     leaking: set[str] = set()
     with hits_tsv.open("r", encoding="utf-8") as handle:
         for line_num, raw_line in enumerate(handle, start=1):
@@ -213,7 +251,24 @@ def _run_mmseqs_leakage_search(
     min_coverage: float,
     threads: int,
 ) -> frozenset[str]:
-    """Runs MMseqs2 easy-search against training sequences and parses leaks."""
+    """Runs MMseqs2 easy-search against training sequences and parses leaks.
+
+    Args:
+        mmseqs_bin: Path to the mmseqs executable.
+        audit_dir: Working directory for temporary FASTA, search, and scratch
+            files.
+        query_accs: Held-out query sequence accessions.
+        query_seqs: Held-out query amino acid sequences.
+        train_accessions: Training target sequence accessions.
+        train_sequences: Training target amino acid sequences.
+        min_identity: Fractional sequence identity threshold.
+        min_coverage: Alignment coverage threshold.
+        threads: Number of CPU threads for MMseqs2.
+
+    Returns:
+        Frozen set of query accessions with a leaking hit against training
+        sequences.
+    """
     train_fasta = swissprot_clean.write_fasta(
         train_accessions, train_sequences, audit_dir / "train.fasta"
     )
@@ -264,7 +319,21 @@ def _find_leaking_accessions_mmseqs(
     threads: int,
     work_dir: pathlib.Path | None,
 ) -> tuple[frozenset[str], frozenset[str]]:
-    """Finds leaking validation and test accessions via MMseqs2 easy-search."""
+    """Finds leaking validation and test accessions via MMseqs2 easy-search.
+
+    Args:
+        splits: Split tables containing validation and test rows to audit.
+        train_accessions: Training sequence accessions.
+        train_sequences: Training amino acid sequences.
+        train_seq_set: Exact training sequences for fast exact-match detection.
+        min_identity: Fractional sequence identity threshold.
+        min_coverage: Alignment coverage threshold.
+        threads: Number of CPU threads for MMseqs2.
+        work_dir: Optional working directory for MMseqs2 scratch files.
+
+    Returns:
+        Two-tuple of leaking validation and test accession sets.
+    """
     mmseqs_bin = swissprot_split.require_mmseqs_bin(_MMSEQS_AUDIT_MISSING_MSG)
     val_accs = [str(acc) for acc in splits.val["accession"].tolist()]
     val_seqs = [str(seq) for seq in splits.val["sequence"].tolist()]
@@ -312,7 +381,20 @@ def _find_leaking_accessions_pyhmmer(
     min_coverage: float,
     threads: int,
 ) -> tuple[frozenset[str], frozenset[str]]:
-    """Finds leaking validation and test accessions via pyhmmer phmmer."""
+    """Finds leaking validation and test accessions via pyhmmer phmmer.
+
+    Args:
+        splits: Split tables containing validation and test rows to audit.
+        train_accessions: Training sequence accessions.
+        train_sequences: Training amino acid sequences.
+        train_seq_set: Exact training sequences for fast exact-match detection.
+        min_identity: Fractional alignment identity threshold.
+        min_coverage: Shorter-sequence alignment coverage threshold.
+        threads: Number of CPU threads for pyhmmer.
+
+    Returns:
+        Two-tuple of leaking validation and test accession sets.
+    """
     alphabet: pyhmmer.easel.Alphabet = pyhmmer.easel.Alphabet.amino()
     train_block: pyhmmer.easel.DigitalSequenceBlock = pyhmmer.easel.DigitalSequenceBlock(
         alphabet,
@@ -384,6 +466,9 @@ def audit_split_leakage(
     Returns:
         Audit result containing filtered split tables and sorted tuples of
         dropped validation and test accessions.
+
+    Raises:
+        ValueError: If an unsupported leakage audit backend is supplied.
     """
     if splits.train.empty:
         return LeakageAuditResult(splits=splits, dropped_val=(), dropped_test=())

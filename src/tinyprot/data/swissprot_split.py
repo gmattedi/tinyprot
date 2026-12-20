@@ -61,7 +61,17 @@ class _CleanedRow:
 
 
 def require_mmseqs_bin(error_message: str) -> str:
-    """Returns the mmseqs executable path or raises RuntimeError."""
+    """Returns the mmseqs executable path or raises RuntimeError.
+
+    Args:
+        error_message: Error message raised when mmseqs is missing from PATH.
+
+    Returns:
+        Resolved path to the mmseqs executable.
+
+    Raises:
+        RuntimeError: If the mmseqs binary is not found on PATH.
+    """
     mmseqs_bin = shutil.which("mmseqs")
     if mmseqs_bin is None:
         raise RuntimeError(error_message)
@@ -75,7 +85,19 @@ def run_mmseqs(
     expected_output: pathlib.Path,
     output_label: str,
 ) -> None:
-    """Runs an MMseqs2 subcommand and checks that its output file exists."""
+    """Runs an MMseqs2 subcommand and checks that its output file exists.
+
+    Args:
+        cmd: Full command-line argument sequence to invoke.
+        subcommand: MMseqs2 subcommand name included in failure diagnostics.
+        expected_output: File path expected to exist after successful execution.
+        output_label: Short description of the expected output file for error
+            messages.
+
+    Raises:
+        RuntimeError: If the subprocess exits with a non-zero status or the
+            expected output file is missing.
+    """
     try:
         # Arguments are constructed strictly from validated local paths and numeric flags.
         subprocess.run(cmd, check=True)  # noqa: S603
@@ -192,7 +214,18 @@ def _compute_stratum_allocations(
     target_count: int,
     total_available: int,
 ) -> immutabledict.immutabledict[tuple[int, int], int]:
-    """Computes largest-remainder proportional integer quotas across strata."""
+    """Computes largest-remainder proportional integer quotas across strata.
+
+    Args:
+        strata_to_clusters: Mapping from (length bucket, superkingdom) strata to
+            available cluster IDs.
+        sorted_keys: Deterministically ordered stratum keys.
+        target_count: Total number of clusters to allocate across strata.
+        total_available: Total number of available clusters across all strata.
+
+    Returns:
+        Immutable mapping from each stratum key to its allocated cluster count.
+    """
     allocations: dict[tuple[int, int], int] = {}
     remainders: list[tuple[float, tuple[int, int]]] = []
     for key in sorted_keys:
@@ -215,7 +248,22 @@ def _stratified_sample_clusters(
     target_count: int,
     rng: np.random.Generator,
 ) -> tuple[frozenset[str], immutabledict.immutabledict[tuple[int, int], tuple[str, ...]]]:
-    """Draws a target number of clusters proportionally across strata."""
+    """Draws a target number of clusters proportionally across strata.
+
+    Args:
+        strata_to_clusters: Mapping from (length bucket, superkingdom) strata to
+            available cluster IDs.
+        target_count: Number of clusters to sample without replacement.
+        rng: Random generator used to permute clusters within each stratum.
+
+    Returns:
+        Two-tuple of selected cluster IDs and a mapping of remaining unsampled
+        cluster IDs per stratum.
+
+    Raises:
+        ValueError: If target_count is negative or exceeds total available
+            clusters.
+    """
     total_available = sum(len(members) for members in strata_to_clusters.values())
     if target_count < 0 or target_count > total_available:
         raise ValueError(f"target_count ({target_count}) must be in [0, {total_available}].")
@@ -251,7 +299,21 @@ def _group_rows_by_cluster(
     cleaned: pd.DataFrame,
     member_to_rep: Mapping[str, str],
 ) -> immutabledict.immutabledict[str, tuple[_CleanedRow, ...]]:
-    """Groups cleaned sequence rows by their cluster representative ID."""
+    """Groups cleaned sequence rows by their cluster representative ID.
+
+    Args:
+        cleaned: Cleaned Swiss-Prot table containing accession, sequence,
+            superkingdom, and Pfam columns.
+        member_to_rep: Mapping from each member accession to its cluster
+            representative accession.
+
+    Returns:
+        Immutable mapping from cluster representative ID to its member rows.
+
+    Raises:
+        ValueError: If any cleaned accession is missing from the cluster
+            mapping.
+    """
     clusters: dict[str, list[_CleanedRow]] = collections.defaultdict(list)
     missing_accessions: list[str] = []
     for acc, seq, sk_id, pfams in zip(
@@ -340,7 +402,11 @@ def build_splits(
         seed: Random seed for stratified cluster sampling.
 
     Returns:
-        SplitTables holding train, val, and test DataFrames.
+        Split tables holding train, val, and test DataFrames.
+
+    Raises:
+        ValueError: If split sizes are negative, leave no clusters for train, or
+            if any cleaned accession is missing from the cluster mapping.
     """
     if val_size < 0 or test_size < 0:
         raise ValueError(f"val_size ({val_size}) and test_size ({test_size}) must be >= 0.")

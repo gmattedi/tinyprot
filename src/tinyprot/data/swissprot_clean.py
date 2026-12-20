@@ -122,7 +122,15 @@ def _is_fragment(value: object) -> bool:
 
 
 def parse_lineage_superkingdom(lineage: object) -> int:
-    """Extracts the superkingdom ID from a UniProt lineage string."""
+    """Extracts the superkingdom ID from a UniProt lineage value.
+
+    Args:
+        lineage: Raw lineage cell containing comma- or semicolon-delimited
+            taxonomic ranks, or a missing value.
+
+    Returns:
+        Matched superkingdom ID, or 0 if missing or unrecognized.
+    """
     if _is_missing(lineage):
         return int(properties.Superkingdom.NULL)
     text = str(lineage).strip()
@@ -138,7 +146,16 @@ def parse_lineage_superkingdom(lineage: object) -> int:
 
 
 def parse_pfam_ids(raw_pfam: object) -> tuple[str, ...]:
-    """Parses semicolon-delimited Pfam accessions into a sorted unique tuple."""
+    """Parses semicolon-delimited Pfam accessions into a sorted unique tuple.
+
+    Args:
+        raw_pfam: Missing value, semicolon-delimited text, or sequence of raw
+            Pfam tokens.
+
+    Returns:
+        Sorted tuple of unique uppercase Pfam accessions matching PF followed
+        by digits.
+    """
     if _is_missing(raw_pfam):
         return ()
     if isinstance(raw_pfam, (list, tuple, np.ndarray)):
@@ -155,7 +172,18 @@ def parse_pfam_ids(raw_pfam: object) -> tuple[str, ...]:
 
 
 def _normalize_input_columns(frame: pd.DataFrame) -> pd.DataFrame:
-    """Normalizes UniProt TSV headers or field names to canonical column names."""
+    """Normalizes UniProt TSV headers or field names to canonical column names.
+
+    Args:
+        frame: Raw Swiss-Prot table with UniProt display or field headers.
+
+    Returns:
+        Table with recognized columns renamed to canonical field names.
+
+    Raises:
+        ValueError: If duplicate columns map to the same canonical field or
+            required columns are missing.
+    """
     sources_by_canonical: dict[str, list[str]] = collections.defaultdict(list)
     rename_map: dict[str, str] = {}
     for col in frame.columns:
@@ -191,7 +219,21 @@ def _parse_clean_row(
     min_seq_len: int,
     max_seq_len: int,
 ) -> tuple[str, str, int, tuple[str, ...]] | None:
-    """Validates and parses one raw Swiss-Prot row, or returns None if filtered."""
+    """Validates and parses one raw Swiss-Prot row, or returns None if filtered.
+
+    Args:
+        raw_acc: Raw accession cell.
+        raw_seq: Raw amino acid sequence cell.
+        raw_frag: Raw fragment indicator cell.
+        raw_lin: Raw taxonomic lineage cell.
+        raw_pfam: Raw Pfam cross-reference cell.
+        min_seq_len: Inclusive minimum canonical sequence length.
+        max_seq_len: Inclusive maximum canonical sequence length.
+
+    Returns:
+        Four-tuple of cleaned accession, uppercase sequence, superkingdom ID,
+        and parsed Pfam accessions, or None if the row is filtered out.
+    """
     if _is_fragment(raw_frag) or _is_missing(raw_acc) or _is_missing(raw_seq):
         return None
 
@@ -223,8 +265,12 @@ def clean_swissprot_table(
         max_seq_len: Inclusive maximum residue length.
 
     Returns:
-        Cleaned DataFrame with columns accession, sequence, superkingdom_id,
-        and all_pfam_ids, sorted by accession.
+        Cleaned table with columns accession, sequence, superkingdom_id, and
+        all_pfam_ids, sorted by accession.
+
+    Raises:
+        ValueError: If length bounds are invalid or required input columns are
+            missing or duplicated.
     """
     if min_seq_len < 1 or min_seq_len > max_seq_len:
         raise ValueError(
@@ -284,7 +330,16 @@ def write_fasta(
     sequences: Sequence[str],
     output_path: pathlib.Path,
 ) -> pathlib.Path:
-    """Writes protein sequences to a FASTA file."""
+    """Writes protein sequences to a FASTA file.
+
+    Args:
+        accessions: Sequence accessions used as FASTA record headers.
+        sequences: Amino acid sequences aligned one-to-one with accessions.
+        output_path: Destination FASTA file path.
+
+    Returns:
+        Path to the written FASTA file.
+    """
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", encoding="utf-8") as handle:
         for accession, seq in zip(accessions, sequences, strict=True):

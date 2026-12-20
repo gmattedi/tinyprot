@@ -112,14 +112,13 @@ def sample_active_region(
 
     Args:
         rng: JAX PRNG key.
-        residue_mask: Boolean mask that is true on canonical residue positions
-            only.
+        residue_mask: Mask that is true on canonical residue positions only.
         lengths: Unpadded token lengths including BOS and EOS tokens.
         masking_config: Mixture probabilities and span-length fraction bounds.
 
     Returns:
-        Pair of the boolean active-position mask and the per-example indicator
-        of whether structured active-region masking was applied.
+        Active-position mask and per-example indicator of whether structured
+        active-region masking was applied.
     """
     batch_size = residue_mask.shape[0]
     k_use, k_kind, k_frac, k_start = jax.random.split(rng, 4)
@@ -242,14 +241,16 @@ def make_inpaint_span_mask(
     whenever a sequence has at least three residues.
 
     Args:
-        residue_mask: Boolean mask that is true on canonical residue positions
-            only.
+        residue_mask: Mask that is true on canonical residue positions only.
         lengths: Unpadded token lengths including BOS and EOS tokens.
         frac: Target fraction of residues to mark active, in the interval
             (0, 1].
 
     Returns:
-        Boolean active mask matching the batch sequence shape.
+        Active-position mask matching the batch sequence shape.
+
+    Raises:
+        ValueError: If frac is outside (0, 1].
     """
     num_residues, span_len = _eval_span_setup(lengths, frac)
     has_flanks, inpaint_len = _inpaint_span_length(num_residues, span_len)
@@ -270,14 +271,16 @@ def make_outpaint_prefix_mask(
     """Creates an N-terminal prefix outpainting mask for evaluation.
 
     Args:
-        residue_mask: Boolean mask that is true on canonical residue positions
-            only.
+        residue_mask: Mask that is true on canonical residue positions only.
         lengths: Unpadded token lengths including BOS and EOS tokens.
         frac: Target fraction of leading residues to mark active, in the
             interval (0, 1].
 
     Returns:
-        Boolean active mask matching the batch sequence shape.
+        Active-position mask matching the batch sequence shape.
+
+    Raises:
+        ValueError: If frac is outside (0, 1].
     """
     _, span_len = _eval_span_setup(lengths, frac)
     return _span_mask(residue_mask, jnp.int32(1), jnp.int32(1) + span_len)
@@ -292,14 +295,16 @@ def make_outpaint_suffix_mask(
     """Creates a C-terminal suffix outpainting mask for evaluation.
 
     Args:
-        residue_mask: Boolean mask that is true on canonical residue positions
-            only.
+        residue_mask: Mask that is true on canonical residue positions only.
         lengths: Unpadded token lengths including BOS and EOS tokens.
         frac: Target fraction of trailing residues to mark active, in the
             interval (0, 1].
 
     Returns:
-        Boolean active mask matching the batch sequence shape.
+        Active-position mask matching the batch sequence shape.
+
+    Raises:
+        ValueError: If frac is outside (0, 1].
     """
     num_residues, span_len = _eval_span_setup(lengths, frac)
     c_end = jnp.int32(1) + num_residues

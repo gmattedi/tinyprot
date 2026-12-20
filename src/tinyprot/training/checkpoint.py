@@ -105,7 +105,17 @@ def _validate_array_leaf(
 
 
 def _decode_leaf(path_str: str, template_leaf: object, restored_leaf: object) -> object:
-    """Restores a deserialized leaf to match its template type, dtype, and shape."""
+    """Restores a deserialized leaf to match its template type, dtype, and shape.
+
+    Args:
+        path_str: Flattened PyTree key path used for error reporting.
+        template_leaf: Expected leaf value or abstract shape-and-dtype spec.
+        restored_leaf: Raw deserialized value read from MessagePack.
+
+    Returns:
+        Validated leaf converted back to a typed PRNG key, JAX array, NumPy
+        array, or passthrough scalar matching the template.
+    """
     if _is_typed_prng_key(template_leaf):
         template_spec = cast("jax.Array | jax.ShapeDtypeStruct", template_leaf)
         expected_data = (
@@ -142,7 +152,22 @@ def _decode_tree[T](
     restored_paths: tuple[str, ...],
     restored_leaves: tuple[object, ...],
 ) -> T:
-    """Validates restored paths and leaves against a template and rebuilds the tree."""
+    """Validates restored paths and leaves against a template and rebuilds the tree.
+
+    Args:
+        template: Target PyTree containing concrete values or abstract
+            shape-and-dtype leaves.
+        restored_paths: Flattened key path strings deserialized from disk.
+        restored_leaves: Raw deserialized leaf values aligned with the paths.
+
+    Returns:
+        Reconstructed PyTree matching the template structure, dtypes, and
+        shapes.
+
+    Raises:
+        ValueError: If restored key paths, leaf counts, or leaf shapes and
+            dtypes do not match the template.
+    """
     template_paths, template_leaves, treedef = _flatten_tree(template)
     if restored_paths != template_paths:
         raise ValueError(
@@ -175,6 +200,13 @@ def save_checkpoint[T](path: pathlib.Path, state: T) -> pathlib.Path:
     directory, flushes and fsyncs it, and atomically replaces the target file.
     If serialization or disk I/O fails, the temporary file is removed so any
     previously saved checkpoint remains intact.
+
+    Args:
+        path: Destination path for the MessagePack checkpoint file.
+        state: Concrete JAX PyTree to serialize.
+
+    Returns:
+        Destination checkpoint path after the atomic write completes.
     """
     paths, leaves, _ = _flatten_tree(state)
     payload: dict[str, object] = {
@@ -211,6 +243,15 @@ def load_checkpoint[T](path: pathlib.Path, template: T) -> T:
 
     The template may contain concrete arrays or abstract shape-and-dtype leaves,
     such as those produced by abstract shape evaluation.
+
+    Args:
+        path: Path to the MessagePack checkpoint file.
+        template: Target PyTree defining expected key paths, types, dtypes, and
+            shapes.
+
+    Returns:
+        Restored PyTree matching the structure and specifications of the
+        template.
 
     Raises:
         FileNotFoundError: If the checkpoint file does not exist.
@@ -311,6 +352,14 @@ def export_inference_checkpoint(
 
 def resolve_run_dir(run_dir: pathlib.Path) -> pathlib.Path:
     """Resolves a direct run directory or experiment parent to the latest run.
+
+    Args:
+        run_dir: Either a direct run directory containing a checkpoints
+            subdirectory or a parent directory containing timestamped run
+            subdirectories.
+
+    Returns:
+        Resolved run directory containing a checkpoints subdirectory.
 
     Raises:
         FileNotFoundError: If neither the given directory nor any immediate

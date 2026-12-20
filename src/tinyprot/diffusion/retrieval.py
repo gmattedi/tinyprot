@@ -68,6 +68,11 @@ class ReferenceDatabase:
     digital_targets: object | None = dataclasses.field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        """Validates that all parallel database sequence fields have equal length.
+
+        Raises:
+            ValueError: If the parallel field lengths do not all match.
+        """
         lengths = {
             "accessions": len(self.accessions),
             "sequences": len(self.sequences),
@@ -136,6 +141,13 @@ def _digitize_sequences(
 def digitize_reference_database(ref_db: ReferenceDatabase) -> ReferenceDatabase:
     """Pre-digitizes reference targets for phmmer search idempotently.
 
+    Args:
+        ref_db: In-memory reference protein database.
+
+    Returns:
+        Reference database populated with a digitized amino-acid target block,
+        returning the original instance unchanged when already digitized.
+
     Raises:
         ImportError: If pyhmmer is not installed.
     """
@@ -158,7 +170,24 @@ def _run_phmmer_search(
     evalue_threshold: float,
     cpus: int,
 ) -> tuple[np.ndarray, np.ndarray, tuple[tuple[int, ...], ...]]:
-    """Runs phmmer and collects nearest-neighbor IDs and significant hits."""
+    """Runs phmmer and collects nearest-neighbor IDs and significant hits.
+
+    Args:
+        generated_seqs: Query protein sequences to search against the database.
+        ref_db: Reference protein database to search.
+        exact_matches: Per-query indicators marking exact sequence matches in
+            the reference database.
+        evalue_threshold: Maximum full-sequence E-value for counting a hit as
+            significant.
+        cpus: Number of worker threads passed to phmmer.
+
+    Returns:
+        Per-query nearest-neighbor identities, per-query significant-hit flags,
+        and ordered reference indices of significant hits for each query.
+
+    Raises:
+        ImportError: If pyhmmer is not installed.
+    """
     hmmer = _require_optional_dep(pyhmmer, "pyhmmer", "homology novelty and retrieval evaluation")
     n_queries = len(generated_seqs)
     nn_ids = np.where(exact_matches, 1.0, 0.0).astype(np.float64)
@@ -208,7 +237,22 @@ def _family_retrieval_metrics(
     sig_hit_ref_indices: Sequence[Sequence[int]],
     nn_ids: np.ndarray,
 ) -> Mapping[str, float]:
-    """Computes top-1, top-5, and novel Pfam retrieval accuracies."""
+    """Computes top-1, top-5, and novel Pfam retrieval accuracies.
+
+    Args:
+        target_pfams: Per-query target Pfam accessions, with None entries
+            excluded from evaluation.
+        ref_db: Reference protein database containing full Pfam annotations per
+            entry.
+        sig_hit_ref_indices: Ordered reference indices of significant phmmer
+            hits for each query.
+        nn_ids: Per-query nearest-neighbor sequence identities used to filter
+            novel retrieval hits below 50% and 40% identity.
+
+    Returns:
+        Mapping containing top-1, top-5, and novelty-filtered Pfam retrieval
+        accuracies.
+    """
     eval_count = top1_hits = top5_hits = novel_50_hits = novel_40_hits = 0
     for q_idx, target_pfam in enumerate(target_pfams):
         if target_pfam is None:

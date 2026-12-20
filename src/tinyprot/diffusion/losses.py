@@ -85,13 +85,13 @@ def mdlm_nelbo_loss(  # noqa: PLR0917
     Args:
         logits: Denoiser logits over the 20 canonical amino acids.
         clean_tokens: Ground-truth token IDs for each sequence.
-        masked_positions: Boolean mask indicating positions masked in the
-            forward process.
-        active_mask: Boolean mask indicating positions eligible for masking.
+        masked_positions: Mask indicating positions masked in the forward
+            process.
+        active_mask: Mask indicating positions eligible for masking.
         t: Per-example noise levels in the configured schedule range.
         noise_config: Diffusion noise schedule configuration.
-        is_active_region: Optional per-example boolean indicator marking
-            structured active-region examples. Defaults to all false.
+        is_active_region: Optional per-example indicator marking structured
+            active-region examples. Defaults to all false.
         clip_weight: Whether to cap the noise weight and floor the active-token
             denominator using the noise schedule configuration.
         compute_z_loss: Whether to compute the mean squared log-partition value

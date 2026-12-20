@@ -94,6 +94,8 @@ class SelectedFamily:
 
 @dataclasses.dataclass(slots=True)
 class _FamilyAccumulator:
+    """Mutable streaming accumulator for one Pfam family's min-hash sample."""
+
     pfam_acc: str
     total_valid_count: int = 0
     heap: list[tuple[int, str]] = dataclasses.field(default_factory=list)
@@ -102,9 +104,20 @@ class _FamilyAccumulator:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class _ReverseStr:
+    """Wrapper reversing string comparison order for min-heap tie-breaking."""
+
     value: str
 
     def __lt__(self, other: object) -> bool:
+        """Compares wrapped strings in reverse lexicographical order.
+
+        Args:
+            other: Object to compare against.
+
+        Returns:
+            Whether this wrapped value sorts after the other value, or
+            NotImplemented for incompatible types.
+        """
         return self.value > other.value if isinstance(other, _ReverseStr) else NotImplemented
 
 
@@ -112,6 +125,17 @@ hash_key = prepare_common.hash_key
 
 
 def _iter_gzip_bytes(chunks: Iterable[bytes]) -> Iterator[bytes]:
+    """Decompresses concatenated gzip byte chunks incrementally.
+
+    Args:
+        chunks: Raw gzip-compressed byte chunks.
+
+    Yields:
+        Decompressed byte blocks.
+
+    Raises:
+        EOFError: If the stream terminates before a gzip end-of-stream marker.
+    """
     decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
     fed_bytes = False
     for chunk in chunks:
@@ -133,7 +157,19 @@ def _iter_gzip_bytes(chunks: Iterable[bytes]) -> Iterator[bytes]:
 
 
 def iter_decompressed_lines(chunks: Iterable[bytes]) -> Iterator[str]:
-    """Streams UTF-8 lines from raw or gzip-compressed byte chunks."""
+    """Streams UTF-8 lines from raw or gzip-compressed byte chunks.
+
+    Args:
+        chunks: Byte chunks representing either plain UTF-8 or gzip-compressed
+            text.
+
+    Yields:
+        Decoded text lines with trailing CR/LF characters removed.
+
+    Raises:
+        EOFError: If a gzip-compressed stream is truncated before its
+            end-of-stream marker.
+    """
     chunk_iter = iter(chunks)
     prefix = b""
     for chunk in chunk_iter:
@@ -167,7 +203,17 @@ def iter_text_source(
     *,
     timeout_s: float,
 ) -> Iterator[str]:
-    """Streams lines from a local plain/gzip file or an HTTP(S) URL."""
+    """Streams lines from a local plain/gzip file or an HTTP(S) URL.
+
+    Args:
+        local_path: Optional local plain or gzip file path; when None, streams
+            from the remote URL instead.
+        url: Remote HTTP(S) URL used when no local path is provided.
+        timeout_s: Read timeout in seconds for remote HTTP streaming.
+
+    Yields:
+        Text lines from the local file or remote stream.
+    """
     if local_path is not None:
         with local_path.open("rb") as raw_handle:
             is_gz = raw_handle.read(len(_GZIP_MAGIC)) == _GZIP_MAGIC
@@ -199,6 +245,17 @@ def _build_family_info(
     min_model_len: int,
     max_model_len: int,
 ) -> PfamFamilyInfo | None:
+    """Validates Stockholm header fields into an eligible globular Domain.
+
+    Args:
+        fields: Mapping of parsed Stockholm GF tag names to their text values.
+        min_model_len: Inclusive minimum HMM model length in residues.
+        max_model_len: Inclusive maximum HMM model length in residues.
+
+    Returns:
+        Eligible Pfam family metadata, or None if the entry fails type, length,
+        or excluded-term filters.
+    """
     acc = fields.get("AC", "").strip().split(".", 1)[0].strip()
     entry_type = fields.get("TP", "").strip()
     ml_raw = fields.get("ML", "").strip()
@@ -230,7 +287,19 @@ def parse_pfam_hmm_dat(
     min_model_len: int,
     max_model_len: int,
 ) -> immutabledict.immutabledict[str, PfamFamilyInfo]:
-    """Parses Pfam-A Stockholm metadata and returns eligible globular Domains."""
+    """Parses Pfam-A Stockholm metadata and returns eligible globular Domains.
+
+    Args:
+        lines: Text lines from a Pfam-A HMM metadata file.
+        min_model_len: Inclusive minimum HMM model length.
+        max_model_len: Inclusive maximum HMM model length.
+
+    Returns:
+        Immutable mapping from base Pfam accession to eligible family metadata.
+
+    Raises:
+        ValueError: If model length bounds are non-positive or inverted.
+    """
     if min_model_len < 1 or min_model_len > max_model_len:
         raise ValueError(f"Invalid model length bounds: {min_model_len}..{max_model_len}.")
     eligible: dict[str, PfamFamilyInfo] = {}
@@ -256,7 +325,15 @@ def parse_pfam_hmm_dat(
 
 
 def parse_pfam_fasta_header(header_line: str) -> tuple[str, str] | None:
-    """Extracts sequence accession and base Pfam accession from a FASTA header."""
+    """Extracts sequence accession and base Pfam accession from a FASTA header.
+
+    Args:
+        header_line: Raw FASTA header line starting with a greater-than sign.
+
+    Returns:
+        Two-tuple of sequence accession and base Pfam accession, or None if the
+        header does not contain a valid Pfam accession.
+    """
     if not header_line.startswith(">"):
         return None
     tokens = header_line[1:].strip().split()
@@ -274,7 +351,17 @@ def iter_pfam_fasta_records(
     *,
     eligible_families: AbstractSet[str] | Mapping[str, PfamFamilyInfo] | None = None,
 ) -> Iterator[tuple[str, str, str]]:
-    """Streams Pfam accession, sequence accession, and uppercase sequence tuples."""
+    """Streams Pfam accession, sequence accession, and uppercase sequence.
+
+    Args:
+        lines: Text lines from a Pfam-A FASTA stream.
+        eligible_families: Optional set or mapping of base Pfam accessions to
+            retain; when None, keeps all parseable records.
+
+    Yields:
+        Three-tuples of base Pfam accession, sequence accession, and uppercase
+        amino acid sequence.
+    """
     cur_pfam: str | None = None
     cur_acc: str | None = None
     seq_parts: list[str] = []
@@ -343,7 +430,26 @@ def select_top_pfam_families(
     max_seq_len: int,
     seed: int,
 ) -> tuple[SelectedFamily, ...]:
-    """Selects top Pfam families in a single streaming pass with bounded memory."""
+    """Selects top Pfam families in a single streaming pass with bounded memory.
+
+    Args:
+        records: Stream of Pfam accession, sequence accession, and sequence
+            tuples.
+        num_families: Maximum number of largest families to retain.
+        max_per_family: Maximum unique sequences sampled per family via
+            min-hash reservoir.
+        min_seq_len: Inclusive minimum canonical sequence length.
+        max_seq_len: Inclusive maximum canonical sequence length.
+        seed: Random seed for deterministic min-hash sequence selection.
+
+    Returns:
+        Tuple of selected families ordered by descending valid sequence count
+        and ascending Pfam accession.
+
+    Raises:
+        ValueError: If family counts, per-family quotas, or length bounds are
+            invalid.
+    """
     if num_families < 1 or max_per_family < 1 or min_seq_len < 1 or min_seq_len > max_seq_len:
         raise ValueError("Invalid family selection bounds or quotas.")
 
@@ -388,7 +494,15 @@ def select_top_pfam_families(
 
 
 def dedupe_families_globally(families: Sequence[SelectedFamily]) -> tuple[SelectedFamily, ...]:
-    """Removes exact duplicate sequences across families in deterministic order."""
+    """Removes exact duplicate sequences across families in deterministic order.
+
+    Args:
+        families: Ordered sequence of selected Pfam families.
+
+    Returns:
+        Tuple of families with cross-family exact duplicate sequences removed,
+        omitting any family that becomes empty.
+    """
     seen: set[str] = set()
     deduped: list[SelectedFamily] = []
     for family in families:
@@ -411,8 +525,19 @@ def dedupe_families_globally(families: Sequence[SelectedFamily]) -> tuple[Select
 def max_kd19_window(seq: str, *, window: int = 19) -> float:
     """Computes the maximum sliding-window Kyte-Doolittle hydropathy.
 
-    Uses the full-sequence mean when the sequence length is at most window.
-    Raises ValueError if window < 1, seq is empty, or seq is non-canonical.
+    Uses the full-sequence mean when the sequence length is at most the window
+    size.
+
+    Args:
+        seq: Canonical amino acid sequence.
+        window: Sliding window width in residues.
+
+    Returns:
+        Maximum mean Kyte-Doolittle hydropathy across all windows.
+
+    Raises:
+        ValueError: If the window size is less than 1, the sequence is empty,
+            or the sequence contains non-canonical amino acids.
     """
     if window < 1 or not seq:
         raise ValueError(f"Expected window >= 1 and non-empty sequence, got window={window}.")
@@ -441,9 +566,25 @@ def filter_tm_families(
 ) -> tuple[tuple[SelectedFamily, ...], tuple[SelectedFamily, ...]]:
     """Filters transmembrane-helix families via Kyte-Doolittle windows.
 
-    Rejects candidate families whose fraction of sequences with max hydropathy
-    window meeting tm_kd_threshold exceeds max_tm_family_frac, stopping once
-    num_families passing soluble families are collected. Returns (kept, rejected).
+    Rejects candidate families whose fraction of sequences with a maximum
+    hydropathy window meeting the threshold exceeds the allowed fraction,
+    stopping once the requested number of soluble families are collected.
+
+    Args:
+        families: Candidate families ordered by priority.
+        num_families: Target number of passing soluble families to keep.
+        tm_window: Sliding window width in residues for hydropathy scoring.
+        tm_kd_threshold: Kyte-Doolittle hydropathy threshold flagging a
+            transmembrane hit.
+        max_tm_family_frac: Maximum allowed fraction of transmembrane hits in
+            [0, 1] before rejecting a family.
+
+    Returns:
+        Two-tuple of kept and rejected family tuples.
+
+    Raises:
+        ValueError: If any filter count, window size, threshold, or fraction
+            parameter is out of bounds or non-finite.
     """
     if (
         num_families < 1

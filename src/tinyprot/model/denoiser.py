@@ -39,7 +39,29 @@ class ProteinDenoiser(nn.Module):
         training: bool = False,
         cfg_rng: jax.Array | None = None,
     ) -> jt.Float[jt.Array, "batch seq 20"]:
-        """Runs optional CFG dropout, featurization, trunk, and diffusion head."""
+        """Runs optional CFG dropout, featurization, trunk, and diffusion head.
+
+        Args:
+            tokens: Input token IDs for each sequence in the batch.
+            seq_mask: Mask that is true on valid tokens and false on padding.
+            lengths: Unpadded token lengths including BOS and EOS tokens.
+            t: Continuous diffusion timesteps in [0, 1] per example.
+            cond_cont: Z-scored continuous property conditioning values.
+            cond_cont_mask: Mask indicating observed continuous properties.
+            cond_cat: Categorical conditioning IDs for superkingdom and fold
+                family.
+            training: Whether to enable CFG dropout, continuous jitter, and
+                trunk dropout.
+            cfg_rng: Optional PRNG key for CFG dropout and continuous jitter
+                during training.
+
+        Returns:
+            Per-position canonical 20-amino-acid logits.
+
+        Raises:
+            ValueError: If training is enabled with active CFG dropout or
+                continuous jitter and no CFG PRNG key is provided.
+        """
         if training:
             needs_cfg_rng = (
                 self.config.featurizer.p_uncond > 0.0
@@ -153,7 +175,10 @@ def forward_batch(
             training.
 
     Returns:
-        Per-position canonical 20-AA logits in float32.
+        Per-position canonical 20-amino-acid logits.
+
+    Raises:
+        TypeError: If the denoiser output is not a JAX array.
     """
     input_tokens = protein_batch.tokens if tokens is None else tokens
     rngs = {"dropout": dropout_rng} if (training and dropout_rng is not None) else None

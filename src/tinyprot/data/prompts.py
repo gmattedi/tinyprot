@@ -43,6 +43,19 @@ def _build_prompt_spec(
     residue_clamped: Sequence[bool],
     max_seq_len: int,
 ) -> PromptSpec:
+    """Wraps residue tokens and clamp flags with [BOS] and [EOS] boundaries.
+
+    Args:
+        residue_tokens: Token IDs for each internal amino acid position.
+        residue_clamped: Flags indicating which internal positions are clamped.
+        max_seq_len: Maximum permitted amino acid sequence length.
+
+    Returns:
+        Prompt specification with boundary tokens prepended and appended.
+
+    Raises:
+        ValueError: If the sequence length or maximum length is out of bounds.
+    """
     seq_len = len(residue_tokens)
     _validate_length(seq_len, max_seq_len)
 
@@ -87,7 +100,19 @@ def de_novo_prompt(length: int, max_seq_len: int = 510) -> PromptSpec:
 
 
 def _parse_bracket_span(prompt: str, start: int) -> tuple[int, int]:
-    """Parses a bracketed [N] mask span starting at an opening bracket."""
+    """Parses a bracketed [N] mask span starting at an opening bracket.
+
+    Args:
+        prompt: Trimmed prompt string being parsed.
+        start: Index of the opening bracket character.
+
+    Returns:
+        Two-tuple of parsed mask span length and next parser cursor position.
+
+    Raises:
+        ValueError: If the closing bracket is missing or the span value is not
+            a positive ASCII integer.
+    """
     close_idx = prompt.find("]", start + 1)
     if close_idx == -1:
         raise ValueError(f"Unclosed '[' at position {start} in prompt {prompt!r}.")
