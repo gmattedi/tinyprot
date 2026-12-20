@@ -68,6 +68,11 @@ uv run --no-dev tinyprot-sample \
 | **Property steering** | `R² = 0.994` across continuous properties | `R² = 0.991` across continuous properties |
 | **Novelty** | `0%` exact train matches (`38–52%` fold at `<50%` nearest-neighbor ID) | `0%` exact train matches |
 
+<p align="center">
+  <img src="docs/assets/folded_samples.png" alt="ESMFold-predicted 3D structures of novel tinyprot v0.2.0 sequences" width="100%">
+  <sub><em>ESMFold-predicted 3D structures of novel <code>v0.2.0</code> designs across six Pfam families (55–229 aa, all &lt;50% sequence identity to training data), colored by per-residue pLDDT.</em></sub>
+</p>
+
 ## Architecture
 
 - **Conditioning & embeddings:** 24-token vocabulary (20 canonical amino acids + 4 special tokens), sinusoidal diffusion-time embeddings, 6 continuous physicochemical properties with explicit observation masks, top-256 Pfam fold-family embeddings, and optional superkingdom conditioning (`v0.1.0`) trained for classifier-free guidance.
