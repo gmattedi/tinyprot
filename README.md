@@ -13,7 +13,7 @@
 
 <p>
   <a href="#quickstart">Quickstart</a> ·
-  <a href="#pretrained-models">Pretrained Models</a> ·
+  <a href="#pretrained-model">Pretrained Model</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#training-and-evaluation">Train &amp; Eval</a> ·
   <a href="#documentation">Docs</a>
@@ -29,13 +29,13 @@ Generate de novo globular protein domains, steer Pfam fold families and physicoc
 
 ## Quickstart
 
-Install dependencies, download the `v0.2.0` pretrained checkpoint, and sample sequences locally:
+Install dependencies, download the pretrained checkpoint, and sample sequences locally:
 
 ```bash
 # 1. Install runtime dependencies (add --extra cuda12 on NVIDIA GPUs)
 uv sync --no-dev
 
-# 2. Download the v0.2.0 pretrained checkpoint (Pfam 39.0 globular domains)
+# 2. Download the pretrained checkpoint
 mkdir -p runs
 curl -fL https://github.com/gmattedi/tinyprot/releases/download/v0.2.0/tinyprot-base-v0.2.0.tar.gz \
   | tar -xz -C runs
@@ -55,27 +55,26 @@ uv run --no-dev tinyprot-sample \
   --output-fasta outputs/scaffold.fasta
 ```
 
-## Pretrained Models
+## Pretrained Model
 
-[`v0.2.0`](https://github.com/gmattedi/tinyprot/releases/tag/v0.2.0) trains on 256 soluble globular Pfam 39.0 domains (`50–254` aa, joint cross-family 40%-identity split), while [`v0.1.0`](https://github.com/gmattedi/tinyprot/releases/tag/v0.1.0) covers broader full-length Swiss-Prot sequences (`32–510` aa, 30%-identity split). Structure foldability is evaluated with ESMFold (`pLDDT >= 70` and `pTM >= 0.50`) and TM-align against held-out native structures using `MAXPROB_CONF` sampling:
+Trained for `80k` steps (`41.45M` parameters) on 256 soluble globular Pfam 39.0 domains (`50–254` aa, joint cross-family 40%-identity split). Foldability is evaluated with ESMFold (`pLDDT >= 70` and `pTM >= 0.50`) and TM-align against held-out native structures using `MAXPROB_CONF` sampling:
 
-| Metric | `v0.2.0` (Pfam 39.0 domains) | `v0.1.0` (Swiss-Prot) |
-| :--- | :--- | :--- |
-| **Parameters / steps** | `41.45M` / `80k` steps | `41.45M` / `35k` steps |
-| **Test perplexity** | `10.1` cond / `13.4` uncond | `15.1` cond / `16.2` uncond |
-| **ESMFold foldability** | `84.4%` Pfam (`T=0.80`), `71.9%` uncond (`T=0.65`), `68.8%` long `140–240` aa *(vs. `1.6%` Pfam HMM)* | — |
-| **Structural fidelity** | `100%` TM-align `>= 0.50` (`TM 0.84`, `1.2 Å` RMSD vs. `0.54` HMM); `98.4%` Pfam Top-1 | `50%` Pfam retention on `30%` masked spans |
-| **Property steering** | `R² = 0.994` across continuous properties | `R² = 0.991` across continuous properties |
-| **Novelty** | `0%` exact train matches (`38–52%` fold at `<50%` nearest-neighbor ID) | `0%` exact train matches |
+| Metric | Result |
+| :--- | :--- |
+| **Test perplexity** | `10.1` cond / `13.4` uncond |
+| **ESMFold foldability** | `84.4%` Pfam (`T=0.80`), `71.9%` uncond (`T=0.65`), `68.8%` long `140–240` aa *(vs. `1.6%` Pfam HMM)* |
+| **Structural fidelity** | `100%` TM-align `>= 0.50` (`TM 0.84`, `1.2 Å` RMSD vs. `0.54` HMM); `98.4%` Pfam Top-1 |
+| **Property steering** | `R² = 0.994` across continuous properties |
+| **Novelty** | `0%` exact train matches (`38–52%` fold at `<50%` nearest-neighbor ID) |
 
 <p align="center">
-  <img src="docs/assets/folded_samples.png" alt="ESMFold-predicted 3D structures of novel tinyprot v0.2.0 sequences" width="100%">
-  <sub><em>ESMFold-predicted 3D structures of novel <code>v0.2.0</code> designs across six Pfam families (55–229 aa, all &lt;50% sequence identity to training data), colored by per-residue pLDDT.</em></sub>
+  <img src="docs/assets/folded_samples.png" alt="ESMFold-predicted 3D structures of novel tinyprot sequences" width="100%">
+  <sub><em>ESMFold-predicted 3D structures of novel designs across six Pfam families (55–229 aa, all &lt;50% sequence identity to training data), colored by per-residue pLDDT.</em></sub>
 </p>
 
 ## Architecture
 
-- **Conditioning & embeddings:** 24-token vocabulary (20 canonical amino acids + 4 special tokens), sinusoidal diffusion-time embeddings, 6 continuous physicochemical properties with explicit observation masks, top-256 Pfam fold-family embeddings, and optional superkingdom conditioning (`v0.1.0`) trained for classifier-free guidance.
+- **Conditioning & embeddings:** 24-token vocabulary (20 canonical amino acids + 4 special tokens), sinusoidal diffusion-time embeddings, 6 continuous physicochemical properties with explicit observation masks, top-256 Pfam fold-family embeddings, and optional superkingdom conditioning trained for classifier-free guidance.
 - **Backbone:** 12-layer Diffusion Transformer (DiT) with Pre-RMSNorm, QK-RMSNorm, RoPE, AdaLN-Single, and SwiGLU.
 - **Discrete diffusion:** Continuous-time absorbing-state MDLM (SUBS parameterization) with ancestral, confidence-guided ReMDM, ReMDM-cap, and max-probability confidence (`MAXPROB_CONF`) reverse samplers, log-probability CFG, and a unified prompt DSL for inpainting, scaffolding, and outpainting.
 

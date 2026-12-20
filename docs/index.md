@@ -18,9 +18,9 @@ flowchart LR
     H["ProteinDiffusionHead<br/>(Final Output Head: AdaLN-Zero + RMSNorm + float32 Linear)"] --> L["20-AA SUBS Logits<br/>(B, L, 20)"]
 ```
 
-## Pretrained Model (`base-v0.2.0`)
+## Pretrained Model
 
-Try `tinyprot` on CPU or GPU using the self-contained [`v0.2.0`](https://github.com/gmattedi/tinyprot/releases/tag/v0.2.0) GitHub Release bundle (~`147 MB`: lean EMA weights + `config.json` + `metadata.json` + `test_metrics.json`; inference only needs `uv sync --no-dev`, or `uv sync --no-dev --extra cuda12` on NVIDIA GPUs):
+Try `tinyprot` on CPU or GPU using the self-contained [GitHub Release](https://github.com/gmattedi/tinyprot/releases/latest) bundle (~`147 MB`: lean EMA weights + `config.json` + `metadata.json` + `test_metrics.json`; inference only needs `uv sync --no-dev`, or `uv sync --no-dev --extra cuda12` on NVIDIA GPUs):
 
 ```bash
 uv sync --no-dev
@@ -39,7 +39,7 @@ uv run --no-dev tinyprot-sample \
   --output-fasta outputs/ubiquitin.fasta
 ```
 
-Headline held-out `TEST` benchmarks (41.45M params, 80k steps on 256 soluble Pfam 39.0 globular domains; see [`README.md`](https://github.com/gmattedi/tinyprot#pretrained-models)): `PPL = 10.06` full cond (`13.38` uncond), physicochemical steering `R²_mean = 0.994`, ESMFold foldability (`pLDDT >= 70` & `pTM >= 0.50`) `84.4%` Pfam-conditioned (`100%` TM-align `>= 0.50`, `TM_max = 0.841`, `98.4%` Pfam Top-1 vs. `1.6%` / `0.538` for Pfam profile HMMs), `71.9%` unconditioned (`T=0.65`), `68.8%` long domains (`140–240` aa), and `0%` exact train matches.
+Headline held-out `TEST` benchmarks (41.45M params, 80k steps on 256 soluble Pfam 39.0 globular domains; see [`README.md`](https://github.com/gmattedi/tinyprot#pretrained-model)): `PPL = 10.06` full cond (`13.38` uncond), physicochemical steering `R²_mean = 0.994`, ESMFold foldability (`pLDDT >= 70` & `pTM >= 0.50`) `84.4%` Pfam-conditioned (`100%` TM-align `>= 0.50`, `TM_max = 0.841`, `98.4%` Pfam Top-1 vs. `1.6%` / `0.538` for Pfam profile HMMs), `71.9%` unconditioned (`T=0.65`), `68.8%` long domains (`140–240` aa), and `0%` exact train matches.
 
 ## Quickstart (Train from Scratch)
 

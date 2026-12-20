@@ -17,7 +17,7 @@ uv sync --extra data --extra eval
 
 Every split stores canonical 20-amino-acid sequences alongside `accession`, `superkingdom_id`, `fold_family_id`, `cluster_id`, `cluster_size`, `all_pfam_ids`, and six deterministic physicochemical properties (`log_length`, `net_charge_per_res`, `gravy`, `isoelectric_point`, `aromaticity`, `frac_charged`). Z-score normalization statistics and the top-256 Pfam vocabulary are fit strictly on `train`. See [Data & Conditioning](../docs/data.md) for full column types and property definitions.
 
-## Pfam 39.0 Globular Domains (`v0.2.0`)
+## Pfam 39.0 Globular Domains
 
 Streams the pinned EMBL-EBI Pfam 39.0 release directly over HTTP with bounded memory (or from local files via `--hmm-dat-path` and `--fasta-path`):
 
@@ -29,7 +29,7 @@ Streams the pinned EMBL-EBI Pfam 39.0 release directly over HTTP with bounded me
 uv run python data/prepare_pfam.py --output-dir data --threads 8
 ```
 
-## Swiss-Prot (`v0.1.0`)
+## Swiss-Prot
 
 Streams reviewed UniProtKB/Swiss-Prot entries, drops sequence fragments, filters to canonical `32–510` aa sequences, deduplicates exact matches, and parses superkingdom and Pfam annotations:
 
